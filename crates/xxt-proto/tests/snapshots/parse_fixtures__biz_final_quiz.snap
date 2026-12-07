@@ -1,0 +1,196 @@
+---
+source: crates/xxt-proto/tests/parse_fixtures.rs
+expression: dowork_digest(&parsed)
+---
+{
+  "action_url": "/mooc-ans/work/addStudentWorkNewWeb?_classId=300000004&courseid=300000003&token=11112222333344445555666677778883&totalQuestionNum=11112222333344445555666677778882&wMicroNodeId=",
+  "declared_count": 20,
+  "form_fields": 55,
+  "full_score": 100,
+  "question_count": 20,
+  "questions": [
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 1,
+      "options": 4,
+      "qid": "406606706",
+      "stem_head": "According to the researc"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 2,
+      "options": 4,
+      "qid": "406606718",
+      "stem_head": "Consumers nowadays are _"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 3,
+      "options": 4,
+      "qid": "406606735",
+      "stem_head": "The balance sheet equati"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 4,
+      "options": 4,
+      "qid": "406606713",
+      "stem_head": "Which of the following s"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 5,
+      "options": 4,
+      "qid": "406606734",
+      "stem_head": "Which of the following i"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 6,
+      "options": 4,
+      "qid": "406606716",
+      "stem_head": "The manager needed to __"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 7,
+      "options": 4,
+      "qid": "406606709",
+      "stem_head": "During a business confer"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 8,
+      "options": 4,
+      "qid": "406606708",
+      "stem_head": "As a _____ developer, sh"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 9,
+      "options": 4,
+      "qid": "406606733",
+      "stem_head": "Some companies ____ thei"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 10,
+      "options": 4,
+      "qid": "406606714",
+      "stem_head": "In the United Kingdom, t"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 11,
+      "options": 4,
+      "qid": "406606732",
+      "stem_head": "According to the text, S"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 12,
+      "options": 4,
+      "qid": "406606712",
+      "stem_head": "Huaxiaozhu leases cars i"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 13,
+      "options": 4,
+      "qid": "406606717",
+      "stem_head": "The company had an Achil"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 14,
+      "options": 4,
+      "qid": "406606715",
+      "stem_head": "The CEO’s urgent email _"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 15,
+      "options": 4,
+      "qid": "406606705",
+      "stem_head": "The government has alloc"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 16,
+      "options": 4,
+      "qid": "406606707",
+      "stem_head": "Which of the following i"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 17,
+      "options": 4,
+      "qid": "406606736",
+      "stem_head": "Fixed assets are assets "
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 18,
+      "options": 4,
+      "qid": "406606719",
+      "stem_head": "A coffee shop offers lac"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 19,
+      "options": 4,
+      "qid": "406606711",
+      "stem_head": "When dressing for a job "
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 20,
+      "options": 4,
+      "qid": "406606710",
+      "stem_head": "A client says to a servi"
+    }
+  ],
+  "title": "期末小测",
+  "type": "DoworkPage",
+  "window": "作答时间: 11-30 11:21 至 11-30 11:42"
+}

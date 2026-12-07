@@ -1,0 +1,68 @@
+[workspace]
+members = ["crates/xxt-proto", "crates/xxt-engine", "."]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+
+[workspace.dependencies]
+# 协议层（D19）
+tokio = { version = "1.54", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "webpki-roots", "form", "query"] }
+# reqwest 的 `rustls` feature 绑的是 aws-lc-rs，它在 Windows 上要 cmake + nasm 才能编。
+# 本机没有两者，改用 rustls 的 ring provider（只需要 C 编译器），启动时装入进程默认 provider。
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+scraper = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+base64 = "0.22"
+tracing = "0.1"
+# 根 package
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+keyring = "4.2"
+aes-gcm = "0.10"
+rand = "0.9"
+# 测试
+insta = { version = "1.49", features = ["json"] }
+xxt-proto = { path = "crates/xxt-proto" }
+
+[package]
+name = "xxt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "学习通统一客户端：读、写、刷三段一体的 CLI/TUI 与调度 daemon"
+
+[[bin]]
+name = "xxt"
+path = "src/main.rs"
+
+[[bin]]
+name = "xxtd"
+path = "src/bin/xxtd.rs"
+
+[dependencies]
+xxt-proto.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+rusqlite.workspace = true
+keyring.workspace = true
+aes-gcm.workspace = true
+base64.workspace = true
+rand.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+insta.workspace = true

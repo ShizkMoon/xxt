@@ -1,0 +1,21 @@
+---
+source: crates/xxt-proto/tests/parse_fixtures.rs
+expression: exam_look_digest(&parsed)
+---
+{
+  "answer_id": "500000001",
+  "class_id": "300000010",
+  "course_id": "300000009",
+  "cpi": "100000002",
+  "duration_min": 5,
+  "exam_relation_id": "500000002",
+  "received_at": "2026-11-11 09:04",
+  "score": null,
+  "status": "交卷成功",
+  "student_name": "张三",
+  "student_no": "2020000001",
+  "submit_mode": "系统收卷（限时耗尽）",
+  "submitted_at": "2026-11-11 09:10",
+  "type": "ExamLookPage",
+  "viewable": false
+}

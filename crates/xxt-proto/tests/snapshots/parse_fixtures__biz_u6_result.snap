@@ -1,0 +1,252 @@
+---
+source: crates/xxt-proto/tests/parse_fixtures.rs
+expression: hw_result_digest(&parsed)
+---
+{
+  "declared_count": 23,
+  "full_score": 100,
+  "question_count": 23,
+  "questions": [
+    {
+      "correct_answer": "C",
+      "kind": "单选题",
+      "my_answer": "C",
+      "number": 1,
+      "options": 4,
+      "qid": "406563186",
+      "score": "4.3",
+      "stem_head": "The internal investigati"
+    },
+    {
+      "correct_answer": "B",
+      "kind": "单选题",
+      "my_answer": "B",
+      "number": 2,
+      "options": 4,
+      "qid": "406563187",
+      "score": "4.3",
+      "stem_head": "The corporation's stock "
+    },
+    {
+      "correct_answer": "A",
+      "kind": "单选题",
+      "my_answer": "A",
+      "number": 3,
+      "options": 4,
+      "qid": "406563188",
+      "score": "4.3",
+      "stem_head": "Following the recent dis"
+    },
+    {
+      "correct_answer": "A",
+      "kind": "单选题",
+      "my_answer": "A",
+      "number": 4,
+      "options": 4,
+      "qid": "406563189",
+      "score": "4.3",
+      "stem_head": "The company's stock pric"
+    },
+    {
+      "correct_answer": "A",
+      "kind": "单选题",
+      "my_answer": "B",
+      "number": 5,
+      "options": 4,
+      "qid": "406563190",
+      "score": "0",
+      "stem_head": "The internal audit repor"
+    },
+    {
+      "correct_answer": "A",
+      "kind": "单选题",
+      "my_answer": "A",
+      "number": 6,
+      "options": 4,
+      "qid": "406563191",
+      "score": "4.3",
+      "stem_head": "To encourage the early a"
+    },
+    {
+      "correct_answer": "A",
+      "kind": "单选题",
+      "my_answer": "A",
+      "number": 7,
+      "options": 4,
+      "qid": "406563192",
+      "score": "4.3",
+      "stem_head": "In its annual report, th"
+    },
+    {
+      "correct_answer": "B",
+      "kind": "单选题",
+      "my_answer": "B",
+      "number": 8,
+      "options": 4,
+      "qid": "406563193",
+      "score": "4.3",
+      "stem_head": "The recent scandal highl"
+    },
+    {
+      "correct_answer": "A",
+      "kind": "单选题",
+      "my_answer": "A",
+      "number": 9,
+      "options": 4,
+      "qid": "406563194",
+      "score": "4.3",
+      "stem_head": "The external __________ "
+    },
+    {
+      "correct_answer": "C",
+      "kind": "单选题",
+      "my_answer": "A",
+      "number": 10,
+      "options": 4,
+      "qid": "406563195",
+      "score": "0",
+      "stem_head": "A __________ provides a "
+    },
+    {
+      "correct_answer": "A",
+      "kind": "单选题",
+      "my_answer": "B",
+      "number": 11,
+      "options": 4,
+      "qid": "406563196",
+      "score": "0",
+      "stem_head": "__________ is a key fina"
+    },
+    {
+      "correct_answer": "A",
+      "kind": "单选题",
+      "my_answer": "A",
+      "number": 12,
+      "options": 4,
+      "qid": "406563197",
+      "score": "4.3",
+      "stem_head": "Items such as land, mach"
+    },
+    {
+      "correct_answer": "B",
+      "kind": "单选题",
+      "my_answer": "A",
+      "number": 13,
+      "options": 4,
+      "qid": "406563198",
+      "score": "0",
+      "stem_head": "On a company's balance s"
+    },
+    {
+      "correct_answer": "B",
+      "kind": "单选题",
+      "my_answer": "B",
+      "number": 14,
+      "options": 4,
+      "qid": "406563199",
+      "score": "4.4",
+      "stem_head": "The company's __________"
+    },
+    {
+      "correct_answer": "A",
+      "kind": "单选题",
+      "my_answer": "A",
+      "number": 15,
+      "options": 4,
+      "qid": "406563200",
+      "score": "4.4",
+      "stem_head": "After a thorough interna"
+    },
+    {
+      "correct_answer": "A",
+      "kind": "单选题",
+      "my_answer": "A",
+      "number": 16,
+      "options": 4,
+      "qid": "406563201",
+      "score": "4.4",
+      "stem_head": "what does the phrase \"ac"
+    },
+    {
+      "correct_answer": "B",
+      "kind": "单选题",
+      "my_answer": "B",
+      "number": 17,
+      "options": 4,
+      "qid": "406563202",
+      "score": "4.4",
+      "stem_head": "Its market value plunged"
+    },
+    {
+      "correct_answer": "B",
+      "kind": "单选题",
+      "my_answer": "B",
+      "number": 18,
+      "options": 4,
+      "qid": "406563203",
+      "score": "4.4",
+      "stem_head": "What is the primary purp"
+    },
+    {
+      "correct_answer": "A",
+      "kind": "单选题",
+      "my_answer": "D",
+      "number": 19,
+      "options": 4,
+      "qid": "406563204",
+      "score": "0",
+      "stem_head": "In the context of a bala"
+    },
+    {
+      "correct_answer": "D",
+      "kind": "单选题",
+      "my_answer": "B",
+      "number": 20,
+      "options": 4,
+      "qid": "406563205",
+      "score": "0",
+      "stem_head": "If an accountant is prep"
+    },
+    {
+      "correct_answer": "B",
+      "kind": "单选题",
+      "my_answer": "C",
+      "number": 21,
+      "options": 4,
+      "qid": "406563206",
+      "score": "0",
+      "stem_head": "What is the primary purp"
+    },
+    {
+      "correct_answer": "C",
+      "kind": "单选题",
+      "my_answer": "B",
+      "number": 22,
+      "options": 4,
+      "qid": "406563207",
+      "score": "0",
+      "stem_head": "Which of the following i"
+    },
+    {
+      "correct_answer": "A",
+      "kind": "单选题",
+      "my_answer": "A",
+      "number": 23,
+      "options": 4,
+      "qid": "406563208",
+      "score": "4.4",
+      "stem_head": "What does \"liquidating\" "
+    }
+  ],
+  "score": "65.1",
+  "sections": [
+    {
+      "count": 23,
+      "full_score": 100,
+      "title": "一. 单选题（共23题，100分）"
+    }
+  ],
+  "title": "Unit 6 期末复习（线上打卡6+加分）结束篇",
+  "type": "HwResultPage",
+  "window": "作答时间: 11-24 09:51 至"
+}

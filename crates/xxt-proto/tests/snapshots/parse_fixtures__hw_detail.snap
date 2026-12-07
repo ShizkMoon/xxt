@@ -1,0 +1,25 @@
+---
+source: crates/xxt-proto/tests/parse_fixtures.rs
+expression: dowork_digest(&parsed)
+---
+{
+  "action_url": "/mooc-ans/work/addStudentWorkNewWeb?_classId=300000013&courseid=300000014&token=11112222333344445555666677778884&totalQuestionNum=11112222333344445555666677778885&wMicroNodeId=",
+  "declared_count": 1,
+  "form_fields": 16,
+  "full_score": 100,
+  "question_count": 1,
+  "questions": [
+    {
+      "answer_type": "4",
+      "attachment": "数字绘画大作业.docx",
+      "kind": "简答题",
+      "number": 1,
+      "options": 0,
+      "qid": "406282326",
+      "stem_head": ""
+    }
+  ],
+  "title": "大作业",
+  "type": "DoworkPage",
+  "window": "作答时间: 11-02 10:00 至 11-24 00:00"
+}

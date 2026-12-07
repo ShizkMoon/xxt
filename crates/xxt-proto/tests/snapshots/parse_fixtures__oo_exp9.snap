@@ -1,0 +1,43 @@
+---
+source: crates/xxt-proto/tests/parse_fixtures.rs
+expression: dowork_digest(&parsed)
+---
+{
+  "action_url": "/mooc-ans/work/addStudentWorkNewWeb?_classId=300000007&courseid=300000008&token=11112222333344445555666677778886&totalQuestionNum=11112222333344445555666677778887&wMicroNodeId=",
+  "declared_count": 3,
+  "form_fields": 18,
+  "full_score": 100,
+  "question_count": 3,
+  "questions": [
+    {
+      "answer_type": "8",
+      "attachment": "实验9(1).pdf",
+      "kind": "其它",
+      "number": 1,
+      "options": 0,
+      "qid": "406450636",
+      "stem_head": "//提交内容：拍一张清晰可见的包含[屏幕]和[你"
+    },
+    {
+      "answer_type": "8",
+      "attachment": "实验9(2).pdf",
+      "kind": "其它",
+      "number": 2,
+      "options": 0,
+      "qid": "406450638",
+      "stem_head": "// 提交两张清晰可见的照片 1. `Playe"
+    },
+    {
+      "answer_type": "8",
+      "attachment": null,
+      "kind": "其它",
+      "number": 3,
+      "options": 0,
+      "qid": "406450641",
+      "stem_head": "//本题提交的是[手写答案]的清晰照片,要求内容"
+    }
+  ],
+  "title": "实验9",
+  "type": "DoworkPage",
+  "window": "作答时间: 11-24 10:38 至 11-30 12:00"
+}

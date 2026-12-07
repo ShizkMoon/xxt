@@ -1,0 +1,271 @@
+//! 会话：cookie jar、登录态探测、登录。协议层的 HTTP 出口都从这里走。
+//!
+//! cookie 的持久化不在这里做（D2：proto 不落盘）。`CookiePersist` 是注入缝，
+//! 实现在根 package，密钥与 SQLite 都归它管。
+
+pub mod login;
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use crate::endpoints::{Endpoint, BASE, COURSE_LIST, LOGIN};
+use crate::error::ProtoError;
+use crate::model::Course;
+use crate::parse;
+use crate::transport::{classify, is_login_page, Method, Request, Response, Transport, Verdict};
+
+/// 个人资料。`uid`/`fid` 是登录态的标志字段，缺了就是没登录或页面改版；
+/// `name`/`school` 只用于展示，取不到就给 null，不编造。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    pub name: Option<String>,
+    pub school: Option<String>,
+    pub uid: String,
+    pub fid: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CookieJar {
+    cookies: BTreeMap<String, String>,
+}
+
+impl CookieJar {
+    pub fn from_map(cookies: BTreeMap<String, String>) -> Self {
+        Self { cookies }
+    }
+
+    pub fn to_map(&self) -> BTreeMap<String, String> {
+        self.cookies.clone()
+    }
+
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.cookies.get(name).map(String::as_str)
+    }
+
+    pub fn len(&self) -> usize {
+        self.cookies.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cookies.is_empty()
+    }
+
+    /// 只取 `name=value`，属性（Path/Expires）丢弃——与旧读侧 `_save_cookies`
+    /// 的持久化口径一致，会话靠服务端每次下发的 cookie 自我维持。
+    fn absorb(&mut self, set_cookies: &[String]) {
+        for header in set_cookies {
+            // 无属性的 Set-Cookie（name=value）也要收：split_once(';') 会把整条丢弃。
+            let pair = header.split(';').next().unwrap_or_default();
+            let Some((name, value)) = pair.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            self.cookies
+                .insert(name.to_owned(), value.trim().to_owned());
+        }
+    }
+}
+
+/// cookie 持久化缝。实现方决定加密、落哪张表、密钥从哪来（根 package 的 `store::cookies`）。
+pub trait CookiePersist: Send + Sync {
+    fn load(&self) -> Result<Option<BTreeMap<String, String>>, ProtoError>;
+    fn save(&self, cookies: &BTreeMap<String, String>) -> Result<(), ProtoError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginState {
+    LoggedIn(Profile),
+    LoggedOut,
+}
+
+pub struct Session<T: Transport> {
+    transport: T,
+    jar: CookieJar,
+}
+
+impl<T: Transport> Session<T> {
+    pub fn new(transport: T) -> Self {
+        Self {
+            transport,
+            jar: CookieJar::default(),
+        }
+    }
+
+    pub fn with_jar(transport: T, jar: CookieJar) -> Self {
+        Self { transport, jar }
+    }
+
+    pub fn jar(&self) -> &CookieJar {
+        &self.jar
+    }
+
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+
+    /// 发一个端点请求，按 `transport::classify` 的判定重试或失败。
+    /// params 在 GET 上拼查询串，在 POST 上作表单体。
+    pub async fn call(
+        &mut self,
+        endpoint: &Endpoint,
+        params: Vec<(String, String)>,
+    ) -> Result<Response, ProtoError> {
+        let request = Request {
+            method: endpoint.method,
+            url: endpoint.url.to_owned(),
+            query: match endpoint.method {
+                Method::Get => params.clone(),
+                Method::Post => Vec::new(),
+            },
+            form: match endpoint.method {
+                Method::Post => params,
+                Method::Get => Vec::new(),
+            },
+        };
+        let response = self.send_with_policy(request).await?;
+        self.jar.absorb(&response.set_cookies);
+        Ok(response)
+    }
+
+    async fn send_with_policy(&mut self, request: Request) -> Result<Response, ProtoError> {
+        let method = request.method;
+        let mut attempt = 0usize;
+        loop {
+            let outcome = self.transport.send(request.clone()).await;
+            let (status, location, body) = match &outcome {
+                Ok(resp) => (
+                    Some(resp.status),
+                    resp.location.as_deref(),
+                    resp.body.as_str(),
+                ),
+                Err(_) => (None, None, ""),
+            };
+            match classify(method, attempt, status, location, body) {
+                Verdict::Ok => return outcome,
+                Verdict::LoginPage => return Err(ProtoError::Auth),
+                Verdict::Captcha => return Err(ProtoError::Captcha),
+                Verdict::Uncertain if request.url == LOGIN.url => {
+                    // 登录不是业务写：撞 9010 是账号被风控暂停（D8：Captcha=3），5xx/超时是
+                    // 会话没建立起来的传输失败。两条都不进 pending_writes。
+                    return Err(if crate::transport::is_antispider(location, body) {
+                        ProtoError::Captcha
+                    } else {
+                        ProtoError::Transport(format!(
+                            "登录请求未完成（HTTP {}）",
+                            status
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| "无响应".into())
+                        ))
+                    });
+                }
+                Verdict::Uncertain => {
+                    return Err(ProtoError::UncertainWrite(format!(
+                        "{} {} 结果不确定（HTTP {}）",
+                        if method == Method::Get { "GET" } else { "POST" },
+                        request.url,
+                        status
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| "无响应".into())
+                    )))
+                }
+                Verdict::Failed => {
+                    return Err(match outcome {
+                        Err(err) => err,
+                        Ok(resp) => ProtoError::Transport(format!(
+                            "{} 返回 HTTP {}",
+                            request.url, resp.status
+                        )),
+                    })
+                }
+                Verdict::Retry { delay_secs } => {
+                    tracing::debug!(
+                        url = %request.url,
+                        attempt,
+                        delay_secs,
+                        "请求失败，退避后重试"
+                    );
+                    tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    /// 登录态探测：拉 `i.chaoxing.com/base`，正文是登录页就算未登录，否则按资料页解析。
+    pub async fn probe(&mut self) -> Result<LoginState, ProtoError> {
+        let response = match self.call(&BASE, Vec::new()).await {
+            Ok(response) => response,
+            // 被 302 到登录页等价于「未登录」，不是错误。
+            Err(ProtoError::Auth) => return Ok(LoginState::LoggedOut),
+            Err(err) => return Err(err),
+        };
+        // 非 200 一律按未登录：登录态下这个端点只会 200，其余（302 到登录页之外的 4xx/5xx
+        // 已被 classify 拦下）说明该账号在这台机器上没有有效会话。空响应回放也走这条。
+        if response.status != 200 || is_login_page(&response.body) {
+            return Ok(LoginState::LoggedOut);
+        }
+        Ok(LoginState::LoggedIn(parse::profile::parse_profile(
+            &response.body,
+        )?))
+    }
+
+    /// 账号密码登录。成功与否看 `status` 字段；cookie 由响应头吸收进 jar。
+    pub async fn login(&mut self, phone: &str, password: &str) -> Result<(), ProtoError> {
+        let response = self
+            .call(&LOGIN, login::form_params(phone, password))
+            .await?;
+        let body: serde_json::Value = serde_json::from_str(&response.body).map_err(|_| {
+            ProtoError::LoginRejected(format!(
+                "登录响应不是 JSON（HTTP {}）：{}",
+                response.status,
+                head(&response.body, 120)
+            ))
+        })?;
+        if body.get("status").and_then(serde_json::Value::as_bool) == Some(true) {
+            return Ok(());
+        }
+        let message = body
+            .get("msg2")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| body.get("message").and_then(serde_json::Value::as_str))
+            .unwrap_or("登录失败（账号密码错误或需要额外验证）");
+        Err(ProtoError::LoginRejected(message.to_owned()))
+    }
+
+    /// 我学的课程列表。`fid` 来自登录态资料页，课表相关的 `active` 由调用方叠加。
+    pub async fn courses(&mut self, fid: &str) -> Result<Vec<Course>, ProtoError> {
+        let response = self
+            .call(
+                &COURSE_LIST,
+                params(&[
+                    ("courseType", "1"),
+                    ("courseFid", fid),
+                    ("courseTeacherid", "0"),
+                    ("courseOrderBy", "0"),
+                ]),
+            )
+            .await?;
+        parse::courses::parse_courses(&response.body)
+    }
+}
+
+pub fn params(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+/// 错误里带响应体片段，但空体要显式说「空」：否则消息以冒号收尾，看不出是没内容还是没取到。
+fn head(body: &str, limit: usize) -> String {
+    let head: String = body.chars().take(limit).collect();
+    let head = head.trim();
+    if head.is_empty() {
+        "<空响应>".to_owned()
+    } else {
+        head.to_owned()
+    }
+}

@@ -1,0 +1,196 @@
+---
+source: crates/xxt-proto/tests/parse_fixtures.rs
+expression: dowork_digest(&parsed)
+---
+{
+  "action_url": "/mooc-ans/work/addStudentWorkNewWeb?_classId=300000004&courseid=300000003&token=11112222333344445555666677778881&totalQuestionNum=11112222333344445555666677778882&wMicroNodeId=",
+  "declared_count": 20,
+  "form_fields": 55,
+  "full_score": 100,
+  "question_count": 20,
+  "questions": [
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 1,
+      "options": 4,
+      "qid": "406563152",
+      "stem_head": "In the cut - throat worl"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 2,
+      "options": 4,
+      "qid": "406563153",
+      "stem_head": "The city council discove"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 3,
+      "options": 4,
+      "qid": "406563154",
+      "stem_head": "After losing three major"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 4,
+      "options": 4,
+      "qid": "406563155",
+      "stem_head": "The annual business expo"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 5,
+      "options": 4,
+      "qid": "406563156",
+      "stem_head": "Channel charges a _____ "
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 6,
+      "options": 4,
+      "qid": "406563157",
+      "stem_head": "The marketing team's pla"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 7,
+      "options": 4,
+      "qid": "406563158",
+      "stem_head": "The ______ employee, wit"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 8,
+      "options": 4,
+      "qid": "406563159",
+      "stem_head": "Some critics have a ____"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 9,
+      "options": 4,
+      "qid": "406563160",
+      "stem_head": "By sponsoring high - pro"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 10,
+      "options": 4,
+      "qid": "406563161",
+      "stem_head": "Solar Labs’ ________ to "
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 11,
+      "options": 4,
+      "qid": "406563162",
+      "stem_head": "When choosing between tw"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 12,
+      "options": 4,
+      "qid": "406563163",
+      "stem_head": "There are two job offers"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 13,
+      "options": 4,
+      "qid": "406563164",
+      "stem_head": "Which slogan aligns with"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 14,
+      "options": 4,
+      "qid": "406563165",
+      "stem_head": "Which slogan would most "
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 15,
+      "options": 4,
+      "qid": "406563166",
+      "stem_head": "When creating a new busi"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 16,
+      "options": 4,
+      "qid": "406563167",
+      "stem_head": "A good manager knows tha"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 17,
+      "options": 4,
+      "qid": "406563168",
+      "stem_head": "A coffee shop offers lac"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 18,
+      "options": 4,
+      "qid": "406563169",
+      "stem_head": "A cosmetics brand uses T"
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 19,
+      "options": 4,
+      "qid": "406563170",
+      "stem_head": "A bakery opens a pop-up "
+    },
+    {
+      "answer_type": "0",
+      "attachment": null,
+      "kind": "单选题",
+      "number": 20,
+      "options": 4,
+      "qid": "406563171",
+      "stem_head": "A tech startup prices it"
+    }
+  ],
+  "title": "Unit 5 期末复习（线上打卡5+加分）",
+  "type": "DoworkPage",
+  "window": "作答开始时间: 11-16 11:25"
+}

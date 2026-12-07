@@ -1,0 +1,7 @@
+# 宿主工具链固定为 windows-gnu：本机的 rustup 默认宿主（msvc）没有 C++ 链接器
+# （link.exe 缺失），无法产出 exe。gnu 宿主自带 mingw 运行时且以 crt-static 为默认，
+# 产物只导入系统 DLL（见 .cargo/config.toml）。交叉目标仍用 `--target` 指定，
+# 不受这里的 channel 影响。
+[toolchain]
+channel = "stable-x86_64-pc-windows-gnu"
+components = ["rustfmt", "clippy"]

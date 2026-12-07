@@ -1,0 +1,22 @@
+# 单文件产物：MSVC 目标静态链接 CRT（D19 的「Windows 单文件」项）。
+#
+# 默认的 x86_64-pc-windows-msvc 产出会导入 VCRUNTIME140.dll 与 api-ms-win-crt-*.dll，
+# 目标机没装 VC++ 运行库时直接起不来。+crt-static 把这些静态链接进 exe，
+# 剩下的导入项只剩系统 DLL。
+#
+# windows-gnu 目标本身就以 crt-static 为默认（静态链接 mingw 运行时），无需重复声明。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# windows-gnu 用系统 mingw-w64 的链接库而不是 rustc 自带的那份。
+# 自带的那份是旧版 msvcrt 构建，缺 __mingw_snprintf 之类新符号，和本机 gcc 16 编出来的
+# C 对象（rusqlite 的 SQLite 源码）对不上，链接期会报 undefined reference。
+#
+# 前提：`C:\msys64\mingw64\bin` 在新开的 shell 的 PATH 上（本机已写入用户级 PATH）。
+# 缺了会在 raw-dylib 依赖上报 `error calling dlltool 'dlltool.exe': program not found`，
+# 或让 cc-rs 报 `failed to find tool "gcc.exe"`。这里不写死路径，换机器时配 PATH 即可。
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-self-contained=no"]

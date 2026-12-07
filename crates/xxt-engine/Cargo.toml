@@ -1,0 +1,10 @@
+[package]
+name = "xxt-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "刷课与作业执行引擎：8 态状态机、pacing、worker 池、事件发布（不直连数据库与网络）"
+
+[dependencies]
+thiserror.workspace = true

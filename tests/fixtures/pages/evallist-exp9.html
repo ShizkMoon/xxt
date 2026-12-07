@@ -1,0 +1,117 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+
+<script>
+    _HOST_ = "//mooc1.chaoxing.com";
+    _CP_ = "/mooc-ans";
+    _HOST_CP1_ = "//mooc1.chaoxing.com/mooc-ans";
+    // _HOST_CP2_ = _HOST_ + _CP_;
+    _HOST_CP2_ = _CP_;
+</script><head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+<title>作业互评</title>
+<link rel="stylesheet" type="text/css" href="//mooc1.chaoxing.com/mooc-ans/mooc2/css/common.css?v=2025-0424-1038" />
+<link rel="stylesheet" type="text/css" href="//mooc1.chaoxing.com/mooc-ans/mooc2/css/taskStudent.css?v=2023-1019-1800"/>
+<script type="text/javascript" src="//mooc-res2.chaoxing.com/mooc-ans/js/common/jquery.min.js"></script>
+<script type="text/javascript" src="//mooc-res2.chaoxing.com/mooc-ans/js/common/jquery-migrate.min.js"></script></head>
+<body>
+<div class="subNav">互评</div>
+<div class="het40"></div>
+<!--导航结束-->
+<div class="main1200">
+	<div class="pad30lr">
+		<h2 class="taskTitle padTop30">实验9</h2>
+		<p class="hpInfo">互评时间：11-30 12:05 至 12-02 14:00</p>
+		<p class="hpInfo padTop5">共 3 份作业</p>
+		<div class="fanyaTask padTop0" id="fanyaData">
+			<div class="dataCon">
+				<div class="dataHead">
+					<ul class="dataHead_th">
+						<li class="dataHead_name">姓名</li>
+						<li class="dataHead_wid16">学号/账号</li>
+						<li class="dataHead_wid22">班级</li>
+						<li class="dataHead_wid16">互评时间</li>
+						<li class="dataHead_wid13">成绩</li>
+						<li class="dataHead_wid10">操作</li>
+					</ul>
+				</div>
+				<div class="dataBody">
+															<ul class="dataBody_td">
+						<li class="dataBody_name madleCenter">
+							<a href="javascript:;">
+																***
+															</a>
+													</li>
+						<li class="dataBody_StudentID">
+														***
+													</li>
+						<li class="dataBody_class">
+							<span>
+															***
+														</span>
+						</li>
+						<li class="dataBody_time">11-30 12:05</li>
+						<li class="dataBody_result"></li>
+						<li class="dataBody_piyue">
+																														<a href="javascript:;" onclick="evalMark(3447403, 500000004);">批阅</a>
+																											</li>
+					</ul>
+										<ul class="dataBody_td">
+						<li class="dataBody_name madleCenter">
+							<a href="javascript:;">
+																***
+															</a>
+													</li>
+						<li class="dataBody_StudentID">
+														***
+													</li>
+						<li class="dataBody_class">
+							<span>
+															***
+														</span>
+						</li>
+						<li class="dataBody_time">11-30 12:05</li>
+						<li class="dataBody_result"></li>
+						<li class="dataBody_piyue">
+																														<a href="javascript:;" onclick="evalMark(3447402, 500000006);">批阅</a>
+																											</li>
+					</ul>
+										<ul class="dataBody_td">
+						<li class="dataBody_name madleCenter">
+							<a href="javascript:;">
+																***
+															</a>
+													</li>
+						<li class="dataBody_StudentID">
+														***
+													</li>
+						<li class="dataBody_class">
+							<span>
+															***
+														</span>
+						</li>
+						<li class="dataBody_time">11-30 12:05</li>
+						<li class="dataBody_result"></li>
+						<li class="dataBody_piyue">
+																														<a href="javascript:;" onclick="evalMark(3447401, 500000005);">批阅</a>
+																											</li>
+					</ul>
+									</div>
+			</div>			
+		</div>
+	</div>
+</div>
+<script>
+
+function evalView(evaluationId, markedAnswerId) {
+	var url = _HOST_CP2_ + "/mooc2/work/eval-view?courseId=300000008&classId=300000007&cpi=100000002&workId=500000003&enc=5483ca45952bfd9d9e60a7d3a38ec8bd&answerId=" + markedAnswerId + "&evaluationId=" + evaluationId;
+	window.open(url);
+}
+
+function evalMark(evaluationId, markedAnswerId) {
+	var url = _HOST_CP2_ + "/mooc2/work/eval-mark?courseId=300000008&classId=300000007&cpi=100000002&workId=500000003&enc=5483ca45952bfd9d9e60a7d3a38ec8bd&answerId=" + markedAnswerId + "&evaluationId=" + evaluationId;
+	window.open(url);
+}
+</script>
+</body>
+</html>
