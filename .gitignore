@@ -1,0 +1,9 @@
+/target
+/data
+*.sqlite
+*.sqlite-*
+cookies*.json
+session_cookies*.json
+.env
+.DS_Store
+Thumbs.db
