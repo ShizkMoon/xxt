@@ -5,6 +5,8 @@
 use anyhow::Error;
 use xxt_proto::error::ProtoError;
 
+use crate::app::probe::ProbeHalt;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitCode {
     Ok,
@@ -37,6 +39,10 @@ impl ExitCode {
 
     /// 错误信封里的 `type`：与错误类同名，脚本按它分流。
     pub fn error_type(error: &Error) -> &'static str {
+        // ProbeHalt 与退出码 3 同语义：信封 type 标 Captcha，脚本按 type 分流所见一致。
+        if error.downcast_ref::<ProbeHalt>().is_some() {
+            return "Captcha";
+        }
         match error.downcast_ref::<ProtoError>() {
             Some(ProtoError::Transport(_)) => "Transport",
             Some(ProtoError::Auth | ProtoError::LoginRejected(_)) => "Auth",
@@ -50,6 +56,11 @@ impl ExitCode {
     }
 
     pub fn of(error: &Error) -> Self {
+        // 探针停跑是根 package 自己的错误类型（写侧非 200 或响应含 9010），不在 ProtoError
+        // 七类里。roadmap §3 与 D27 都把它定为退出码 3，不与 Transport 合并。
+        if error.downcast_ref::<ProbeHalt>().is_some() {
+            return ExitCode::Captcha;
+        }
         match error.downcast_ref::<ProtoError>() {
             Some(ProtoError::Auth | ProtoError::LoginRejected(_)) => ExitCode::Auth,
             Some(ProtoError::Captcha) => ExitCode::Captcha,

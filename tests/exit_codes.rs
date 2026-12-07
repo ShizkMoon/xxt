@@ -1,5 +1,6 @@
 //! 退出码映射（D8）：七类错误 + SIGINT，一个枚举收口。
 
+use xxt::app::probe::ProbeHalt;
 use xxt::cli::exit::{envelope, ExitCode};
 use xxt_proto::error::ProtoError;
 
@@ -49,4 +50,23 @@ fn exit_codes_cover_every_error_class() {
         json,
         r#"{"ok":false,"error":{"type":"Auth","message":"未登录"}}"#
     );
+}
+
+#[test]
+fn probe_halt_exits_with_the_captcha_code() {
+    // 写侧 9010 与写侧任何非 200 都交 ProbeHalt；roadmap §3 与 D27 定为退出码 3。
+    // 曾经落进 `_ => Transport(1)`，与文档相反，这条锁住那条分支。
+    let error = anyhow::Error::new(ProbeHalt {
+        status: 200,
+        detail: "响应命中 9010 / antispider".to_owned(),
+    });
+    assert_eq!(ExitCode::of(&error), ExitCode::Captcha);
+    assert_eq!(ExitCode::of(&error).code(), 3);
+
+    // 非 200 同样停跑，不按 Transport 重试。
+    let forbidden = anyhow::Error::new(ProbeHalt {
+        status: 403,
+        detail: "第 1 跳 HTTP 403".to_owned(),
+    });
+    assert_eq!(ExitCode::of(&forbidden).code(), 3);
 }

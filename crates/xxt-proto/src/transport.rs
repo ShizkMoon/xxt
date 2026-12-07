@@ -5,6 +5,8 @@
 //! 全是纯函数 `classify`，`Session` 只按它的判定执行，策略因此可以离线单测。
 
 use std::collections::VecDeque;
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::{Mutex, Once};
 
 use crate::error::ProtoError;
@@ -39,6 +41,12 @@ pub struct Request {
     pub url: String,
     pub query: Vec<(String, String)>,
     pub form: Vec<(String, String)>,
+    /// `Referer`。多数读接口不校验它，但 `ananas/status` 与任务是上报会把没有它
+    /// 的请求直接 403（2026-12-07 实测，见 docs/design/m1-spike.md）。
+    pub referer: Option<String>,
+    /// 请求要带的 `Cookie` 头，`name=value` 对；空表示不带。
+    /// 由 `session::Session` 从 jar 填进来：jar 是唯一真源，transport 不认识会话。
+    pub cookies: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -55,6 +63,41 @@ pub struct Response {
 #[allow(async_fn_in_trait)]
 pub trait Transport: Send + Sync {
     async fn send(&self, request: Request) -> Result<Response, ProtoError>;
+
+    /// 二进制取回，正文逐块写进 `request.path`。资料下载走 CDN，正文是 PDF/ZIP，
+    /// 按 `text()` 读会把非 UTF-8 字节洗成一串 U+FFFD，落盘的文件就废了。
+    /// 默认实现报「不支持」：只有真网实现需要它。
+    async fn fetch_binary(&self, request: BinaryRequest) -> Result<BinaryResponse, ProtoError> {
+        Err(ProtoError::Transport(format!(
+            "该 Transport 不支持二进制下载：{}",
+            request.url
+        )))
+    }
+}
+
+/// 二进制请求：一次 GET，正文按块写进 `path`，不在内存里攒整个文件。
+///
+/// 不经过 `classify` 的退避阶梯：下载是 GET，中途断掉重试一次是安全的，重试次数由
+/// 调用方（`Session::download_material` 的 202 重试）决定。
+#[derive(Clone, Debug)]
+pub struct BinaryRequest {
+    pub url: String,
+    pub referer: Option<String>,
+    /// 与 `Request::cookies` 同源，由 `Session` 从 jar 填：CDN 与下载入口共享同一个
+    /// 会话（旧读侧 `client.py:768-783` 用的是同一个 `requests.Session`）。
+    pub cookies: Vec<(String, String)>,
+    /// 落盘目标。文件由传输层创建并截断，调用方负责目录存在与重名。
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BinaryResponse {
+    pub status: u16,
+    pub location: Option<String>,
+    /// `Content-Disposition` 原文；文件名（含 UTF-8 编码版）从这里取。
+    pub content_disposition: Option<String>,
+    /// 已写进 `BinaryRequest::path` 的字节数。非 200 时是 0：那种响应没有落盘。
+    pub bytes: u64,
 }
 
 /// reqwest 实现。故意关闭自动跟随重定向：写请求的「3xx 跳登录页 = 确定未写入」
@@ -92,11 +135,56 @@ fn install_crypto_provider() {
     });
 }
 
+/// `name=value; name2=value2`。空列表返回 `None`，不发明一个空 `Cookie` 头。
+fn cookie_header(cookies: &[(String, String)]) -> Option<String> {
+    if cookies.is_empty() {
+        return None;
+    }
+    Some(
+        cookies
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
+/// 把响应正文逐块写进 `sink`，返回写了几字节。峰值内存只有当前这一块。
+///
+/// 用 std 的文件 IO：xxt-proto 的 tokio 只开了 `time` feature，为一次下载给整个
+/// 协议层加 `fs`/`io-util` 不划算，而这里的写是 CLI 单条命令的串行小追加。
+async fn write_body(
+    resp: &mut reqwest::Response,
+    sink: &mut impl Write,
+) -> Result<u64, ProtoError> {
+    let mut written = 0u64;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| ProtoError::Transport(format!("下载中断（已写 {written} 字节）：{e}")))?
+    {
+        sink.write_all(&chunk)
+            .map_err(|e| ProtoError::Transport(format!("写下载文件失败：{e}")))?;
+        written += chunk.len() as u64;
+    }
+    sink.flush()
+        .map_err(|e| ProtoError::Transport(format!("写下载文件失败：{e}")))?;
+    Ok(written)
+}
+
 impl Transport for HttpTransport {
     async fn send(&self, request: Request) -> Result<Response, ProtoError> {
         let builder = match request.method {
             Method::Get => self.client.get(&request.url).query(&request.query),
             Method::Post => self.client.post(&request.url).form(&request.form),
+        };
+        let builder = match &request.referer {
+            Some(referer) => builder.header(reqwest::header::REFERER, referer),
+            None => builder,
+        };
+        let builder = match cookie_header(&request.cookies) {
+            Some(value) => builder.header(reqwest::header::COOKIE, value),
+            None => builder,
         };
         let resp = builder
             .send()
@@ -125,6 +213,64 @@ impl Transport for HttpTransport {
             body,
             set_cookies,
         })
+    }
+
+    async fn fetch_binary(&self, request: BinaryRequest) -> Result<BinaryResponse, ProtoError> {
+        let builder = self.client.get(&request.url);
+        let builder = match &request.referer {
+            Some(referer) => builder.header(reqwest::header::REFERER, referer),
+            None => builder,
+        };
+        let builder = match cookie_header(&request.cookies) {
+            Some(value) => builder.header(reqwest::header::COOKIE, value),
+            None => builder,
+        };
+        let mut resp = builder
+            .send()
+            .await
+            .map_err(|e| ProtoError::Transport(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let content_disposition = resp
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        // 只有 200 的正文是文件：202（CDN 还在打包）与 4xx/5xx 的正文是提示页，
+        // 落盘只会把错误页写成用户要的文件。
+        if status != 200 {
+            return Ok(BinaryResponse {
+                status,
+                location,
+                content_disposition,
+                bytes: 0,
+            });
+        }
+        let mut file = std::fs::File::create(&request.path).map_err(|err| {
+            ProtoError::Transport(format!("建不了下载文件 {}：{err}", request.path.display()))
+        })?;
+        let mut sink = std::io::BufWriter::with_capacity(64 * 1024, &mut file);
+        let written = write_body(&mut resp, &mut sink).await;
+        // 先释放句柄再删：Windows 上打开着的文件删不掉。
+        drop(sink);
+        drop(file);
+        match written {
+            Ok(bytes) => Ok(BinaryResponse {
+                status,
+                location,
+                content_disposition,
+                bytes,
+            }),
+            Err(err) => {
+                // 半截文件不能留在下载目录里冒充完整文件。
+                let _ = std::fs::remove_file(&request.path);
+                Err(err)
+            }
+        }
     }
 }
 
@@ -192,6 +338,12 @@ pub(crate) fn is_antispider(location: Option<&str>, body: &str) -> bool {
         }
     }
     body.contains("9010") && body.contains("验证码")
+}
+
+/// 9010 判定的对外版本：上报探针必须把「撞验证码，当天停跑」与普通失败分开，
+/// 而 `is_antispider` 原本只在 `Session` 内部用。
+pub fn is_antispider_response(response: &Response) -> bool {
+    is_antispider(response.location.as_deref(), &response.body)
 }
 
 fn is_login_location(location: Option<&str>) -> bool {

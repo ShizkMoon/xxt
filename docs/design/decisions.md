@@ -153,3 +153,63 @@ Gitee 检索 API 返回空（草案 §2）；封号率无公开数据（草案 �
 - brush plan 对同一课程重跑 = INSERT OR IGNORE：已存在 (profile_id, knowledge_id, jobid) 的行一律不动，state 保持原样。理由：plan 重跑必须无副作用，否则一次误操作就把人工暂停的作业重新排队。
 - 复活路径唯一且人工：brush plan --retry 把 Failed/Dead/Unconfirmed 行重排为 Queued（attempts 归零），Done/Skipped/Paused 不动。
 - Dead 是常态终态，无自动复活；删掉 --retry 的损失：Dead 任务点永久停留，只能手改数据库。
+
+## D23 multimedia/log 两前缀都注册，mooc-ans 为默认
+
+- `MediaLogPrefix` 收 `MoocAns` / `Legacy` 两值，各自拼 `multimedia/log/a/{cpi}/{dtoken}` 与 `multimedia/log/{cpi}/{dtoken}`（crates/xxt-proto/src/endpoints.rs 媒体任务点区），`is_default()` 只对 `MoocAns` 为真。
+- 依据：播放器上报地址由页面里的 `reportUrl` 直接给出，形如 `https://mooc1.chaoxing.com/multimedia/log/a/{cpi}/{dtoken}`，带 `/a`（真实坐标见 m1-spike.md §1）。真跳实测该形态返回 200（docs/design/m1-spike.md §2）。
+- legacy 前缀本轮只收到 403（缺参所致，非路径问题），没有一份独立证据证明它能 200，因此保留但不当默认。
+- 删掉 legacy 的损失：真机若出现无 `/a` 的 reportUrl，spike 的 `--prefix legacy` 不可用，回放 fixture 少一维。
+
+## D24 上报参数集照播放器逐字抄，`videoFaceCaptureEnc` 必带
+
+- 16 个 query 参数，顺序照播放器 reportUrl：`clazzId` `playingTime` `duration` `clipTime` `objectId` `otherInfo` `courseId` `jobid` `userid` `isdrag` `view` `enc` `rt` `videoFaceCaptureEnc` `dtype` `_t`（crates/xxt-proto/src/media.rs:102-123）。常量段 `view=pc`、`rt=0.9`、`dtype=Video`，`_t` 是毫秒时间戳。
+- `clipTime` 恒为 `0_{duration}`；`otherInfo` 只取 attachment 的 `otherInfo` 里第一个 `&` 之前那段，`courseId` 单列而不是留在 otherInfo 里。
+- `videoFaceCaptureEnc` 必须出现在 query 里，值为空串。缺它服务端回 403 的 HTML 错误页，正文写「【9011】很抱歉，您没有权限访问这个页面！code=6」，并回显 userid 与请求时间；本轮实测 6 次（docs/design/m1-spike.md §2.2）。
+- 删掉这条一致的损失：上报永远 403，且报错文案（9011/code=6）跟参数名毫无关系，排查会走错方向。
+
+## D25 enc 与拼接顺序锁进 4 个向量
+
+- `enc = md5("[clazzId][userid][jobid][objectId][playingTime*1000][d_yHJ!$pdA~5][duration*1000][clipTime]")`，六段十进制整数 + 两个字符串直接相接，盐 `d_yHJ!$pdA~5` 在 playingTime 与 duration 之间（crates/xxt-proto/src/media.rs `enc_source`/`enc`）。
+- `tests/enc_vector.rs` 锁四个向量：AES 密文（M0 遗留）、参数顺序、独立实现对拍、以及拼接顺序字面量（末段断言以 `[d_yHJ!$pdA~5][750000][0_750]` 结尾，前段逐字段比对）。
+- 两个独立对拍值（uid 此处打码；完整字面量只在 crates/xxt-proto/tests/enc_vector.rs，勿再扩散）：`(300000002,100***001,1700000000000001,a0b1c2d3e4f5061728394a5b6c7d8e9f,58,2901) → c8a5f508285c0b7f82853f1d8fee86fe`；`(300000012,100***001,1700000000000002,b1c2d3e4f5061728394a5b6c7d8e9f00,0,750) → 21c4f72bf52124bf16a360917ed3d452`（python hashlib 独立算，非本仓库代码）。
+- 删掉拼接顺序这条测试的损失：将来有人「整理」参数顺序，测试全绿而线上 403。
+
+## D26 上报响应以 isPassed 为唯一必需键，playTime 可缺
+
+- `parse_report` 只硬要求 `isPassed`（接受 bool 与 0/1，别名 `ispassed`/`IsPassed`）；`playTime`（别名 `playtime`/`PlayTime`）与 `duration` 都是 `Option`。
+- 依据：真实 200 正文就是 `{"isPassed":false,"videoTimeLimit":false,"hasJobLimit":false}`，没有 playTime 也没有 duration（tests/fixtures/multimedia_log/mooc-ans__isdrag=3__jump=1__200.json）。
+- 缺 playTime 时不能拿 0 当服务端进度：探针用「本轮已发秒数」作为 next_play，否则第二跳会把进度退回 0。
+- `isPassed` 缺失才判 drift（`ProtoError::drift("multimedia/log", …)` 带正文前 200 字节）。删掉这条的损失：真有 playTime 的响应被误判改版，或反之把改版当成功。
+- fixture 分两组：6 份回放矩阵（1 份真采 + 5 份复本，`isPassed:false`）与 2 份手写真态（`synthetic__*`，锁 0/1 与布尔两种写法）。手写件不冒充采集，provenance 见 `tests/fixtures/multimedia_log/SOURCES.md`。
+
+## D27 真账号探针预算按跳计，9010 即停跑
+
+- `isdrag` 默认 3（Samueli924 插件 args，见前序调研），本轮真跳未翻真，**取值仍未验证**；0 与 4 留给下一个窗口。
+- 预算 10 跳按「对 multimedia/log 的 GET 次数」计（media.rs 的上报就是 GET），参数错误导致的 403 同样计入。本轮 7 次请求全部打在 isdrag=3 + mooc-ans 一个组合上（6 次 403 排参 + 1 次 200），0 与 4 两个变体并未触及；第 8 次换读侧时撞 9010（`ProtoError::Captcha`，crates/xxt-proto/src/error.rs），按纪律停跑。
+- 读侧 9010 与写侧 9010 同等处理：立刻退出码 3，不再重试，当天不再打任何真账号请求。报告里如实记剩余未答项（docs/design/m1-spike.md §6）。
+- 删掉这条纪律的损失：一次探针跑完成功刷课，账号进人机验证队列。
+
+## D28 notice 五键归一与读侧 JSON 形状（M2 实施裁定）
+
+- notice 输出五键 {title,sender,time,unread,content}；wire 的 isread "0"/"1" 归一为 unread 布尔（xuexitong_mcp/client.py:1026-1034 的字符串语义）。PRD §4 的「has(\"isread\")」单键抽检废弃，改为 has(\"sender\")/has(\"unread\")。
+- ics 除落盘外补 --json {path, events}（旧实现只写文件，cli.py 无 JSON 形态）；events 数与正文 VEVENT 数一致。
+- 删掉 unread 归一的损失：脚本消费方要自己认 "0"/"1" 字符串，与 courses.active 的布尔形态不一致。
+
+## D29 courses.active 判据收窄为「本周有课」
+
+- 旧读侧的 ★ 是整学期课表内出现过的课名（cli.py:287 `_term_schedule` → `fetch_schedule_full`，冷启动 20+ 请求 + store.json 缓存）；新实现 courses.active = 本周课表（schedule 单请求，src/app/read.rs `active_names`）。星标变少是接受的代价。
+- 旧语义的冷拉还要把课表 JSON 回写 store.json——违反 D3「服务端是真源不缓存」；新语义一次请求、零缓存，「这周要上课」对用户也更直白。
+- 删掉这条偏差记录的损失：parity 复跑时 courses 的 active 列永远 DIFF，查不出原因。
+
+## D30 账号级读节流（M3 写侧动工前落地）
+
+- 证据：2026-12-07 progress 全量扫描 36 门课背靠背 ~74-84 个请求（每门课只发一次，D9 的课程级 4s 对「每课一次」的扫描间隔贡献为零），数分钟内撞 9010（docs/design/acceptance/20261207-M2.md）。
+- 裁定：session 层加账号级最小间隔（读请求之间 1-2s 抖动，或 1 req/s 令牌桶 burst 3），课程级 4s 保留（同课多请求场景）；实现挂 M3 之前——写侧请求密度更高、更需要它。
+- 删掉它的损失：M2 命令逐条单跑没事，全量扫描（progress/ics/hw list --all）必撞 9010，账号反复进人机验证队列。
+
+## D31 读侧 9010/未登录中止整条命令，其余错误单课聚合
+
+- `fatal_for_account`（src/app/read.rs）：`ProtoError::Captcha|Auth` 直接向上抛（退出码 3/2，D8），不再当「这门课没拉到」继续打剩余课；其他错误（解析漂移、单课 404）保留 failed 聚合，命令照常出结果。
+- exam list 的 term_start 拉取同纪律：致命错误抛出，非致命（解析漂移）降级为不过滤。
+- 删掉这条的损失：账号被风控后，一条 courses 扫描把剩余 30 门课挨个再打一遍，风控加深。

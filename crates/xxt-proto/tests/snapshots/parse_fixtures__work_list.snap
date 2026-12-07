@@ -1,0 +1,40 @@
+---
+source: crates/xxt-proto/tests/parse_fixtures.rs
+expression: digest
+---
+{
+  "items": [
+    {
+      "class_id": "1122334",
+      "course_id": "23456789",
+      "index": 1,
+      "status": "待批阅",
+      "title": "第一章 函数与极限 作业",
+      "url": "https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=23456789&classId=1122334&cpi=99&workId=201&answerId=0&enc=w-201",
+      "work_id": "201"
+    },
+    {
+      "class_id": "1122334",
+      "course_id": "23456789",
+      "index": 2,
+      "status": "未交",
+      "title": "第二章 导数与微分 作业",
+      "url": "https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=23456789&classId=1122334&cpi=99&workId=202&answerId=0&enc=w-202",
+      "work_id": "202"
+    },
+    {
+      "class_id": "1122334",
+      "course_id": "23456789",
+      "index": 3,
+      "status": "已完成",
+      "title": "第三章 不定积分 作业",
+      "url": "https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=23456789&classId=1122334&cpi=99&workId=203&answerId=0&enc=w-203",
+      "work_id": "203"
+    }
+  ],
+  "progress": {
+    "done": 3,
+    "total": 6
+  },
+  "type": "HomeworkList"
+}

@@ -3,7 +3,12 @@
 //! cookie 的持久化不在这里做（D2：proto 不落盘）。`CookiePersist` 是注入缝，
 //! 实现在根 package，密钥与 SQLite 都归它管。
 
+pub mod cache;
+pub mod download;
 pub mod login;
+pub mod read;
+
+pub use read::{NoticeQuery, PanIndex};
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -23,6 +28,9 @@ pub struct Profile {
     pub uid: String,
     pub fid: String,
 }
+
+/// `probe` 跟随 3xx 的上限：实测一跳就够（`?ws=1`），留余量不追环。
+const BASE_REDIRECTS_MAX: usize = 3;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CookieJar {
@@ -44,6 +52,14 @@ impl CookieJar {
 
     pub fn len(&self) -> usize {
         self.cookies.len()
+    }
+
+    /// 整份 jar，给请求填 `Cookie` 头用。
+    pub fn pairs(&self) -> Vec<(String, String)> {
+        self.cookies
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -84,6 +100,8 @@ pub enum LoginState {
 pub struct Session<T: Transport> {
     transport: T,
     jar: CookieJar,
+    /// 课程页签名缓存 + 课程级最小间隔（D9）。同一进程内同一门课只打一次课程页。
+    course_pages: cache::CoursePageCache,
 }
 
 impl<T: Transport> Session<T> {
@@ -91,11 +109,16 @@ impl<T: Transport> Session<T> {
         Self {
             transport,
             jar: CookieJar::default(),
+            course_pages: cache::CoursePageCache::default(),
         }
     }
 
     pub fn with_jar(transport: T, jar: CookieJar) -> Self {
-        Self { transport, jar }
+        Self {
+            transport,
+            jar,
+            course_pages: cache::CoursePageCache::default(),
+        }
     }
 
     pub fn jar(&self) -> &CookieJar {
@@ -124,13 +147,58 @@ impl<T: Transport> Session<T> {
                 Method::Post => params,
                 Method::Get => Vec::new(),
             },
+            referer: None,
+            cookies: Vec::new(),
         };
         let response = self.send_with_policy(request).await?;
         self.jar.absorb(&response.set_cookies);
         Ok(response)
     }
 
+    /// 按完整 URL 发请求：给 URL 里带路径参数、装不进 `Endpoint.url` 的端点用
+    /// （`multimedia/log/a/{cpi}/{dtoken}`）。策略与 `call` 完全一致。
+    pub async fn call_url(
+        &mut self,
+        method: Method,
+        url: String,
+        params: Vec<(String, String)>,
+        referer: Option<String>,
+    ) -> Result<Response, ProtoError> {
+        let request = Request {
+            method,
+            url,
+            query: match method {
+                Method::Get => params.clone(),
+                Method::Post => Vec::new(),
+            },
+            form: match method {
+                Method::Post => params,
+                Method::Get => Vec::new(),
+            },
+            referer,
+            cookies: Vec::new(),
+        };
+        let response = self.send_with_policy(request).await?;
+        self.jar.absorb(&response.set_cookies);
+        Ok(response)
+    }
+
+    /// 单发一次，不套策略：写请求不重放（D6），结果由调用方自己判定。
+    ///
+    /// M1 的上报探针专用：撞上 9010 必须立刻停手，而读请求的 4/15/45s 退避会把
+    /// 「总预算 ≤10 跳」直接打穿。
+    pub async fn send_once(&mut self, request: Request) -> Result<Response, ProtoError> {
+        let mut request = request;
+        request.cookies = self.jar.pairs();
+        let response = self.transport.send(request).await?;
+        self.jar.absorb(&response.set_cookies);
+        Ok(response)
+    }
+
     async fn send_with_policy(&mut self, request: Request) -> Result<Response, ProtoError> {
+        // jar 是 cookie 的唯一真源：每条出网请求都从它取一次，调用方不必关心。
+        let mut request = request;
+        request.cookies = self.jar.pairs();
         let method = request.method;
         let mut attempt = 0usize;
         loop {
@@ -196,12 +264,38 @@ impl<T: Transport> Session<T> {
 
     /// 登录态探测：拉 `i.chaoxing.com/base`，正文是登录页就算未登录，否则按资料页解析。
     pub async fn probe(&mut self) -> Result<LoginState, ProtoError> {
-        let response = match self.call(&BASE, Vec::new()).await {
+        let mut response = match self.call(&BASE, Vec::new()).await {
             Ok(response) => response,
             // 被 302 到登录页等价于「未登录」，不是错误。
             Err(ProtoError::Auth) => return Ok(LoginState::LoggedOut),
             Err(err) => return Err(err),
         };
+        // 登录态下 `i/base` 仍会 302 到 `http://i.chaoxing.com/base?ws=1`（2026-12-07 实测），
+        // 跟到落地页才拿得到资料。只跟 3xx 且把 scheme 提回 https：明文那跳没必要真的走明文。
+        for _ in 0..BASE_REDIRECTS_MAX {
+            if response.status != 302 {
+                break;
+            }
+            let Some(location) = response.location.clone().filter(|l| l.starts_with("http")) else {
+                break;
+            };
+            let url = location.replacen("http://", "https://", 1);
+            response = match self
+                .send_with_policy(Request {
+                    method: Method::Get,
+                    url,
+                    query: Vec::new(),
+                    form: Vec::new(),
+                    referer: None,
+                    cookies: Vec::new(),
+                })
+                .await
+            {
+                Ok(response) => response,
+                Err(ProtoError::Auth) => return Ok(LoginState::LoggedOut),
+                Err(err) => return Err(err),
+            };
+        }
         // 非 200 一律按未登录：登录态下这个端点只会 200，其余（302 到登录页之外的 4xx/5xx
         // 已被 classify 拦下）说明该账号在这台机器上没有有效会话。空响应回放也走这条。
         if response.status != 200 || is_login_page(&response.body) {

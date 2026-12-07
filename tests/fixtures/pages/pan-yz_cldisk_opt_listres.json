@@ -1,0 +1,8 @@
+{
+  "list": [
+    { "isfile": true, "name": "实验指导书.pdf", "filesize": 3355443, "id": 8801 },
+    { "isfile": false, "name": "第二学期资料", "id": 8802 },
+    { "isfile": true, "name": "课表.png", "filesize": 512000, "id": 8803 }
+  ],
+  "totalCount": 3
+}

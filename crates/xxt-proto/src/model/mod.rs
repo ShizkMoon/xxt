@@ -1,11 +1,27 @@
-//! 协议类型。M0 只有解析与命令面用得到的这几个；章节、任务点等随 M2/M4 的 parser 落地。
+//! 协议类型。M0 的解析类型 + M2 读侧新增的课表、通知、资料、云盘、章节与考试行。
 
+pub mod chapter;
+pub mod civil;
 pub mod course;
 pub mod exam;
 pub mod homework;
+pub mod material;
+pub mod notice;
+pub mod pan;
+pub mod progress;
 pub mod question;
+pub mod schedule;
 
-pub use course::Course;
-pub use exam::ExamLookPage;
-pub use homework::{DoworkPage, HwResultPage, ResultQuestion, Section};
+pub use chapter::{ChapterNode, ChapterTree};
+pub use civil::{Date, DateTime};
+pub use course::{Course, CoursePageKeys};
+pub use exam::{ExamLookPage, ExamRow};
+pub use homework::{
+    DoworkPage, HomeworkItem, HomeworkList, HomeworkMeta, HwResultPage, ResultQuestion, Section,
+};
+pub use material::Material;
+pub use notice::{Notice, NoticePage};
+pub use pan::{PanItem, PanListing};
+pub use progress::Progress;
 pub use question::{Attachment, OptionItem, Question};
+pub use schedule::{Curriculum, Lesson, Occurrence, Schedule, SectionTime};

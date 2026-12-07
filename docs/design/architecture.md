@@ -23,7 +23,7 @@
 |---|---|---|---|
 | 解析正确性 | 生态普遍用正则或子串切分；hyskr/chaoxing-go 的 `internal/chaoxing` 分层最干净，但仓库无测试目录（草案 §2） | 每页一个 parser struct，serde/scraper 类型化；字段缺失抛 ParseDrift 并附 fixture diff（D1） | `cargo test -p xxt-proto` 全绿，改版时 diff 可读 |
 | 任务点级 checkpoint | SuperAutoStudy 声称断点续学但无粒度说明；hyskr 以服务端 PlayTime 为准、本地零写入（草案 §2 空白 3） | jobs 表单任务点一行，每跳写 checkpoint_secs，逐跳事务（D3、D7） | engine 状态机测试：执行中 drop 后重读库恢复 |
-| 验证码处理 | 草案 §2 的 15 个项目无一记录 9010 处理路径；ocsjs 靠浏览器注入绕开（草案 §2） | 事件化人机协同：检测即账号级暂停，TUI/CLI 出验证码屏，人工解除后 resume（D8、D13） | FakeTransport 返回 9010 响应，断言 Captcha 事件与该账号 job 全停 |
+| 验证码处理 | 草案 §2 的 15 个项目无一记录 9010 处理路径；ocsjs 靠浏览器注入绕开（草案 §2） | 事件化人机协同：检测即账号级暂停，TUI/CLI 出验证码屏，人工解除后 resume（D8、D13） | FakeTransport 返回 9010 响应，断言 Paused(captcha) 事件与该账号 job 全停 |
 | daemon 形态 | 最接近的是 SuperAutoStudy 的微服务常驻（SpringBoot+Dubbo+MQ+Redis，草案 §2），部署要四件中间件 | xxtd 单进程 + control 表命令通道 + 与 CLI 共库 WAL（D3、D11） | 双进程测试：CLI 写 control，daemon 一个轮询周期内消费 |
 | TUI | 15 个项目零 TUI（草案 §2 空白 1） | ratatui 三屏：主面板、刷课监视、验证码（D13） | buffer snapshot 测试 + Windows Terminal 手工跑 |
 | 读写刷一体 | 无单一实现：刷课项目不提交，提交项目不刷课（草案 §2 空白 4） | 三个 package 覆盖三段，共用一份 store | 单账号端到端脚本：courses → hw submit → brush → status |
@@ -77,7 +77,7 @@ flowchart TB
 1. proto 不依赖 engine 与根 package。proto 的 `[dependencies]` 里不出现 `xxt-engine`、`xxt`。
 2. engine 只依赖 proto。engine 的 `[dependencies]` 里不出现 rusqlite、reqwest、clap、ratatui、crossterm（D2 禁止事项）。
 3. 根 package 依赖两者，反向无边；`cargo metadata` 的依赖图无环。
-4. proto 不开终端、不落盘、不自建 socket；允许 `tracing` 事件（D2）。cookie 持久化走注入的 `CookiePersist` trait，实现在根 package。
+4. proto 不开终端、不自建 socket；除 `fetch_binary` 按调用方给定路径流式写下载文件外不落盘（落盘位置由根 package 指定，proto 不自选）。允许 `tracing` 事件（D2）。cookie 持久化走注入的 `CookiePersist` trait，实现在根 package。
 5. 唯一持久层的写入只发生在根 package 的 `store` 模块。这一条是模块纪律，已接受损失见 D2 的「xxt-store」行。
 6. 协议层不打印响应正文（照 hyskr/chaoxing-go 的分层纪律移植，草案 §5 末段）。
 
@@ -160,18 +160,22 @@ C:\Repos\xxt\
 │  │     ├─ enc_vector.rs          # enc/workEnc/openc 拼接顺序向量
 │  │     └─ throttle.rs             # 课程级 4s 限流
 │  └─ xxt-engine/
-│     ├─ Cargo.toml                 # tokio(sync,time,rt) thiserror tracing rand；禁 rusqlite/reqwest/clap/ratatui
+│     ├─ Cargo.toml                 # 仅 thiserror；禁 rusqlite/reqwest/clap/ratatui/tokio（D2）
 │     ├─ src/
-│        ├─ lib.rs
-│        ├─ job.rs                  # JobState 8 态 + 转移函数（穷尽匹配）
-│        ├─ port.rs                 # CheckpointStore / EventSink / AnswerSource
-│        ├─ brush.rs                # 单任务点执行器（§4.3）
-│        ├─ pacing.rs               # §9 默认值，每跳重掷
-│        ├─ pool.rs                 # 账号内 worker 池，默认 2 上限 4
-│        ├─ event.rs                # 事件枚举：Progress Passed Captcha Risk Paused Error
-│        └─ clock.rs                # Clock trait，测试注入 fake clock
+│     │  ├─ lib.rs                  # 对外导出面
+│     │  ├─ error.rs                # EngineError：IllegalTransition 等
+│     │  ├─ job.rs                  # JobState 8 态 + DB 编解码 + PausedReason 四因
+│     │  ├─ state.rs                # LEGAL_EDGES 10 合法边 + transition 穷尽匹配
+│     │  ├─ port.rs                 # 引擎端口：CheckpointStore / EventSink / AnswerSource（D5）
+│     │  ├─ pacing.rs               # §9 默认值，每跳重掷
+│     │  ├─ pool.rs                 # 账号内 worker 池：并发 2/4、hop 间隔、delayed 满载不自旋
+│     │  ├─ orphan.rs               # 崩溃残留 Running 行的认领与复位
+│     │  └─ event.rs                # 事件枚举：Progress / Passed / Paused(reason) / Error
 │     └─ tests/
-│        └─ state_machine.rs        # 10 条合法边 + 3 反例 + 9010 暂停恢复（FakeTransport + fake clock）
+│        ├─ pool.rs                 # 池调度与 Risk/Window 暂停分支（注入 fake clock）
+│        ├─ orphan.rs               # 认领与复位
+│        ├─ state_machine.rs        # 10 合法边 + 非法边全矩阵双向比对
+│        └─ support/mod.rs          # MemStore 测试替身（含 profile_id / last_error 契约）
 ├─ src/                             # 根 package xxt
 │  ├─ main.rs                       # bin xxt：clap 解析，--tui 分流
 │  ├─ bin/xxtd.rs                   # bin xxtd
@@ -339,9 +343,9 @@ sequenceDiagram
   participant X as 学习通
   P->>X: GET /visit/stucoursemiddle
   X-->>P: 302 antispiderShowVerify 或正文含 9010
-  P-->>E: Err(CaptchaNeeded)
+  P-->>E: Err(Captcha)
   E->>S: 该账号全部 Running 转 Paused(paused_reason=captcha)
-  E->>U: Captcha 事件
+  E->>U: Paused(captcha) 事件
   U->>P: GET processVerifyPng.ac?t=rand
   P->>X: GET
   X-->>P: PNG 与 Set-Cookie
@@ -704,6 +708,6 @@ cargo audit
 
 行号约定：不写仓库前缀的 `xxx.py:行号` 指 `C:\Repos\xuexitong-submit\xuexitong_submit\` 下的旧写侧实现；写 `xuexitong_mcp/client.py` 的指读侧 pip 包（`site-packages/xuexitong_mcp/client.py`）。两者都是只读参照，本项目不改它们。
 
-D 编号索引（本文引用到的）：D0 决策形态、D1 语言、D2 三 package、D3 存储五表、D4 凭据、D5 三 trait、D6 Transport、D7 八态、D8 错误与退出码、D9 pacing、D10 并发、D11 daemon、D12 命令面、D13 TUI、D14 考试 assist、D15 AI 实践、D16 直播、D17 上传流式、D18 fixture、D19 依赖、D20 里程碑、D21 证据缺口、D22 plan 幂等与复活。
+D 编号索引（本文引用到的）：D0 决策形态、D1 语言、D2 三 package、D3 存储五表、D4 凭据、D5 三 trait、D6 Transport、D7 八态、D8 错误与退出码、D9 pacing、D10 并发、D11 daemon、D12 命令面、D13 TUI、D14 考试 assist、D15 AI 实践、D16 直播、D17 上传流式、D18 fixture、D19 依赖、D20 里程碑、D21 证据缺口、D22 plan 幂等与复活、D23-D27 M1 spike 结论、D28-D31 M2 实施裁定。
 
 未验证项集中在草案 §11 与 D21：isdrag 取值、multimedia/log 路径前缀、AI 实践端点、考试交卷端点、封号率、ratatui 在 Windows 老 conhost 的表现、Rust crt-static 参数、Gitee 生态数据。本文凡涉及这些处均标「未验证」，实现期以 spike 结论追加 D23 起的条目。

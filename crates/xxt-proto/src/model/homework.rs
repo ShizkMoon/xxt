@@ -1,5 +1,6 @@
 use serde::Serialize;
 
+use super::progress::Progress;
 use super::question::Question;
 
 /// 作答页（`mooc-ans/mooc2/work/dowork`）。
@@ -52,5 +53,41 @@ pub struct ResultQuestion {
     pub options: Vec<super::question::OptionItem>,
     pub my_answer: Option<String>,
     pub correct_answer: Option<String>,
+    pub score: Option<String>,
+}
+
+/// 一门课的作业列表（`mooc1/mooc2/work/list`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HomeworkList {
+    pub progress: Option<Progress>,
+    pub items: Vec<HomeworkItem>,
+}
+
+/// 作业列表的一行。`url` 是条目 `data` 属性里的详情页地址，它自带独立签名，
+/// 取详情不必再造一次；三件套（课程/班级/作业 id）供截止看板拼九键行。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HomeworkItem {
+    pub index: u32,
+    pub title: String,
+    pub status: String,
+    pub url: String,
+    pub course_id: String,
+    pub class_id: String,
+    pub work_id: String,
+}
+
+/// 作业详情页（`mooc-ans/mooc2/work/task`）上那几个标量。
+///
+/// 与 `HwResultPage` 的区别：这里不要求有题目块。未交的作业根本没有作答内容，
+/// 但题量/满分/作答时间窗/得分照样在页面上，`hw info` 要的正是这几项。
+/// 解析不到的字段是 `None`，不同题型页面结构有差异，尽力而为不报错。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HomeworkMeta {
+    pub title: Option<String>,
+    pub question_count: Option<u32>,
+    pub full_score: Option<u32>,
+    /// 作答时间窗原文，形如 `06-21 18:51 至 07-01 18:51`，也可能只有开始时间。
+    pub start_time: Option<String>,
+    pub deadline: Option<String>,
     pub score: Option<String>,
 }

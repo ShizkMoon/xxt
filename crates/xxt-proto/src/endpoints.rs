@@ -60,3 +60,187 @@ pub const EXAM_LOOK: Endpoint = Endpoint {
     url: "https://mooc1-api.chaoxing.com/exam-ans/exam/test/look",
     fixture: Some("exam-look.html"),
 };
+
+/// 课表。POST 空表单返回当前周的课，带 `week=N` 返回第 N 周。
+pub const SCHEDULE: Endpoint = Endpoint {
+    id: "kb/curriculum/getMyLessons",
+    method: Method::Post,
+    url: "https://kb.chaoxing.com/pc/curriculum/getMyLessons",
+    fixture: Some("kb_curriculum_getMyLessons.json"),
+};
+
+/// 课程中间页。`workEnc`/`openc`/`enc` 三个隐藏域的唯一下发点，也是 9010 的唯一触发点。
+pub const COURSE_PAGE: Endpoint = Endpoint {
+    id: "mooc1/visit/stucoursemiddle",
+    method: Method::Get,
+    url: "https://mooc1.chaoxing.com/visit/stucoursemiddle",
+    fixture: Some("mooc1_visit_stucoursemiddle.html"),
+};
+
+/// 作业列表页。`enc` 用课程页的 `workEnc`，课程页的 `enc` 不通用。
+pub const WORK_LIST: Endpoint = Endpoint {
+    id: "mooc1/mooc2/work/list",
+    method: Method::Get,
+    url: "https://mooc1.chaoxing.com/mooc2/work/list",
+    fixture: Some("mooc1_mooc2_work_list.html"),
+};
+
+/// 考试安排表（整页表格，不分页）。
+pub const EXAM_LIST: Endpoint = Endpoint {
+    id: "exam-ans/exam/test/examcode/examlist",
+    method: Method::Get,
+    url: "https://mooc1-api.chaoxing.com/exam-ans/exam/test/examcode/examlist",
+    fixture: Some("mooc1-api_exam-ans_exam_test_examcode_examlist.html"),
+};
+
+/// 章节与任务点页。签名同样来自课程中间页的 `enc`/`openc`。
+pub const CHAPTER: Endpoint = Endpoint {
+    id: "mooc2-ans/mycourse/studentcourse",
+    method: Method::Get,
+    url: "https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentcourse",
+    fixture: Some("mooc2-ans_mycourse_studentcourse.html"),
+};
+
+/// 课程资料区列表。`dataId`+`enc` 下钻子文件夹。
+pub const DATALIST: Endpoint = Endpoint {
+    id: "mooc2-ans/coursedata/stu-datalist",
+    method: Method::Get,
+    url: "https://mooc2-ans.chaoxing.com/mooc2-ans/coursedata/stu-datalist",
+    fixture: Some("mooc2-ans_coursedata_stu-datalist.html"),
+};
+
+/// 资料下载入口。只回 302，`Location` 才是 CDN 地址。
+pub const DOWNLOAD: Endpoint = Endpoint {
+    id: "mooc1/coursedata/downloadData",
+    method: Method::Get,
+    url: "https://mooc1.chaoxing.com/coursedata/downloadData",
+    fixture: None,
+};
+
+/// 个人云盘首页：`encstr`/`rootdir`/`currentPuid` 三个 JS 常量每次会话都变。
+pub const PAN_INDEX: Endpoint = Endpoint {
+    id: "pan-yz/cldisk/pcuserpan/index",
+    method: Method::Get,
+    url: "https://pan-yz.cldisk.com/pcuserpan/index",
+    fixture: None,
+};
+
+/// 个人云盘目录列表。`enc` 与 `parentId` 来自云盘首页与上一层。
+pub const PAN_LIST: Endpoint = Endpoint {
+    id: "pan-yz/cldisk/opt/listres",
+    method: Method::Get,
+    url: "https://pan-yz.cldisk.com/opt/listres",
+    fixture: Some("pan-yz_cldisk_opt_listres.json"),
+};
+
+/// 通知中心列表。POST 分页，`lastValue` 带上一次的 `lastGetId`。
+pub const NOTICE_LIST: Endpoint = Endpoint {
+    id: "notice/pc/notice/getNoticeList",
+    method: Method::Post,
+    url: "https://notice.chaoxing.com/pc/notice/getNoticeList",
+    fixture: Some("notice_pc_notice_getNoticeList.json"),
+};
+
+// ---- 媒体任务点：进度上报与媒体元数据（M1 spike，roadmap §3） ----
+//
+// 这两个端点的 URL 带路径参数（`{cpi}/{dtoken}`、`{objectid}`），而 `Endpoint.url` 是
+// `&'static str`，装不下模板。所以这里用「枚举 + 构造函数」表示路由：表项仍然只有一份，
+// 只是「一行一个端点」的写法不适用。前缀结论见 decisions.md D23。
+
+/// 进度上报的路径尾段，生态主流形态（`mooc-ans`）：带 `/a`。
+const MEDIA_LOG_PATH: &str = "multimedia/log/a";
+
+/// 旧形态的路径尾段：没有 `/a`。两种前缀的差别不止 host 后面那一段，`/a` 也是差别之一。
+const MEDIA_LOG_PATH_LEGACY: &str = "multimedia/log";
+
+/// 进度上报的路径前缀。spike 两种都打（`--prefix mooc-ans,legacy`），
+/// `is_default` 为 true 的有且只有一项（roadmap §3 验收）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaLogPrefix {
+    /// `https://mooc1.chaoxing.com/mooc-ans/...`，生态主流形态。
+    MoocAns,
+    /// `https://mooc1.chaoxing.com/...`，不带 `mooc-ans` 的旧形态。
+    Legacy,
+}
+
+/// 注册表顺序 = `--prefix` 列表的书写顺序。
+pub const MEDIA_LOG_PREFIXES: [MediaLogPrefix; 2] =
+    [MediaLogPrefix::MoocAns, MediaLogPrefix::Legacy];
+
+impl MediaLogPrefix {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::MoocAns => "mooc-ans",
+            Self::Legacy => "legacy",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        MEDIA_LOG_PREFIXES
+            .iter()
+            .copied()
+            .find(|prefix| prefix.name() == name)
+    }
+
+    /// 注册表默认值，与 D23 的胜出前缀一致。
+    pub fn is_default(self) -> bool {
+        self == Self::MoocAns
+    }
+
+    /// 上报地址。两种前缀的路径不同，`/mooc-ans` 后面那一段多一个 `/a`：
+    ///
+    /// - `MoocAns`：`https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}`
+    /// - `Legacy`：`https://mooc1.chaoxing.com/multimedia/log/{cpi}/{dtoken}`
+    ///
+    /// 前者是本轮唯一实采到 200 的形态；后者只见过缺参的 403，路径本身既未证成也未证伪（D23）。
+    pub fn url(self, cpi: &str, dtoken: &str) -> String {
+        let (base, path) = match self {
+            Self::MoocAns => ("https://mooc1.chaoxing.com/mooc-ans", MEDIA_LOG_PATH),
+            Self::Legacy => ("https://mooc1.chaoxing.com", MEDIA_LOG_PATH_LEGACY),
+        };
+        format!("{base}/{path}/{cpi}/{dtoken}")
+    }
+}
+
+/// 媒体元数据的路径尾段（`/ananas/status/{objectid}`）。
+const MEDIA_STATUS_PATH: &str = "ananas/status";
+
+/// 媒体元数据地址。不带 Referer 会 403（2026-12-07 实测），调用方必须传。
+pub fn media_status_url(object_id: &str) -> String {
+    format!("https://mooc1.chaoxing.com/{MEDIA_STATUS_PATH}/{object_id}")
+}
+
+/// 章节任务卡。查询参数见 `session::media` 的调用方；`num` 从 0 起试探。
+pub const KNOWLEDGE_CARDS: Endpoint = Endpoint {
+    id: "mooc-ans/knowledge/cards",
+    method: Method::Get,
+    url: "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards",
+    fixture: None,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::MediaLogPrefix;
+
+    #[test]
+    fn media_log_url_carries_the_a_segment_only_for_mooc_ans() {
+        assert_eq!(
+            MediaLogPrefix::MoocAns.url("c", "d"),
+            "https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/c/d"
+        );
+        assert_eq!(
+            MediaLogPrefix::Legacy.url("c", "d"),
+            "https://mooc1.chaoxing.com/multimedia/log/c/d"
+        );
+        assert!(MediaLogPrefix::MoocAns.is_default());
+        assert!(!MediaLogPrefix::Legacy.is_default());
+    }
+
+    #[test]
+    fn media_log_prefix_names_round_trip() {
+        for prefix in super::MEDIA_LOG_PREFIXES {
+            assert_eq!(MediaLogPrefix::parse(prefix.name()), Some(prefix));
+        }
+        assert_eq!(MediaLogPrefix::parse("moocans"), None);
+    }
+}

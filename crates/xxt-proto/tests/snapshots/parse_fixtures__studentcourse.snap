@@ -1,0 +1,37 @@
+---
+source: crates/xxt-proto/tests/parse_fixtures.rs
+expression: digest
+---
+{
+  "nodes": [
+    {
+      "level": 0,
+      "text": "1. 函数与极限"
+    },
+    {
+      "level": 1,
+      "text": "   1.1 数列的极限 | 未开放"
+    },
+    {
+      "level": 1,
+      "text": "   1.2 函数的连续性 | 3个待完成"
+    },
+    {
+      "level": 0,
+      "text": "2. 导数与微分"
+    },
+    {
+      "level": 1,
+      "text": "   2.1 导数的概念 | 未开放"
+    },
+    {
+      "level": 1,
+      "text": "   2.2 微分中值定理 | 未开放"
+    }
+  ],
+  "progress": {
+    "done": 12,
+    "total": 34
+  },
+  "type": "ChapterTree"
+}

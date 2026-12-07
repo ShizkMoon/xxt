@@ -261,13 +261,13 @@ hw-info OK
 hw list SUPERSET-OK
 exam list SUPERSET-OK
 ```
-任一行 DIFF 即 M2 不算过。旧仓两个实现都把这两组命令做成 flag（`xxt hw --all-courses`、`xxt exam --all`），D12 的新面收成 `hw list` 与 `exam list`，所以两侧比较用子集判定：旧键一个不能少，新键允许增加。`chapters`、`hw-info` 需要课程参数，逐条跑。
+任一行 DIFF 即 M2 不算过。2026-12-07 首轮真账号实测：courses/notice/today/next/week/pan/ics 7 行 OK；progress 撞 9010 判 DIFF；chapters、hw-info、hw list、exam list、materials/download 5 行未跑——9010 冷却后复跑补齐，实测记录见 docs/design/acceptance/20261207-M2.md。旧仓两个实现都把这两组命令做成 flag（`xxt hw --all-courses`、`xxt exam --all`），D12 的新面收成 `hw list` 与 `exam list`，所以两侧比较用子集判定：旧键一个不能少，新键允许增加。`chapters`、`hw-info` 需要课程参数，逐条跑。
 
 ```bash
 $XNEW courses --json | jq -r '.[0] | [.name, .courseid, .clazzid, (.active|tostring)] | @tsv'
 $XNEW hw list --json | jq -r '.[0] | keys | join(",")'
 $XNEW exam list --json | jq -r '.[0] | keys | join(",")'
-$XNEW notice --json | jq -r '.[0] | has("title"), has("content"), has("isread")'
+$XNEW notice --json | jq -r '.[0] | has("title"), has("sender"), has("unread")'
 ```
 ```text
 高等数学(二)	23456789	1122334	true
@@ -277,7 +277,7 @@ true
 true
 true
 ```
-`active` 为布尔，旧实现按课表内课程名匹配（xuexitong_mcp/cli.py:288-293）。`hw list` 是唯一两旧实现形状冲突的命令：旧读侧是五键 `course/title/status/deadline/url`（xuexitong_mcp/cli.py:549-553），旧写侧是七键 `course/courseId/classId/workId/index/title/status`（xuexitong_submit/cli.py:281-286），新面取并集九键。`exam list` 键集与旧 `xxt exam --json` 一致（xuexitong_mcp/cli.py:718-722）。`isread` 是 `"0"`/`"1"` 字符串，`"0"` 为未读（xuexitong_mcp/client.py:1026-1034）。
+`active` 为布尔。旧实现的 ★ 取整学期课表（cli.py:287 `_term_schedule` 冷拉 20+ 请求 + store.json 缓存）；新实现收窄为本周课表，单请求零缓存（D29），本账号 0 节课时全 false。`hw list` 是唯一两旧实现形状冲突的命令：旧读侧是五键 `course/title/status/deadline/url`（xuexitong_mcp/cli.py:549-553），旧写侧是七键 `course/courseId/classId/workId/index/title/status`（xuexitong_submit/cli.py:281-286），新面取并集九键。`exam list` 键集与旧 `xxt exam --json` 一致（xuexitong_mcp/cli.py:718-722）。wire 的 `isread` 是 `"0"`/`"1"` 字符串，`"0"` 为未读（xuexitong_mcp/client.py:1026-1034）；新面归一为布尔键 `unread`（D28）。
 
 ```bash
 $XNEW ics -o /tmp/xxt.ics && head -1 /tmp/xxt.ics && grep -c "^BEGIN:VEVENT" /tmp/xxt.ics
@@ -323,6 +323,7 @@ VEVENT 数等于账号课表实际节数：参考实现实测本账号课表接�
 7. dry-run 计划九个键：`mode`、`dryRun`、`url`、`fields`、`questions`、`validationIssues`、`valid`、`plannedAnswers`、`plannedAttachments`（submit.py:627-632），`url` 与敏感字段脱敏。
 8. 提交后回读：`submissionState.state` 取 `pending`/`submitted`/`graded`/`unknown`（nav.py:242，status.py:13-20），只在读侧确认，不重放写请求。
 9. 一次真账号低风险提交往返加 24h 复查记录。
+10. session 层账号级读节流（D30）：读请求之间加最小间隔抖动，全量扫描（progress/ics/hw list --all）不再背靠背——2026-12-07 progress 撞 9010 的直接对策，先于写侧动工落地。
 
 ### 验收命令与期望输出
 
@@ -414,9 +415,9 @@ cargo test -p xxt-engine 2>&1 | tail -1
       3 queued	document
      11 queued	video
       2 skipped	video
-test result: ok. 13 passed; 0 failed; 0 ignored
+test result: ok. 36 passed; 0 failed; 0 ignored
 ```
-`kind` 只能取 `video`/`audio`/`document`/`read`/`quiz`，`state` 只能取 8 态之一；计数随课程变化，取值必须合法。13 个测试覆盖 8 态 10 条合法转移与 3 条非法转移（paused/unconfirmed 不直接回 running、终态无出边，D7）。
+`kind` 只能取 `video`/`audio`/`document`/`read`/`quiz`，`state` 只能取 8 态之一；计数随课程变化，取值必须合法。36 个测试覆盖 8 态 10 条合法转移与非法边全矩阵、池调度（delayed 满载不自旋、Risk/Window 暂停分支）、orphan 认领复位（D7）。
 
 ```bash
 cargo run -q --bin xxt -- brush start --course <course> --concurrency 2 &
@@ -738,8 +739,13 @@ id,title,courseId,status
 | Gitee 生态 | API 返回空（D21） | 缺口记录，不阻塞 | 无 |
 | 旧 xxt 上游源码 | 本机只有 site-packages（scout 未验证项） | 只做行为 parity，不做源码对照 | M2、M3 |
 | 旧 xxt 与 xxsubmit 是否共用 config.json | 未实测（scout 未验证项） | 新实现统一 profiles，不依赖该结论 | M0 |
-| notice 完整键集 | 未逐个核对 | 以首次录制 fixture 锁死 | M2 |
-| progress 与 chapters 键集 | 未逐个核对 | 同上 | M2 |
+| notice 完整键集 | live 五键已对（2026-12-07）；深度字段靠手工 fixture | 9010 冷却后采真页面替换 | M2 |
+| progress 与 chapters 键集 | progress live 撞 9010 未比成，chapters 未跑 | 冷却后复跑 §4 验收 | M2 |
+| 读侧 8 个手工 fixture | 非采集页，形状按旧实现构造（M2 实施自述） | 真页面采集后替换并重录快照 | M2 |
+| hw list / exam list / chapters / materials / download live parity | 9010 冷却前未跑（记录见 acceptance/20261207-M2.md） | 冷却后按 §4 验收命令补齐 | M2 |
+| cards 是否携带可信 isPassed（M1 结论 5） | locate 现场拉过 cards 未记录（m1-spike.md §8） | 下一窗口落 fixture 并记录字段 | M4 |
+| isdrag 最终取值 | 7 次请求全打 isdrag=3+mooc-ans（D27） | 下一窗口按 m1-spike.md §8 顺序补跳 | M4 |
+| 账号级读节流实现（D30） | 已裁定未实现 | M3 写侧动工前在 session 层落地 | M3 |
 | 课表 JSON 跨周行为 | 不带参数只回当前周（client.py:611-628） | fixture 覆盖第 1 周与第 20 周 | M2 |
 | ics 时区 | 未验证 | 固定 `TZID=Asia/Shanghai`，写进 fixture | M2 |
 | 云盘 encstr 语义 | 首页正则抠取，非 URL 签名（scout 开头纠正） | 只读复用，不重算 | M2 |
@@ -824,3 +830,4 @@ pan OK
 | 日期 | 变更 |
 |---|---|
 | 2026-12-07 | 初稿：按 D20 排定 M0 到 M8，验收命令与未验证清单成文 |
+| 2026-12-08 | M1/M2/M4 实施波与三轨 review 修正落地：D28-D31 追加；notice 抽检按实测改五键；courses.active 收窄为本周（D29）；M4 期望测试数 13→36；live 验收 7/13 记录于 acceptance/20261207-M2.md |

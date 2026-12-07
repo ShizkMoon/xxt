@@ -1,17 +1,39 @@
 //! `--replay <dir>`：把网络换成读目录里的采集页（D18 的调试开关，仅 debug 构建）。
 //!
-//! 文件名 = 端点 id 的 `/` 换成 `_` 加 `.html`（例：`i_base.html`）。收一个目录而不是
-//! 收一串脚本，是因为解析问题的复现材料本来就是「某次真实响应的正文」，不是请求序列。
-//! 目录里没有的端点返回 404 空体：调用方按「服务端没给页面」处理，与真实 404 同路。
+//! 文件名优先取端点注册表里的 `fixture`（`tests/fixtures/pages/` 下的采集页原名），
+//! 没有登记的端点退回「端点 id 的 `/` 换成 `_`」加 `.html`（`.json` 作为第二候选）。
+//! 收一个目录而不是收一串脚本，是因为解析问题的复现材料本来就是「某次真实响应的
+//! 正文」，不是请求序列。目录里没有的端点返回 404 空体：调用方按「服务端没给页面」
+//! 处理，与真实 404 同路。
 
 use std::path::{Path, PathBuf};
 
-use xxt_proto::endpoints::{Endpoint, BASE, COURSE_LIST, DOWORK, EXAM_LOOK, HW_RESULT, LOGIN};
+use xxt_proto::endpoints::{
+    Endpoint, BASE, CHAPTER, COURSE_LIST, COURSE_PAGE, DATALIST, DOWNLOAD, DOWORK, EXAM_LIST,
+    EXAM_LOOK, HW_RESULT, LOGIN, NOTICE_LIST, PAN_INDEX, PAN_LIST, SCHEDULE, WORK_LIST,
+};
 use xxt_proto::error::ProtoError;
 use xxt_proto::transport::{Request, Response, Transport};
 
 /// 回放能识别的端点：注册表里已有的全部。
-const ENDPOINTS: [&Endpoint; 6] = [&LOGIN, &BASE, &COURSE_LIST, &DOWORK, &HW_RESULT, &EXAM_LOOK];
+const ENDPOINTS: [&Endpoint; 16] = [
+    &LOGIN,
+    &BASE,
+    &COURSE_LIST,
+    &DOWORK,
+    &HW_RESULT,
+    &EXAM_LOOK,
+    &SCHEDULE,
+    &COURSE_PAGE,
+    &WORK_LIST,
+    &EXAM_LIST,
+    &CHAPTER,
+    &DATALIST,
+    &DOWNLOAD,
+    &PAN_INDEX,
+    &PAN_LIST,
+    &NOTICE_LIST,
+];
 
 pub struct ReplayTransport {
     dir: PathBuf,
@@ -46,9 +68,21 @@ impl Transport for ReplayTransport {
                 request.url
             )));
         };
-        let file = self
-            .dir
-            .join(format!("{}.html", endpoint.id.replace('/', "_")));
+        // 采集页名不一定能从端点 id 拼出来：考试列表的 id 是 `exam-ans/exam/test/examcode/examlist`，
+        // 采集页叫 `mooc1-api_exam-ans_exam_test_examcode_examlist.html`（加载它的域名进了文件名）。
+        // 所以先认注册表里登记的 `fixture`，没登记的端点再按 id 拼名。
+        let stem = self.dir.join(endpoint.id.replace('/', "_"));
+        let mut candidates: Vec<PathBuf> = Vec::with_capacity(3);
+        if let Some(name) = endpoint.fixture {
+            candidates.push(self.dir.join(name));
+        }
+        candidates.push(stem.with_extension("html"));
+        candidates.push(stem.with_extension("json"));
+        let file = candidates
+            .iter()
+            .find(|path| path.exists())
+            .unwrap_or(&candidates[0])
+            .clone();
         match std::fs::read_to_string(&file) {
             Ok(body) => Ok(Response {
                 status: 200,

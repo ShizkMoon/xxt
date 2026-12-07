@@ -1,0 +1,28 @@
+---
+source: crates/xxt-proto/tests/parse_fixtures.rs
+expression: listing
+---
+{
+  "where": "根目录",
+  "total": 3,
+  "items": [
+    {
+      "kind": "file",
+      "name": "实验指导书.pdf",
+      "size": "3.2MB",
+      "id": "8801"
+    },
+    {
+      "kind": "folder",
+      "name": "第二学期资料",
+      "size": null,
+      "id": "8802"
+    },
+    {
+      "kind": "file",
+      "name": "课表.png",
+      "size": "500KB",
+      "id": "8803"
+    }
+  ]
+}

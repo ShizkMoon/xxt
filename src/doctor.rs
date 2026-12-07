@@ -144,6 +144,8 @@ async fn online_check() -> Check {
         url: xxt_proto::endpoints::BASE.url.to_owned(),
         query: Vec::new(),
         form: Vec::new(),
+        referer: None,
+        cookies: Vec::new(),
     };
     match transport.send(request).await {
         Ok(response) if response.status < 500 => {

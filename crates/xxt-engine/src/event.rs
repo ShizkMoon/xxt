@@ -9,11 +9,7 @@ pub enum Event {
     Progress { job_id: i64, secs: u32, total: u32 },
     /// 服务端确认 `isPassed`。这是唯一的完成判据。
     Passed { job_id: i64 },
-    /// 命中 9010，账号级暂停，等人工过验证码。
-    Captcha { profile_id: i64 },
-    /// 风控标记，暂停等人工。
-    Risk { profile_id: i64 },
-    /// 状态转移到 paused。
+    /// 状态转移到 paused。captcha/risk/manual/window 四因共用这一条，`reason` 区分。
     Paused { job_id: i64, reason: PausedReason },
     /// 失败。`job_id` 为空表示账号级错误（登录失效等）。
     Error {

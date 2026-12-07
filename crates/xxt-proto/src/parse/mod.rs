@@ -3,11 +3,20 @@
 //! 字段缺失抛 `ParseDrift`，不再像旧实现 `models.py:125-129` 那样静默成空串——
 //! 空串和「页面改版」在调用方看起来一样，是最贵的错误。
 
+pub mod chapters;
+pub mod course_page;
 pub mod courses;
 pub mod dowork;
 pub mod exam;
+pub mod exam_list;
+pub mod homework_list;
+pub mod hw_meta;
 pub mod hw_result;
+pub mod materials;
+pub mod notice;
+pub mod pan;
 pub mod profile;
+pub mod schedule;
 
 use scraper::{ElementRef, Html, Selector};
 
@@ -95,4 +104,27 @@ pub(crate) fn parse_html(html: &str, endpoint: &'static str) -> Result<Html, Pro
         return Err(ProtoError::drift(endpoint, "空响应体"));
     }
     Ok(Html::parse_document(html))
+}
+
+/// 百分号解码（`%E5%AE%9E%E9%AA%8C` → `实验`）。
+///
+/// 服务端把文件名与详情页地址塞在 `onclick`/`data` 属性里时做了 URL 编码，
+/// 解回来才是给人看的名字。`+` 不当作空格：这些值来自属性而不是表单体。
+pub(crate) fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }

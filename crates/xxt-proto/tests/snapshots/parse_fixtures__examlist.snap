@@ -1,0 +1,26 @@
+---
+source: crates/xxt-proto/tests/parse_fixtures.rs
+expression: rows
+---
+[
+  {
+    "name": "2027 春季期末考试",
+    "start": "2027-01-05 09:00",
+    "end": "2027-01-05 11:00",
+    "durationMin": "120",
+    "status": "已发布",
+    "answer": "未作答",
+    "score": "0",
+    "mode": "在线"
+  },
+  {
+    "name": "第十二周随堂测验",
+    "start": "2026-11-20 14:30",
+    "end": "2026-11-20 14:30",
+    "durationMin": "30",
+    "status": "已结束",
+    "answer": "已提交",
+    "score": "92",
+    "mode": "在线"
+  }
+]

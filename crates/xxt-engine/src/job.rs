@@ -43,10 +43,6 @@ impl JobState {
     pub fn parse(raw: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|s| s.as_str() == raw)
     }
-
-    pub fn is_terminal(self) -> bool {
-        matches!(self, JobState::Done | JobState::Dead | JobState::Skipped)
-    }
 }
 
 impl std::fmt::Display for JobState {

@@ -1,0 +1,26 @@
+{
+  "status": true,
+  "msg": null,
+  "notices": {
+    "list": [
+      {
+        "id": "1001",
+        "title": "关于期末考试安排的通知",
+        "createrName": "教务处",
+        "sendTime": "2026-12-01 09:30",
+        "isread": "0",
+        "content": "各学院：期末考试安排已发布，请登录教务系统查询。"
+      },
+      {
+        "id": "1000",
+        "title": "第十二周教学检查",
+        "createrName": "教学质量办公室",
+        "sendTime": 1795154400000,
+        "isread": "1",
+        "content": "第十二周将开展教学检查与随堂听课。"
+      }
+    ],
+    "lastGetId": "1000",
+    "lastPage": true
+  }
+}

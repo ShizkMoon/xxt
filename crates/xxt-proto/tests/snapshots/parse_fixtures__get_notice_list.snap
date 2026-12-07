@@ -1,0 +1,26 @@
+---
+source: crates/xxt-proto/tests/parse_fixtures.rs
+expression: digest
+---
+{
+  "count": 2,
+  "last_id": "1000",
+  "last_page": true,
+  "notices": [
+    {
+      "content": "各学院：期末考试安排已发布，请登录教务系统查询。",
+      "sender": "教务处",
+      "time": "2026-12-01 09:30",
+      "title": "关于期末考试安排的通知",
+      "unread": true
+    },
+    {
+      "content": "第十二周将开展教学检查与随堂听课。",
+      "sender": "教学质量办公室",
+      "time": "2026-11-20 14:00",
+      "title": "第十二周教学检查",
+      "unread": false
+    }
+  ],
+  "type": "NoticePage"
+}

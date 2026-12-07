@@ -1,0 +1,28 @@
+---
+source: crates/xxt-proto/tests/parse_fixtures.rs
+expression: digest
+---
+{
+  "count": 3,
+  "items": [
+    {
+      "data_id": 3394079,
+      "enc": "f4c2a1",
+      "name": "实验指导书.pdf",
+      "type": "pdf"
+    },
+    {
+      "data_id": 3394080,
+      "enc": "f4c2a2",
+      "name": "高等数学(二) 习题册.doc",
+      "type": "doc"
+    },
+    {
+      "data_id": 3394100,
+      "enc": "f4c2a3",
+      "name": "实验资料",
+      "type": "afolder"
+    }
+  ],
+  "type": "MaterialList"
+}

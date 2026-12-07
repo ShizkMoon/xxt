@@ -21,6 +21,8 @@ serde_json = "1"
 thiserror = "2"
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
+# enc 计算（草案 §2 的 md5 拼接）用；与 aes 同属「登录与上报的参数签名」。
+md-5 = "0.10"
 base64 = "0.22"
 tracing = "0.1"
 # 根 package
@@ -33,6 +35,7 @@ rand = "0.9"
 # 测试
 insta = { version = "1.49", features = ["json"] }
 xxt-proto = { path = "crates/xxt-proto" }
+xxt-engine = { path = "crates/xxt-engine" }
 
 [package]
 name = "xxt"
@@ -52,6 +55,7 @@ path = "src/bin/xxtd.rs"
 
 [dependencies]
 xxt-proto.workspace = true
+xxt-engine.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
 clap.workspace = true
 serde.workspace = true

@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::Parser;
 
-use xxt::cli::{account, exit, read, Cli, Command};
+use xxt::cli::{account, brush, exit, read, Cli, Command};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -39,8 +39,47 @@ async fn run(cli: &Cli) -> Result<()> {
         } => account::login(cli, phone, *password_stdin).await,
         Command::Whoami => account::whoami(cli).await,
         Command::Courses => read::courses(cli).await,
+        Command::Progress { all_courses } => read::progress(cli, *all_courses).await,
+        Command::Chapters {
+            course,
+            clazzid,
+            todo,
+        } => read::chapters(cli, course, clazzid.as_deref(), *todo).await,
+        Command::Hw { command } => read::hw(cli, command).await,
+        Command::HwLs { course, clazzid } => read::hw_ls(cli, course, clazzid.as_deref()).await,
+        Command::HwInfo {
+            course,
+            index,
+            clazzid,
+        } => read::hw_info(cli, course, *index, clazzid.as_deref()).await,
+        Command::Notice {
+            limit,
+            unread,
+            kw,
+            full,
+        } => read::notice(cli, *limit, *unread, kw.as_deref(), *full).await,
+        Command::Today => read::today(cli).await,
+        Command::Next => read::next(cli).await,
+        Command::Week { week } => read::week(cli, *week).await,
+        Command::Ics { output, name } => read::ics(cli, output, name.as_deref()).await,
+        Command::Materials {
+            course,
+            clazzid,
+            find,
+            depth,
+        } => read::materials(cli, course, clazzid.as_deref(), find.as_deref(), *depth).await,
+        Command::Download {
+            course,
+            clazzid,
+            id,
+            find,
+            out,
+        } => read::download(cli, course, clazzid.as_deref(), *id, find.as_deref(), out).await,
+        Command::Pan { folder } => read::pan(cli, folder.as_deref()).await,
+        Command::Exam { command } => read::exam(cli, command).await,
         Command::Doctor { online } => account::doctor_command(cli, *online).await,
         Command::Status { probe } => account::status(cli, *probe).await,
+        Command::Brush { command } => brush::dispatch(cli, command).await,
     }
 }
 

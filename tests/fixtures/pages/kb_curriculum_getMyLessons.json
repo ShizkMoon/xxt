@@ -1,0 +1,55 @@
+{
+  "result": 1,
+  "msg": "成功",
+  "data": {
+    "curriculum": {
+      "id": "cur-2026-1",
+      "firstWeekDate": 1788710400000,
+      "maxWeek": "18",
+      "currentWeek": 12,
+      "realCurrentWeek": 12,
+      "schoolYear": "2026-2027",
+      "semester": "1",
+      "lessonTimeConfigArray": [
+        "8:00-8:45",
+        "8:50-9:35",
+        "10:00-10:45",
+        "10:50-11:35",
+        "14:00-14:45",
+        "14:50-15:35"
+      ]
+    },
+    "lessonArray": [
+      {
+        "lessonId": "l-9001",
+        "name": "高等数学(二)",
+        "teacherName": "张三",
+        "location": "教三-201",
+        "dayOfWeek": 1,
+        "beginNumber": 1,
+        "length": 2,
+        "weeks": "1-16"
+      },
+      {
+        "lessonId": "l-9002",
+        "name": "大学物理",
+        "teacherName": "李四",
+        "location": "教一-105",
+        "dayOfWeek": 2,
+        "beginNumber": 3,
+        "length": 2,
+        "weeks": "1-8,10-16"
+      },
+      {
+        "lessonId": "l-9003",
+        "displayCourseName": "程序设计基础",
+        "teacherName": "王五",
+        "onlineLocation": "线上",
+        "dayOfWeek": 4,
+        "beginNumber": 5,
+        "length": 1,
+        "weeks": "1-16"
+      }
+    ]
+  }
+}

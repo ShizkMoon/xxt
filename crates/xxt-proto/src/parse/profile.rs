@@ -33,6 +33,8 @@ pub fn parse_profile(html: &str) -> Result<Profile, ProtoError> {
         .ok_or_else(|| ProtoError::drift(endpoints::BASE.id, "页面里找不到 uid"))?;
     let fid = numeric_after(html, "\"fid\"")
         .or_else(|| numeric_after(html, "var fid"))
+        // 实测资料页里 fid 只以查询串形式出现六次（`fid=1880`），没有 JS 变量。
+        .or_else(|| numeric_after(html, "fid="))
         .ok_or_else(|| ProtoError::drift(endpoints::BASE.id, "页面里找不到 fid"))?;
     Ok(Profile {
         name,
@@ -44,7 +46,12 @@ pub fn parse_profile(html: &str) -> Result<Profile, ProtoError> {
 
 /// `var uid = '12345'` / `"fid":427` → `12345` / `427`。
 fn numeric_after(html: &str, needle: &str) -> Option<String> {
-    let rest = &html[html.find(needle)? + needle.len()..];
+    // 按出现顺序找第一个「后面真跟着数字」的位置：`fid=` 这类短针头一次出现未必带值。
+    html.match_indices(needle)
+        .find_map(|(pos, pattern)| digits_after(&html[pos + pattern.len()..]))
+}
+
+fn digits_after(rest: &str) -> Option<String> {
     let rest = rest.trim_start_matches(|c: char| {
         c == ':' || c == '=' || c == '"' || c == '\'' || c.is_whitespace()
     });

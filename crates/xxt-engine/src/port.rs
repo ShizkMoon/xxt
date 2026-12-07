@@ -24,6 +24,21 @@ pub trait CheckpointStore: Send + Sync {
 
     /// 认领或恢复前的一次读取。
     fn load(&self, job_id: i64) -> Result<JobRecord, EngineError>;
+
+    /// running → failed 的一条事务：attempts 自增、last_error 落库，返回新的 attempts。
+    ///
+    /// attempts 必须跨崩溃存活，否则达 5 转 dead 的判据失效；它跟这条边同一个事务写，
+    /// 单独一次 update 会让「行是 failed、attempts 没动」的中间态可被 kill -9 观察到。
+    fn fail(&self, job_id: i64, message: &str) -> Result<u32, EngineError>;
+
+    /// 某个账号下 state=running 的全部行。orphan 检测（`crate::orphan`）的扫描入口。
+    fn running(&self, profile_id: i64) -> Result<Vec<JobRecord>, EngineError>;
+
+    /// 把无活进程持有的 running 行置回 queued，返回改了几行。
+    ///
+    /// 这不是状态机的一条边：§5.3 的 10 条边里没有 running→queued。它是恢复期的修复写，
+    /// 与 D22 的 `brush plan --retry` 同类——矩阵管引擎的转移，修复路径单独存在。
+    fn reset_orphans(&self, job_ids: &[i64]) -> Result<usize, EngineError>;
 }
 
 /// 事件发布。
