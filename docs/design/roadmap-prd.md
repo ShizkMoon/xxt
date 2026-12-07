@@ -745,6 +745,8 @@ id,title,courseId,status
 | 云盘 encstr 语义 | 首页正则抠取，非 URL 签名（scout 开头纠正） | 只读复用，不重算 | M2 |
 | 直播任务点 saveTimePc | 有源码证据未验证（D16） | backlog，不进 v1 | 无 |
 | AI 可行分支的字段名 | 未验证（依赖抓包） | 抓包后回填 §10 命令期望 | M8 |
+| cxfont 反混淆协议出处 | M0 review 发现：本仓与 site-packages 均无 font-cxsecret 代码（`find -iname '*font*'` 零命中） | M2 落 cxfont.rs 前自备 ttf+乱码样本，出处回填本表 | M2 |
+| 空课程列表页形态 | M0 review 发现：无 fixture，parse_courses 对 anchor==0 返回空 vec，与 ParseDrift 承诺有缝 | 补「暂无课程」页 fixture 后再收口 ParseDrift | M2 |
 
 ## 12. 验收方法学
 
