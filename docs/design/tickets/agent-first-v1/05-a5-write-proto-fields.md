@@ -95,4 +95,4 @@ A4（共享作答页模型；A4 先合，本票才动端点注册表）、A3（`
 
 ## Status
 
-blocked
+ready-for-agent（A4 已完成）
