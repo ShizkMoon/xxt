@@ -5,10 +5,11 @@
 //! （`tests/fixtures/pages/`，已登记在 `fixtures::REGISTERED_PAGES`）。`biz-final-quiz.html`
 //! 是章节测验页，`biz-dowork.html` 是作业页：同一套 DOM 的两次采集，两套都要认。
 
+use xxt_proto::endpoints::WORK_CAPTCHA;
 use xxt_proto::model::SUBMIT_FIXED_FIELDS;
 use xxt_proto::model::{SubmitForm, SubmitOutcome, UploadContext, ValidationStatus};
 use xxt_proto::parse::{dowork, work_form};
-use xxt_proto::session::{submit_url, Session};
+use xxt_proto::session::{captcha_url, submit_url, Session};
 use xxt_proto::transport::{FakeTransport, Method, Request, Response};
 
 const FINAL_QUIZ: &str = include_str!("../../../tests/fixtures/pages/biz-final-quiz.html");
@@ -251,4 +252,89 @@ fn work_times_enc_is_written_into_the_field_before_submit() {
     assert_eq!(form.work_times_enc, "enc-from-verify-code");
     assert_eq!(form.fields.len(), 55, "改写不增删字段");
     assert_eq!(form.fields[14].name, "workTimesEnc", "位置不变");
+}
+
+/// 提交地址优先用解析出的 action；action 为空就退回注册表路径，并且仍是第一条查询串。
+/// 页面只在 action 上接 `&`（`biz-final-quiz.html:2277-2279`），退回路径没有 `?`，
+/// 所以分隔符要靠 `submit_url` 自己选。
+#[test]
+fn submit_url_falls_back_to_the_registry_path_without_an_action() {
+    let expected = "https://mooc1.chaoxing.com/mooc-ans/work/addStudentWorkNewWeb\
+                    ?ua=pc&formType=post&saveStatus=1&version=1";
+    for action in ["", "   "] {
+        assert_eq!(submit_url(action), expected, "action 为 {action:?}");
+    }
+    // 有 action 时 action 优先，注册表地址不参与。
+    assert!(submit_url("/mooc-ans/work/addStudentWorkNewWeb?token=t")
+        .contains("addStudentWorkNewWeb?token=t&ua=pc"));
+}
+
+/// 验证码图片地址带着传入端点与毫秒缓存破除参数，与 `workVerifyCode()` 同形
+/// （`biz-final-quiz.html:212-213`）。
+#[test]
+fn captcha_url_appends_a_cache_buster_to_the_given_endpoint() {
+    assert_eq!(
+        captcha_url(WORK_CAPTCHA.url, 1_796_009_290_504),
+        "https://mooc1.chaoxing.com/mooc-ans/verifyCode/stuWork?1796009290504"
+    );
+    // 端点参数不是摆设：换一个地址，结果跟着换。
+    assert_eq!(
+        captcha_url("https://example.test/captcha", 7),
+        "https://example.test/captcha?7"
+    );
+}
+
+/// 校验参数照页面 `submitValidate()` 的取值方式（`biz-final-quiz.html:1939-1948`）：
+/// 控件不在就不发这个参数，控件在而值为空就发空串。缺字段不等于发 `courseId=`。
+#[tokio::test]
+async fn validate_omits_missing_ids_instead_of_sending_empty_ones() {
+    let (mut form, _) = parsed_form(FINAL_QUIZ);
+    form.fields.retain(|field| field.name != "courseId");
+    for field in form
+        .fields
+        .iter_mut()
+        .filter(|field| field.name == "classId")
+    {
+        field.value.clear();
+    }
+    let mut session = Session::new(FakeTransport::new(vec![ok_response(r#"{"status":3}"#)]));
+    session.validate(&form).await.expect("status=3 应正常返回");
+    let seen = session.transport().requests();
+    assert_eq!(
+        seen[0].query,
+        vec![
+            ("classId".to_owned(), String::new()),
+            ("cpi".to_owned(), "100000002".to_owned()),
+        ],
+        "缺 courseId 就不发，空 classId 照发"
+    );
+}
+
+/// `/work/verify/code` 的 `status` 按页面 `if (!data.status)` 判真假（`:240`）：JSON 的
+/// `false`/`0`/`""`/`null` 为假，其余为真（`"0"` 在 JS 里也是真）。
+#[tokio::test]
+async fn verify_code_reads_status_by_js_truthiness() {
+    let cases = [
+        (r#"{"status":true,"enc":"e"}"#, true),
+        (r#"{"status":1,"enc":"e"}"#, true),
+        (r#"{"status":"0","enc":"e"}"#, true),
+        (r#"{"status":"success","enc":"e"}"#, true),
+        (r#"{"status":false}"#, false),
+        (r#"{"status":0}"#, false),
+        (r#"{"status":""}"#, false),
+        (r#"{"status":null}"#, false),
+        ("{}", false),
+    ];
+    for (body, expected) in cases {
+        let (form, _) = parsed_form(FINAL_QUIZ);
+        let mut session = Session::new(FakeTransport::new(vec![ok_response(body)]));
+        let outcome = session
+            .verify_code(&form, "abcd")
+            .await
+            .unwrap_or_else(|err| panic!("正文 {body} 不该报错：{err}"));
+        assert_eq!(outcome.verified, expected, "正文 {body}");
+        if expected {
+            assert!(outcome.enc.is_some(), "响应带 enc 时要透传，正文 {body}");
+        }
+    }
 }

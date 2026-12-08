@@ -98,7 +98,9 @@ pub const WORK_VERIFY_CODE: Endpoint = Endpoint {
 };
 
 /// 验证码图片。与校验同一 `_HOST_CP2_` 主机，路径 `/verifyCode/stuWork`
-/// （`biz-final-quiz.html:212-213`）。响应是图片，走 `Transport::fetch_binary`。
+/// （`biz-final-quiz.html:212-213`）。响应是图片，走 `Transport::fetch_binary`；
+/// 页面每次刷新都在地址后拼 epoch 毫秒破缓存（`:212-213`），
+/// `session::write::captcha_url` 照做，所以这里的 `url` 不带查询串。
 pub const WORK_CAPTCHA: Endpoint = Endpoint {
     id: "mooc-ans/verifyCode/stuWork",
     method: Method::Get,

@@ -11,6 +11,7 @@
 //! （`SubmitForm::set_work_times_enc`），本模块只读表单。
 
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{head, params, Session};
 use crate::endpoints::{Endpoint, WORK_PROMPT, WORK_SUBMIT, WORK_VALIDATE, WORK_VERIFY_CODE};
@@ -23,7 +24,9 @@ use crate::transport::{
 
 /// 页面 `version()` 里固定追加的查询参数（`biz-final-quiz.html:2276-2282`）：
 /// `clientType()` 是 `pc`、`getformType()` 是 `post`、`saveStatus` 硬编码 1。
-const SUBMIT_QUERY: &str = "&ua=pc&formType=post&saveStatus=1";
+/// 本串不带前导分隔符：action 自带 `?` 时页面直接接 `&`，而退回注册表地址时
+/// 还没有 `?`，分隔符由 [`append_query`] 决定。
+const SUBMIT_QUERY: &str = "ua=pc&formType=post&saveStatus=1";
 
 /// 提交 action 是页内相对地址（`/mooc-ans/work/addStudentWorkNewWeb?...`），
 /// 补主机时用作答页的 host。
@@ -40,20 +43,14 @@ impl<T: Transport> Session<T> {
     /// `Captcha` 照样往上抛：cookie 死了或者账号被拦下来的话，跳过校验只会让提交
     /// 在下一步白白撞墙。
     pub async fn validate(&mut self, form: &SubmitForm) -> Result<ValidationStatus, ProtoError> {
-        let course_id = required(form, "courseId", WORK_VALIDATE.id)?;
-        let class_id = required(form, "classId", WORK_VALIDATE.id)?;
-        let cpi = required(form, "cpi", WORK_VALIDATE.id)?;
-        let response = match self
-            .call(
-                &WORK_VALIDATE,
-                params(&[
-                    ("courseId", &course_id),
-                    ("classId", &class_id),
-                    ("cpi", &cpi),
-                ]),
-            )
-            .await
-        {
+        // 页面 `submitValidate()` 直接把 `$("#courseId").val()` 等三个值交给 `$.ajax`
+        // （`biz-final-quiz.html:1939-1948`）。控件不存在时取到 `undefined`，jQuery 不会
+        // 把它拼进查询串；所以缺字段就省略这个参数，只有字段在而值为空时才发空串。
+        let query: Vec<(&str, &str)> = ["courseId", "classId", "cpi"]
+            .into_iter()
+            .filter_map(|name| form.field(name).map(|value| (name, value)))
+            .collect();
+        let response = match self.call(&WORK_VALIDATE, params(&query)).await {
             Ok(response) => response,
             Err(
                 err @ (ProtoError::Auth | ProtoError::Captcha { .. } | ProtoError::Risk { .. }),
@@ -212,12 +209,8 @@ impl<T: Transport> Session<T> {
                 ),
             )
         })?;
-        // 页面判的是 `if (!data.status)`，也就是真假值，不是数字三态。
-        let verified = match value.get("status") {
-            Some(serde_json::Value::Bool(flag)) => *flag,
-            Some(serde_json::Value::Number(number)) => number.as_i64() == Some(1),
-            _ => false,
-        };
+        // 页面判的是 `if (!data.status)`（`biz-final-quiz.html:240`），也就是 JS 真假值。
+        let verified = js_truthy(value.get("status"));
         Ok(VerifyCodeOutcome {
             verified,
             enc: value
@@ -233,6 +226,10 @@ impl<T: Transport> Session<T> {
 
     /// 验证码图片（`biz-final-quiz.html:212-213`）。图片是二进制，正文按 `String` 读会被
     /// 洗成 U+FFFD，所以走 `Transport::fetch_binary`；落盘路径由调用方给，proto 不落盘。
+    ///
+    /// 地址取传入端点的 `url`，再拼当前毫秒时间戳：页面的 `workVerifyCode()` 每次都
+    /// `_HOST_CP2_ + "/verifyCode/stuWork?" + new Date().getTime()`（`:212-213`），
+    /// 不给浏览器留缓存旧图的余地。
     pub async fn captcha_image(
         &self,
         endpoint: &Endpoint,
@@ -240,7 +237,7 @@ impl<T: Transport> Session<T> {
     ) -> Result<BinaryResponse, ProtoError> {
         self.transport()
             .fetch_binary(BinaryRequest {
-                url: endpoint.url.to_owned(),
+                url: captcha_url(endpoint.url, epoch_ms()),
                 referer: None,
                 cookies: self.jar().pairs(),
                 path: path.to_path_buf(),
@@ -252,10 +249,50 @@ impl<T: Transport> Session<T> {
 /// 提交地址 = 页面 action（补 host）+ `version()` 追加的查询串 + `version` 递增。
 ///
 /// 顺序照 `biz-final-quiz.html:2276-2289`：先 `ua`/`formType`/`saveStatus`，再动 `version`。
+/// 优先用解析出的 action：它带着这份作业自己的 `_classId`、`courseid`、`token` 与
+/// `totalQuestionNum`（`:692`），注册表里的地址补不出来。action 为空时退回
+/// [`WORK_SUBMIT`] 的地址：同一主机同一路径，缺的只是每份作业不同的查询参数。
 pub fn submit_url(action_url: &str) -> String {
-    let mut url = absolute(action_url);
-    url.push_str(SUBMIT_QUERY);
+    let mut url = if action_url.trim().is_empty() {
+        WORK_SUBMIT.url.to_owned()
+    } else {
+        absolute(action_url)
+    };
+    append_query(&mut url, SUBMIT_QUERY);
     bump_version(url)
+}
+
+/// 往地址后接一段查询串：地址里已有 `?` 就用 `&`，没有就用 `?`。
+fn append_query(url: &mut String, query: &str) {
+    url.push(if url.contains('?') { '&' } else { '?' });
+    url.push_str(query);
+}
+
+/// 验证码图片地址：端点地址 + `?<毫秒时间戳>`，与页面 `workVerifyCode()` 同形
+/// （`biz-final-quiz.html:212-213`：查询串只有 epoch 毫秒，没有键名）。
+pub fn captcha_url(endpoint_url: &str, stamp_ms: u128) -> String {
+    format!("{endpoint_url}?{stamp_ms}")
+}
+
+/// 缓存破除用的毫秒时间戳。时钟早于 epoch 时给 0：地址仍带查询串，不会退回原始地址。
+fn epoch_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or_default()
+}
+
+/// 页面 `if (!data.status)` 的真假值（`biz-final-quiz.html:240`）。JSON 到 JS 是逐值
+/// 对应，所以 `false`、`0`、`""`、`null` 为假，其余为真；`"0"`、`"false"` 这类非空
+/// 字符串在 JS 里是真，照抄不另立字符串白名单。
+fn js_truthy(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(flag)) => *flag,
+        Some(serde_json::Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
+        Some(serde_json::Value::String(text)) => !text.is_empty(),
+        Some(serde_json::Value::Array(_) | serde_json::Value::Object(_)) => true,
+    }
 }
 
 /// 页内相对 action 补成绝对地址。`dowork` 的 action 现在是 `/mooc-ans/...` 形态。

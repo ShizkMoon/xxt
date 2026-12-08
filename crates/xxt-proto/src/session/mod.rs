@@ -10,7 +10,7 @@ pub mod read;
 pub mod write;
 
 pub use read::{NoticeQuery, PanIndex};
-pub use write::submit_url;
+pub use write::{captcha_url, submit_url};
 
 use std::collections::BTreeMap;
 use std::time::Duration;
