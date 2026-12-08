@@ -12,6 +12,7 @@ pub mod pan;
 pub mod progress;
 pub mod question;
 pub mod schedule;
+pub mod work_form;
 
 pub use asset::{AssetRef, AssetRole, AssetSource};
 pub use chapter::{ChapterNode, ChapterTree};
@@ -27,3 +28,7 @@ pub use pan::{PanItem, PanListing};
 pub use progress::Progress;
 pub use question::{kind_name, Attachment, OptionItem, Question, Response};
 pub use schedule::{Curriculum, Lesson, Occurrence, Schedule, SectionTime};
+pub use work_form::{
+    AnswerSlot, FormField, PromptPage, SubmitForm, SubmitOutcome, UploadContext, ValidationStatus,
+    VerifyCodeOutcome, SUBMIT_FIXED_FIELDS,
+};

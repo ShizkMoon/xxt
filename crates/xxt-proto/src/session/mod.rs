@@ -7,8 +7,10 @@ pub mod cache;
 pub mod download;
 pub mod login;
 pub mod read;
+pub mod write;
 
 pub use read::{NoticeQuery, PanIndex};
+pub use write::submit_url;
 
 use std::collections::BTreeMap;
 use std::time::Duration;

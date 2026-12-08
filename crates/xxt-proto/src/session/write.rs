@@ -1,0 +1,360 @@
+//! 写侧会话方法：提交前校验、提交、回跳页、验证码校验与验证码图片。
+//!
+//! 与 `session::read` 的两条区别：
+//!
+//! 1. 提交走 `Session::send_once`，只发一次，不套 4/15/45s 的读请求阶梯（D6）。写请求
+//!    5xx 或断连时服务端到底落没落库无法确认，重放会把「可能已经交上」变成两次提交。
+//! 2. 校验与验证码是 GET，但它们决定「要不要继续写」，所以失败一律降级成可判读的结论
+//!    （`ValidationStatus::Skipped`）或明确错误，不把网络抖动当成提交失败的证据。
+//!
+//! 这里不发任何 body 以外的状态变更：`workTimesEnc` 由调用方在 `SubmitForm` 上写好
+//! （`SubmitForm::set_work_times_enc`），本模块只读表单。
+
+use std::path::Path;
+
+use super::{head, params, Session};
+use crate::endpoints::{Endpoint, WORK_PROMPT, WORK_VALIDATE, WORK_VERIFY_CODE};
+use crate::error::ProtoError;
+use crate::model::{PromptPage, SubmitForm, SubmitOutcome, ValidationStatus, VerifyCodeOutcome};
+use crate::parse;
+use crate::transport::{
+    classify, BinaryRequest, BinaryResponse, Method, Request, Transport, Verdict,
+};
+
+/// 页面 `version()` 里固定追加的查询参数（`biz-final-quiz.html:2276-2282`）：
+/// `clientType()` 是 `pc`、`getformType()` 是 `post`、`saveStatus` 硬编码 1。
+const SUBMIT_QUERY: &str = "&ua=pc&formType=post&saveStatus=1";
+
+/// 提交 action 是页内相对地址（`/mooc-ans/work/addStudentWorkNewWeb?...`），
+/// 补主机时用作答页的 host。
+const DOWORK_HOST: &str = "https://mooc1.chaoxing.com";
+
+/// 回跳页最多跟 3 次 3xx，与 `probe` 同口径：实测一跳就到。
+const PROMPT_REDIRECTS_MAX: usize = 3;
+
+impl<T: Transport> Session<T> {
+    /// `GET /work/validate`。四种 `status` 的语义见 `ValidationStatus`。
+    ///
+    /// 拿不到可判读的响应（非 JSON、没有 `status`、传输失败）返回 `Skipped`：探测失败
+    /// 不等于校验不通过，把「跳过」和「账号异常」分开是这张票的目的之一。`Auth` 与
+    /// `Captcha` 照样往上抛：cookie 死了或者账号被拦下来的话，跳过校验只会让提交
+    /// 在下一步白白撞墙。
+    pub async fn validate(&mut self, form: &SubmitForm) -> Result<ValidationStatus, ProtoError> {
+        let course_id = required(form, "courseId", WORK_VALIDATE.id)?;
+        let class_id = required(form, "classId", WORK_VALIDATE.id)?;
+        let cpi = required(form, "cpi", WORK_VALIDATE.id)?;
+        let response = match self
+            .call(
+                &WORK_VALIDATE,
+                params(&[
+                    ("courseId", &course_id),
+                    ("classId", &class_id),
+                    ("cpi", &cpi),
+                ]),
+            )
+            .await
+        {
+            Ok(response) => response,
+            Err(err @ (ProtoError::Auth | ProtoError::Captcha | ProtoError::Risk(_))) => {
+                return Err(err)
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "提交前校验探测失败，按跳过处理");
+                return Ok(ValidationStatus::Skipped);
+            }
+        };
+        Ok(validation_status(&response.body))
+    }
+
+    /// `POST addStudentWorkNewWeb`。写请求只发一次（D6）：`send_once` 不重试、不套策略，
+    /// 结果按响应分成 `SubmitOutcome` 四态。
+    ///
+    /// 调用方负责在发请求前把 `SubmitForm` 填完整：`answer{qid}` 的值、
+    /// `workTimesEnc`（走过验证码的话）、`pyFlag` 与 `answerwqbid`（解析时已填）。
+    pub async fn submit(&mut self, form: &SubmitForm) -> Result<SubmitOutcome, ProtoError> {
+        let request = Request {
+            method: Method::Post,
+            url: submit_url(&form.action_url),
+            query: Vec::new(),
+            form: form
+                .fields
+                .iter()
+                .map(|field| (field.name.clone(), field.value.clone()))
+                .collect(),
+            // 页面提交时带 Referer 与 Origin，但作答页地址不在表单里；服务端是否校验
+            // 这一点未验证，不编造一个地址。
+            referer: None,
+            cookies: Vec::new(),
+        };
+        let response = match self.send_once(request).await {
+            Ok(response) => response,
+            Err(err) => {
+                tracing::warn!(error = %err, "提交请求没有拿到响应，结果不确定");
+                return Ok(SubmitOutcome::Uncertain {
+                    reason: format!("提交请求没有拿到响应：{err}"),
+                });
+            }
+        };
+        match classify(
+            Method::Post,
+            0,
+            Some(response.status),
+            response.location.as_deref(),
+            &response.body,
+        ) {
+            // 302 到登录页 = 确定没写进去，不是「不确定」。
+            Verdict::LoginPage => return Err(ProtoError::Auth),
+            Verdict::Captcha => return Err(ProtoError::Captcha),
+            Verdict::Ok => {}
+            // 写请求的 5xx、429 与 9010 都落在这里：结果不确定，不重放。
+            Verdict::Uncertain | Verdict::Failed | Verdict::Retry { .. } => {
+                return Ok(SubmitOutcome::Uncertain {
+                    reason: format!("提交返回 HTTP {}", response.status),
+                })
+            }
+        }
+        submit_outcome(&response.body)
+    }
+
+    /// `GET /mooc-ans/mooc2/work/prompt`：交卷后的回跳页（`biz-final-quiz.html:2335-2343`）。
+    ///
+    /// 真页样本为零（未验证），所以只回最终地址与 `<title>`，不解析页面上的按钮与链接。
+    pub async fn prompt(&mut self, form: &SubmitForm) -> Result<PromptPage, ProtoError> {
+        let course_id = required(form, "courseId", WORK_PROMPT.id)?;
+        let class_id = required(form, "classId", WORK_PROMPT.id)?;
+        let cpi = required(form, "cpi", WORK_PROMPT.id)?;
+        let work_id = required(form, "workRelationId", WORK_PROMPT.id)?;
+        let answer_id = required(form, "workAnswerId", WORK_PROMPT.id)?;
+        let enc = form.page_enc.clone();
+        if enc.is_empty() {
+            return Err(ProtoError::drift(
+                WORK_PROMPT.id,
+                "作答页没有 #enc hidden，回跳页拼不出参数",
+            ));
+        }
+        let mut response = self
+            .call(
+                &WORK_PROMPT,
+                params(&[
+                    ("courseId", &course_id),
+                    ("classId", &class_id),
+                    ("cpi", &cpi),
+                    ("workId", &work_id),
+                    ("answerId", &answer_id),
+                    ("enc", &enc),
+                ]),
+            )
+            .await?;
+        let mut url = WORK_PROMPT.url.to_owned();
+        for _ in 0..PROMPT_REDIRECTS_MAX {
+            if response.status != 302 {
+                break;
+            }
+            let Some(location) = response
+                .location
+                .clone()
+                .filter(|location| location.starts_with("http"))
+            else {
+                break;
+            };
+            // 与 `probe` 同口径：明文那跳提回 https，不真的走明文。
+            let next = location.replacen("http://", "https://", 1);
+            url = next.clone();
+            response = self.call_url(Method::Get, next, Vec::new(), None).await?;
+        }
+        let doc = parse::parse_html(&response.body, WORK_PROMPT.id)?;
+        let title = parse::first_text(doc.root_element(), "title").filter(|t| !t.is_empty());
+        Ok(PromptPage { url, title })
+    }
+
+    /// `GET /work/verify/code`。参数见 `biz-final-quiz.html:227-238`：`inputCode` 是人看的
+    /// 那四个字符，其余五个从表单来。验证通过时服务端回 `enc`，页面把它写进
+    /// `workTimesEnc` 再提交（`:248-250`）。
+    pub async fn verify_code(
+        &mut self,
+        form: &SubmitForm,
+        input: &str,
+    ) -> Result<VerifyCodeOutcome, ProtoError> {
+        let course_id = required(form, "courseId", WORK_VERIFY_CODE.id)?;
+        let class_id = required(form, "classId", WORK_VERIFY_CODE.id)?;
+        let cpi = required(form, "cpi", WORK_VERIFY_CODE.id)?;
+        let work_id = required(form, "workRelationId", WORK_VERIFY_CODE.id)?;
+        let answer_id = required(form, "workAnswerId", WORK_VERIFY_CODE.id)?;
+        let response = self
+            .call(
+                &WORK_VERIFY_CODE,
+                params(&[
+                    ("courseId", &course_id),
+                    ("classId", &class_id),
+                    ("cpi", &cpi),
+                    ("workId", &work_id),
+                    ("answerId", &answer_id),
+                    ("inputCode", input),
+                ]),
+            )
+            .await?;
+        let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|_| {
+            ProtoError::drift(
+                WORK_VERIFY_CODE.id,
+                format!(
+                    "响应不是 JSON（HTTP {}）：{}",
+                    response.status,
+                    head(&response.body, 120)
+                ),
+            )
+        })?;
+        // 页面判的是 `if (!data.status)`，也就是真假值，不是数字三态。
+        let verified = match value.get("status") {
+            Some(serde_json::Value::Bool(flag)) => *flag,
+            Some(serde_json::Value::Number(number)) => number.as_i64() == Some(1),
+            _ => false,
+        };
+        Ok(VerifyCodeOutcome {
+            verified,
+            enc: value
+                .get("enc")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            msg: value
+                .get("msg")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+        })
+    }
+
+    /// 验证码图片（`biz-final-quiz.html:212-213`）。图片是二进制，正文按 `String` 读会被
+    /// 洗成 U+FFFD，所以走 `Transport::fetch_binary`；落盘路径由调用方给，proto 不落盘。
+    pub async fn captcha_image(
+        &self,
+        endpoint: &Endpoint,
+        path: &Path,
+    ) -> Result<BinaryResponse, ProtoError> {
+        self.transport()
+            .fetch_binary(BinaryRequest {
+                url: endpoint.url.to_owned(),
+                referer: None,
+                cookies: self.jar().pairs(),
+                path: path.to_path_buf(),
+            })
+            .await
+    }
+}
+
+/// 提交地址 = 页面 action（补 host）+ `version()` 追加的查询串 + `version` 递增。
+///
+/// 顺序照 `biz-final-quiz.html:2276-2289`：先 `ua`/`formType`/`saveStatus`，再动 `version`。
+pub fn submit_url(action_url: &str) -> String {
+    let mut url = absolute(action_url);
+    url.push_str(SUBMIT_QUERY);
+    bump_version(url)
+}
+
+/// 页内相对 action 补成绝对地址。`dowork` 的 action 现在是 `/mooc-ans/...` 形态。
+fn absolute(action_url: &str) -> String {
+    if action_url.starts_with("http") {
+        action_url.to_owned()
+    } else if action_url.starts_with("//") {
+        format!("https:{action_url}")
+    } else if action_url.starts_with('/') {
+        format!("{DOWORK_HOST}{action_url}")
+    } else {
+        format!("{DOWORK_HOST}/{action_url}")
+    }
+}
+
+/// 页面 `version()`：地址里已有 `&version=N` 就换成 N+1，没有就追加 1
+/// （`biz-final-quiz.html:2283-2289`）。递增是页面自己的行为；参考实现恒发 1
+/// （`xuexitong_submit/submit.py:30-33`），两者不一致，服务端是否接受 N>1 未验证。
+fn bump_version(url: String) -> String {
+    match version_slot(&url) {
+        Some((prefix, current, rest)) => format!("{prefix}{}{rest}", current.saturating_add(1)),
+        None => format!("{url}&version=1"),
+    }
+}
+
+/// 把地址切成「`&version=` 之前」「版本号」「版本号之后」。页面的正则
+/// `/&version=(\d+)/` 只认数字，所以 `&version=abc` 也按「没有」处理。
+fn version_slot(url: &str) -> Option<(&str, u32, &str)> {
+    const MARKER: &str = "&version=";
+    let start = url.find(MARKER)?;
+    let digits_start = start + MARKER.len();
+    let digits: String = url[digits_start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    let current = digits.parse::<u32>().ok()?;
+    Some((
+        &url[..digits_start],
+        current,
+        &url[digits_start + digits.len()..],
+    ))
+}
+
+/// `/work/validate` 的正文 → 四态。非 JSON、没有 `status`、`status` 不是数字都是
+/// `Skipped`：探测不到就说探测不到。
+fn validation_status(body: &str) -> ValidationStatus {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        tracing::debug!(body = %head(body, 120), "/work/validate 返回非 JSON，按跳过处理");
+        return ValidationStatus::Skipped;
+    };
+    let status = match value.get("status") {
+        Some(serde_json::Value::Number(number)) => number.as_i64(),
+        Some(serde_json::Value::String(text)) => text.parse::<i64>().ok(),
+        _ => None,
+    };
+    match status {
+        Some(3) => ValidationStatus::Ok,
+        Some(2) => ValidationStatus::NeedCaptcha,
+        Some(1) => ValidationStatus::AccountAbnormal,
+        Some(0) => ValidationStatus::Warning,
+        _ => ValidationStatus::Skipped,
+    }
+}
+
+/// 提交正文 → 四态（`biz-final-quiz.html:2291-2329`）。
+fn submit_outcome(body: &str) -> Result<SubmitOutcome, ProtoError> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Ok(SubmitOutcome::Uncertain {
+            reason: format!("提交响应不是 JSON：{}", head(body, 120)),
+        });
+    };
+    let accepted = match value.get("status") {
+        Some(serde_json::Value::Bool(flag)) => *flag,
+        Some(serde_json::Value::Number(number)) => number.as_i64() == Some(1),
+        _ => {
+            return Ok(SubmitOutcome::Uncertain {
+                reason: format!("提交响应没有可判读的 status：{}", head(body, 120)),
+            })
+        }
+    };
+    if !accepted {
+        let msg = value
+            .get("msg")
+            .or_else(|| value.get("message"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("提交被拒绝，响应没有 msg");
+        return Ok(SubmitOutcome::Rejected {
+            msg: msg.to_owned(),
+        });
+    }
+    if value.get("stuStatus").and_then(serde_json::Value::as_i64) == Some(5) {
+        // 回跳分支真站无样本（未验证）；有地址就带出去，没有地址仍按成功处理。
+        if let Some(back_url) = value
+            .get("backUrl")
+            .and_then(serde_json::Value::as_str)
+            .filter(|url| !url.is_empty())
+        {
+            return Ok(SubmitOutcome::BackToTask {
+                back_url: back_url.to_owned(),
+            });
+        }
+    }
+    Ok(SubmitOutcome::Accepted)
+}
+
+/// 表单里必须有这个字段，否则拼不出参数。字段名字与端点 id 一起进错误消息。
+fn required(form: &SubmitForm, name: &str, endpoint: &'static str) -> Result<String, ProtoError> {
+    form.field(name)
+        .map(str::to_owned)
+        .ok_or_else(|| ProtoError::drift(endpoint, format!("提交表单缺少 {name} 字段")))
+}

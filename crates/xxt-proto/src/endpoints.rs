@@ -53,6 +53,59 @@ pub const HW_RESULT: Endpoint = Endpoint {
     fixture: Some("biz-u6-result.html"),
 };
 
+// ---- 写侧：提交前校验、提交、验证码、回跳（A5）----
+//
+// 这五个地址都是作答页自己写出来的：`_HOST_CP2_ = "/mooc-ans"`（`biz-final-quiz.html:6-9`），
+// 主机就是作答页的主机 `mooc1.chaoxing.com`。必需参数写在每个端点的文档里，`Endpoint`
+// 不带参数字段：加字段要改动全部读侧表项，收益只有测试能用到。
+
+/// 提交前校验。必需参数 `courseId`、`classId`、`cpi`（`biz-final-quiz.html:1944-1948`）。
+/// 响应 `status` 的四种取值见 `model::ValidationStatus`。
+pub const WORK_VALIDATE: Endpoint = Endpoint {
+    id: "mooc-ans/work/validate",
+    method: Method::Get,
+    url: "https://mooc1.chaoxing.com/mooc-ans/work/validate",
+    fixture: None,
+};
+
+/// 提交/暂存的地址模板（`biz-final-quiz.html:692`）。查询串里的 `_classId`、`courseid`、
+/// `token`、`totalQuestionNum` 每份作业都不同，只能从页面 action 取，所以这里登记的是
+/// 主机与路径；实际地址由 `session::write::submit_url` 从 `SubmitForm::action_url` 拼。
+pub const WORK_SUBMIT: Endpoint = Endpoint {
+    id: "mooc-ans/work/addStudentWorkNewWeb",
+    method: Method::Post,
+    url: "https://mooc1.chaoxing.com/mooc-ans/work/addStudentWorkNewWeb",
+    fixture: None,
+};
+
+/// 交卷后的回跳页。必需参数 `courseId`、`classId`、`cpi`、`workId`、`answerId`、`enc`
+/// （`biz-final-quiz.html:2335-2343`），`workId` 取 `workRelationId`、`answerId` 取
+/// `workAnswerId`，`enc` 是页面有 id 无 name 的 `#enc` hidden。
+pub const WORK_PROMPT: Endpoint = Endpoint {
+    id: "mooc-ans/mooc2/work/prompt",
+    method: Method::Get,
+    url: "https://mooc1.chaoxing.com/mooc-ans/mooc2/work/prompt",
+    fixture: None,
+};
+
+/// 图片验证码校验。必需参数 `courseId`、`classId`、`cpi`、`workId`、`answerId`、`inputCode`
+/// （`biz-final-quiz.html:227-238`），成功后响应带 `enc`（`:248`）。
+pub const WORK_VERIFY_CODE: Endpoint = Endpoint {
+    id: "mooc-ans/work/verify/code",
+    method: Method::Get,
+    url: "https://mooc1.chaoxing.com/mooc-ans/work/verify/code",
+    fixture: None,
+};
+
+/// 验证码图片。与校验同一 `_HOST_CP2_` 主机，路径 `/verifyCode/stuWork`
+/// （`biz-final-quiz.html:212-213`）。响应是图片，走 `Transport::fetch_binary`。
+pub const WORK_CAPTCHA: Endpoint = Endpoint {
+    id: "mooc-ans/verifyCode/stuWork",
+    method: Method::Get,
+    url: "https://mooc1.chaoxing.com/mooc-ans/verifyCode/stuWork",
+    fixture: None,
+};
+
 /// 考试结果页（look）。考后查看权限由页面正文决定。
 pub const EXAM_LOOK: Endpoint = Endpoint {
     id: "exam-ans/exam/test/look",

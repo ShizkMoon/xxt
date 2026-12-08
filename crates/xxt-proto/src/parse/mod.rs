@@ -17,6 +17,7 @@ pub mod notice;
 pub mod pan;
 pub mod profile;
 pub mod schedule;
+pub mod work_form;
 
 use scraper::{ElementRef, Html, Selector};
 
