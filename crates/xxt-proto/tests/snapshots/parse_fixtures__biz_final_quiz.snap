@@ -4,6 +4,7 @@ expression: dowork_digest(&parsed)
 ---
 {
   "action_url": "/mooc-ans/work/addStudentWorkNewWeb?_classId=300000004&courseid=300000003&token=11112222333344445555666677778883&totalQuestionNum=11112222333344445555666677778882&wMicroNodeId=",
+  "assets": [],
   "declared_count": 20,
   "form_fields": 55,
   "full_score": 100,
@@ -12,182 +13,682 @@ expression: dowork_digest(&parsed)
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 1,
-      "options": 4,
+      "options": [
+        {
+          "key": "C",
+          "label": "A",
+          "text": "result in"
+        },
+        {
+          "key": "D",
+          "label": "B",
+          "text": "make up for"
+        },
+        {
+          "key": "A",
+          "label": "C",
+          "text": "account for"
+        },
+        {
+          "key": "B",
+          "label": "D",
+          "text": "rely on"
+        }
+      ],
       "qid": "406606706",
-      "stem_head": "According to the researc"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "According to the research, online sales now ______ 40% of the company's total re"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 2,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "influenced"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "bombarded"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "filled"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "entrusted"
+        }
+      ],
       "qid": "406606718",
-      "stem_head": "Consumers nowadays are _"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "Consumers nowadays are _____ with advertisements and brand promotion information"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 3,
-      "options": 4,
+      "options": [
+        {
+          "key": "D",
+          "label": "A",
+          "text": "Liabilities = Equity *Assets"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "Assets = Liabilities + Equity"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "Equity = Assets +2* Liabilities"
+        },
+        {
+          "key": "A",
+          "label": "D",
+          "text": "Assets + Liabilities = Equity"
+        }
+      ],
       "qid": "406606735",
-      "stem_head": "The balance sheet equati"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "The balance sheet equation is ______."
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 4,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "A junior employee directly presents a new idea to the company's CEO and gets it implemented quickly."
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "A department head makes a decision about a project after consulting with a small team of experts."
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "Employees from different departments work together in a cross - functional team to solve a problem."
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "An employee has to go through several levels of approval to get a small - scale project approved."
+        }
+      ],
       "qid": "406606713",
-      "stem_head": "Which of the following s"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "Which of the following scenarios is more likely to occur in a hierarchical organ"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 5,
-      "options": 4,
+      "options": [
+        {
+          "key": "C",
+          "label": "A",
+          "text": "accounts receivable"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "machinery"
+        },
+        {
+          "key": "A",
+          "label": "C",
+          "text": "cash"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "inventory"
+        }
+      ],
       "qid": "406606734",
-      "stem_head": "Which of the following i"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "Which of the following is NOT an example of current asset?"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 6,
-      "options": 4,
+      "options": [
+        {
+          "key": "B",
+          "label": "A",
+          "text": "repair"
+        },
+        {
+          "key": "D",
+          "label": "B",
+          "text": "substitute"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "upgrade"
+        },
+        {
+          "key": "A",
+          "label": "D",
+          "text": "install"
+        }
+      ],
       "qid": "406606716",
-      "stem_head": "The manager needed to __"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "The manager needed to ______ the outdated software system for a more efficient o"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 7,
-      "options": 4,
+      "options": [
+        {
+          "key": "C",
+          "label": "A",
+          "text": "evade"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "address"
+        },
+        {
+          "key": "D",
+          "label": "C",
+          "text": "overlook"
+        },
+        {
+          "key": "A",
+          "label": "D",
+          "text": "ignore"
+        }
+      ],
       "qid": "406606709",
-      "stem_head": "During a business confer"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "During a business conference, if there are issues regarding the new company poli"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 8,
-      "options": 4,
+      "options": [
+        {
+          "key": "B",
+          "label": "A",
+          "text": "junior"
+        },
+        {
+          "key": "A",
+          "label": "B",
+          "text": "retired"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "expert"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "experienced"
+        }
+      ],
       "qid": "406606708",
-      "stem_head": "As a _____ developer, sh"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "As a _____ developer, she shadowed senior engineers to learn coding standard."
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 9,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "overdo"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "overflow"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "overstate"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "oversee"
+        }
+      ],
       "qid": "406606733",
-      "stem_head": "Some companies ____ thei"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "Some companies ____ their earnings to drive up share prices."
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 10,
-      "options": 4,
+      "options": [
+        {
+          "key": "C",
+          "label": "A",
+          "text": "Managing Director (MD)"
+        },
+        {
+          "key": "D",
+          "label": "B",
+          "text": "Chief Executive Officer (CEO)"
+        },
+        {
+          "key": "B",
+          "label": "C",
+          "text": "Chairperson"
+        },
+        {
+          "key": "A",
+          "label": "D",
+          "text": "President"
+        }
+      ],
       "qid": "406606714",
-      "stem_head": "In the United Kingdom, t"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "In the United Kingdom, the person responsible for leading a company’s day-to-day"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 11,
-      "options": 4,
+      "options": [
+        {
+          "key": "D",
+          "label": "A",
+          "text": "Strengths, Worries, Opportunities, Targets"
+        },
+        {
+          "key": "A",
+          "label": "B",
+          "text": "Strategy, Weaknesses, Opportunities, Threats"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "Strengths, Weaknesses, Objectives, Threats"
+        },
+        {
+          "key": "B",
+          "label": "D",
+          "text": "Strengths, Weaknesses, Opportunities, Threats"
+        }
+      ],
       "qid": "406606732",
-      "stem_head": "According to the text, S"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "According to the text, SWOT is an acronym for ______."
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 12,
-      "options": 4,
+      "options": [
+        {
+          "key": "D",
+          "label": "A",
+          "text": "brand equity"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "intellectual property"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "human capital"
+        },
+        {
+          "key": "A",
+          "label": "D",
+          "text": "tangible assets"
+        }
+      ],
       "qid": "406606712",
-      "stem_head": "Huaxiaozhu leases cars i"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "Huaxiaozhu leases cars instead of owning them, minimizing _____ like vehicles."
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 13,
-      "options": 4,
+      "options": [
+        {
+          "key": "C",
+          "label": "A",
+          "text": "hidden weakness"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "secret weapon"
+        },
+        {
+          "key": "A",
+          "label": "C",
+          "text": "strongpoint"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "a part of human body"
+        }
+      ],
       "qid": "406606717",
-      "stem_head": "The company had an Achil"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "The company had an Achilles’ heel. Here the expression “an Achilles’ heel” means"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 14,
-      "options": 4,
+      "options": [
+        {
+          "key": "D",
+          "label": "A",
+          "text": "distracted"
+        },
+        {
+          "key": "A",
+          "label": "B",
+          "text": "demoted"
+        },
+        {
+          "key": "B",
+          "label": "C",
+          "text": "galvanized"
+        },
+        {
+          "key": "C",
+          "label": "D",
+          "text": "outlooked"
+        }
+      ],
       "qid": "406606715",
-      "stem_head": "The CEO’s urgent email _"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "The CEO’s urgent email ______ the team to accelerate product development ahead o"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 15,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "budget"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "plan"
+        },
+        {
+          "key": "D",
+          "label": "C",
+          "text": "strategy"
+        },
+        {
+          "key": "C",
+          "label": "D",
+          "text": "schedule"
+        }
+      ],
       "qid": "406606705",
-      "stem_head": "The government has alloc"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "The government has allocated a significant amount of money in its annual ______ "
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 16,
-      "options": 4,
+      "options": [
+        {
+          "key": "D",
+          "label": "A",
+          "text": "They are easier to document and standardize."
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "They allow organizations to adapt quickly to changes."
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "They minimize the need for employee decision-making."
+        },
+        {
+          "key": "A",
+          "label": "D",
+          "text": "They ensure strict compliance with rules."
+        }
+      ],
       "qid": "406606707",
-      "stem_head": "Which of the following i"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "Which of the following is an advantage of flexible procedures?"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 17,
-      "options": 4,
+      "options": [
+        {
+          "key": "B",
+          "label": "A",
+          "text": "include cash and stocks"
+        },
+        {
+          "key": "A",
+          "label": "B",
+          "text": "can be converted into cash within one year or less"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "are used in business and normally take more than one year to convert into cash"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "are money owed to the company"
+        }
+      ],
       "qid": "406606736",
-      "stem_head": "Fixed assets are assets "
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "Fixed assets are assets that ______."
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 18,
-      "options": 4,
+      "options": [
+        {
+          "key": "B",
+          "label": "A",
+          "text": "Promotion"
+        },
+        {
+          "key": "D",
+          "label": "B",
+          "text": "Price"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "Place"
+        },
+        {
+          "key": "A",
+          "label": "D",
+          "text": "Product"
+        }
+      ],
       "qid": "406606719",
-      "stem_head": "A coffee shop offers lac"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "A coffee shop offers lactose-free（无乳糖） milk options after discovering many custo"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 19,
-      "options": 4,
+      "options": [
+        {
+          "key": "B",
+          "label": "A",
+          "text": "Choosing a solid - colored tie."
+        },
+        {
+          "key": "D",
+          "label": "B",
+          "text": "Polishing his dress shoes."
+        },
+        {
+          "key": "A",
+          "label": "C",
+          "text": "Wearing a well - fitted suit."
+        },
+        {
+          "key": "C",
+          "label": "D",
+          "text": "Wearing white socks with black shoes."
+        }
+      ],
       "qid": "406606711",
-      "stem_head": "When dressing for a job "
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "When dressing for a job interview at a conservative company, what should a male "
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 20,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "Direct communication about dissatisfaction"
+        },
+        {
+          "key": "C",
+          "label": "B",
+          "text": "Direct communication about a need for change"
+        },
+        {
+          "key": "B",
+          "label": "C",
+          "text": "Indirect communication about dissatisfaction"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "Indirect communication about a need for change"
+        }
+      ],
       "qid": "406606710",
-      "stem_head": "A client says to a servi"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "A client says to a service provider, \"I've been thinking about our recent intera"
     }
   ],
   "title": "期末小测",

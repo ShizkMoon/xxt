@@ -3,7 +3,8 @@
 use scraper::ElementRef;
 
 use super::{
-    clean_stem, collapse, first_text, number_after, parse_html, section_numbers, selector, text,
+    clean_stem, collapse, first_text, number_after, parse_html, section_numbers, selector,
+    split_option_letter, text,
 };
 use crate::endpoints;
 use crate::error::ProtoError;
@@ -105,25 +106,12 @@ fn lettered_options(node: ElementRef<'_>) -> Vec<OptionItem> {
 }
 
 fn split_letter(raw: &str) -> OptionItem {
-    let mut chars = raw.chars();
-    if let Some(first) = chars.next() {
-        if first.is_ascii_uppercase() {
-            let rest = chars.as_str();
-            let rest = rest
-                .strip_prefix('.')
-                .or_else(|| rest.strip_prefix('、'))
-                .or_else(|| rest.strip_prefix('．'));
-            if let Some(rest) = rest {
-                return OptionItem {
-                    letter: first.to_string(),
-                    text: rest.trim().to_owned(),
-                };
-            }
-        }
-    }
+    let (letter, text) = split_option_letter(raw);
+    let label = letter.map(|letter| letter.to_string()).unwrap_or_default();
     OptionItem {
-        letter: String::new(),
-        text: raw.to_owned(),
+        key: label.clone(),
+        label,
+        text: text.trim().to_owned(),
     }
 }
 

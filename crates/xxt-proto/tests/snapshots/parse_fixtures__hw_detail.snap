@@ -4,6 +4,19 @@ expression: dowork_digest(&parsed)
 ---
 {
   "action_url": "/mooc-ans/work/addStudentWorkNewWeb?_classId=300000013&courseid=300000014&token=11112222333344445555666677778884&totalQuestionNum=11112222333344445555666677778885&wMicroNodeId=",
+  "assets": [
+    {
+      "child_id": null,
+      "id": "a1",
+      "option_key": null,
+      "qid": "406282326",
+      "role": "attachment",
+      "source": {
+        "kind": "objectid",
+        "objectid": "4d0e8c926e494117db8a63ad732257de"
+      }
+    }
+  ],
   "declared_count": 1,
   "form_fields": 16,
   "full_score": 100,
@@ -12,11 +25,15 @@ expression: dowork_digest(&parsed)
     {
       "answer_type": "4",
       "attachment": "数字绘画大作业.docx",
+      "children": [],
       "kind": "简答题",
       "number": 1,
-      "options": 0,
+      "options": [],
       "qid": "406282326",
-      "stem_head": ""
+      "response": {
+        "type": "text"
+      },
+      "stem_head": "[asset:a1]"
     }
   ],
   "title": "大作业",

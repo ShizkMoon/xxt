@@ -4,6 +4,7 @@ expression: dowork_digest(&parsed)
 ---
 {
   "action_url": "/mooc-ans/work/addStudentWorkNewWeb?_classId=300000004&courseid=300000003&token=11112222333344445555666677778881&totalQuestionNum=11112222333344445555666677778882&wMicroNodeId=",
+  "assets": [],
   "declared_count": 20,
   "form_fields": 55,
   "full_score": 100,
@@ -12,182 +13,682 @@ expression: dowork_digest(&parsed)
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 1,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "manipulate"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "erase"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "inflate"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "oversee"
+        }
+      ],
       "qid": "406563152",
-      "stem_head": "In the cut - throat worl"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "In the cut - throat world of business, certain individuals try to __________ mar"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 2,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "decipher"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "corrupt"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "neglect"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "withdraw"
+        }
+      ],
       "qid": "406563153",
-      "stem_head": "The city council discove"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "The city council discovered that a construction firm had tried to _____ the tend"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 3,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "hopeful"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "grim"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "promising"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "optimistic"
+        }
+      ],
       "qid": "406563154",
-      "stem_head": "After losing three major"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "After losing three major clients, the CEO of Horizon Automotive issued a _____ f"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 4,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "withhold"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "showcase"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "conceal"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "delay"
+        }
+      ],
       "qid": "406563155",
-      "stem_head": "The annual business expo"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "The annual business expo is the ideal venue(地点) for companies to ______ their la"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 5,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "discount"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "premium"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "commission"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "tariff"
+        }
+      ],
       "qid": "406563156",
-      "stem_head": "Channel charges a _____ "
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "Channel charges a _____ for its limited-edition handbags, leveraging scarcity to"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 6,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "bombard"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "overlook"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "stamp"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "abandon"
+        }
+      ],
       "qid": "406563157",
-      "stem_head": "The marketing team's pla"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "The marketing team's plan is to ______ potential customers with personalized off"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 7,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "clumsy"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "veteran"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "novice"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "amateur"
+        }
+      ],
       "qid": "406563158",
-      "stem_head": "The ______ employee, wit"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "The ______ employee, with over 30 years of experience in the industry, was a val"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 8,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "cynical"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "optimistic"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "neutral"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "emotional"
+        }
+      ],
       "qid": "406563159",
-      "stem_head": "Some critics have a ____"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "Some critics have a ______ view of corporate philanthropy, arguing it’s primaril"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 9,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "project"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "prohibit"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "fabricate"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "conceive"
+        }
+      ],
       "qid": "406563160",
-      "stem_head": "By sponsoring high - pro"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "By sponsoring high - profile charity events, the corporation hopes to ______ an "
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 10,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "routine"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "aspiration"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "appreciation"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "obstacle"
+        }
+      ],
       "qid": "406563161",
-      "stem_head": "Solar Labs’ ________ to "
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "Solar Labs’ ________ to dominate the AI market by 2035 reflects its ambitious R&"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 11,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "Laptop A and Laptop B are different."
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "Laptop A has a bit more battery life, but Laptop B is way faster in processing, and I think Laptop B is the better alternative."
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "Laptop A and Laptop B are both good."
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "One laptop is not the same as the other."
+        }
+      ],
       "qid": "406563162",
-      "stem_head": "When choosing between tw"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "When choosing between two laptops, you find that Laptop A has a longer battery l"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 12,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "The two job offers are alternatives."
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "Offer A pays a bit less, but it gives a lot more training. I think Offer A is the better alternative for my career growth."
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "These job offers are different in some ways."
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "One job offer is not like the other."
+        }
+      ],
       "qid": "406563163",
-      "stem_head": "There are two job offers"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "There are two job offers. Offer A has a slightly lower salary but provides excel"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 13,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "“Transform your life overnight!”"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "“Clinically proven to reduce wrinkles in 4 weeks.”"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "“Is 2 months’ salary too much to spend on something that lasts forever?”"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "“A journey to rediscover yourself.”"
+        }
+      ],
       "qid": "406563164",
-      "stem_head": "Which slogan aligns with"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "Which slogan aligns with a culture that prioritizes factual accuracy?__________"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 14,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "\"Our coffee is moderately enjoyable.\""
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "\"The greatest coffee on Earth!\""
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "\"Coffee: 68% caffeine efficiency.\""
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "\"A beverage for some people.\""
+        }
+      ],
       "qid": "406563165",
-      "stem_head": "Which slogan would most "
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "Which slogan would most likely come from a culture that uses exaggeration?______"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 15,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "complex"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "accessible"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "difficult"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "confusing"
+        }
+      ],
       "qid": "406563166",
-      "stem_head": "When creating a new busi"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "When creating a new business website, making sure that the information is ______"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 16,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "put yourself in their shoes"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "dismiss their thoughts immediately"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "think only about your own point of view"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "blame them for any problems"
+        }
+      ],
       "qid": "406563167",
-      "stem_head": "A good manager knows tha"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "A good manager knows that to make the right decisions, it's important to ______ "
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 17,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "Product"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "Price"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "Promotion"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "Place"
+        }
+      ],
       "qid": "406563168",
-      "stem_head": "A coffee shop offers lac"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "A coffee shop offers lactose-free milk options after discovering many customers "
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 18,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "Product"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "Promotion"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "Place"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "Price"
+        }
+      ],
       "qid": "406563169",
-      "stem_head": "A cosmetics brand uses T"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "A cosmetics brand uses TikTok influencers and email newsletters to reach teenage"
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 19,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "Product"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "Promotion"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "Place"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "Price"
+        }
+      ],
       "qid": "406563170",
-      "stem_head": "A bakery opens a pop-up "
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "A bakery opens a pop-up store near a university campus to target students. This "
     },
     {
       "answer_type": "0",
       "attachment": null,
+      "children": [],
       "kind": "单选题",
       "number": 20,
-      "options": 4,
+      "options": [
+        {
+          "key": "A",
+          "label": "A",
+          "text": "Place"
+        },
+        {
+          "key": "B",
+          "label": "B",
+          "text": "Price"
+        },
+        {
+          "key": "C",
+          "label": "C",
+          "text": "Product"
+        },
+        {
+          "key": "D",
+          "label": "D",
+          "text": "Promotion"
+        }
+      ],
       "qid": "406563171",
-      "stem_head": "A tech startup prices it"
+      "response": {
+        "type": "choice"
+      },
+      "stem_head": "A tech startup prices its new smartwatch slightly higher than competitors but em"
     }
   ],
   "title": "Unit 5 期末复习（线上打卡5+加分）",

@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html>
+<title>合成页：听力组合题</title>
+<body>
+<!-- 合成页：按参考仓库 tests/test_listening.py:22-48 的合成听力页改写，
+     真页样本为零。itemId 写成驼峰是照抄参考页，parser 依赖 HTML 解析器
+     统一小写属性名。 -->
+<input type="hidden" id="answertype99" value="19" />
+<form id="submitForm" action="/mooc-ans/work/addStudentWorkNewWeb">
+<input type="hidden" name="answertype99" value="19" />
+<input type="hidden" id="answertype100" value="0" />
+<h2 class="mark_title" tabindex="0">合成听力作业</h2>
+<div class="questionLi" id="question99" typeName="听力题">
+  <h3 class="mark_name"><p>Listen to the recording, then answer the two questions below.</p></h3>
+  <iframe class="ans-insertaudio-module audio" data="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" filename="../sample.mp3"></iframe>
+  <div class="reading_answer extra" itemId="11111111-1111-4111-8111-111111111111" qtype="0">
+    <div class="reader_answer_tit"><p>First <strong>&amp;</strong> question?</p>
+      <div>Nested title line</div>
+    </div>
+    <div class="answer"><span class="num_option">A</span>
+      <div class="answer_p"><p>alpha</p><p>next line</p></div>
+    </div>
+    <div class="answer"><span class="num_option">B</span>
+      <div class="answer_p"><p>beta</p></div>
+    </div>
+  </div>
+  <div class="reading_answer" itemId="22222222-2222-4222-8222-222222222222" qtype="1">
+    <div class="reader_answer_tit">Second question?</div>
+    <ul class="mark_letter"><li>A. <p>red</p></li><li>B. <p>blue</p></li></ul>
+  </div>
+</div>
+<div class="questionLi" id="question100" typeName="单选题">
+  <h3 class="mark_name">Separate question</h3>
+  <ul class="mark_letter"><li>A. <p>separate</p></li></ul>
+</div>
+</form>
+</body>
+</html>

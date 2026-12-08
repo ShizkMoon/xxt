@@ -61,6 +61,25 @@ pub(crate) fn clean_stem(raw: &str) -> String {
     s.trim().to_owned()
 }
 
+/// 选项条目开头的字母：`A. 文本` / `A、文本` → (`A`, `文本`)。
+/// 判断题的「对/错」没有字母，返回 (None, 原文)。
+pub(crate) fn split_option_letter(raw: &str) -> (Option<char>, &str) {
+    let trimmed = raw.trim_start();
+    let Some(first) = trimmed.chars().next() else {
+        return (None, "");
+    };
+    if !first.is_ascii_uppercase() {
+        return (None, trimmed);
+    }
+    let rest = &trimmed[first.len_utf8()..];
+    for separator in ['.', '、', '．'] {
+        if let Some(rest) = rest.strip_prefix(separator) {
+            return (Some(first), rest.trim_start());
+        }
+    }
+    (None, trimmed)
+}
+
 /// 从 `题量: 20`、`满分: 100` 这类整段文本里取数字。
 pub(crate) fn number_after(text: &str, label: &str) -> Option<u32> {
     let rest = text.split_once(label)?.1;

@@ -5,13 +5,17 @@
 
 use serde_json::{json, Value};
 use xxt_proto::fixtures::{PARSED_JSON, PARSED_PAGES, REGISTERED_JSON, REGISTERED_PAGES};
-use xxt_proto::model::{DoworkPage, ExamLookPage, HwResultPage, Question};
+use xxt_proto::model::{
+    AssetRole, AssetSource, DoworkPage, ExamLookPage, HwResultPage, OptionItem, Question, Response,
+};
 use xxt_proto::parse::{
     chapters, course_page, dowork, exam, exam_list, homework_list, hw_result, materials, notice,
     pan, schedule,
 };
 
 const STEM_HEAD_CHARS: usize = 24;
+/// 作答页的题干头部：A4 之后题干里带 `[asset:aN]` / `【n】`，24 字看不出占位对不对。
+const DOWORK_STEM_CHARS: usize = 80;
 
 fn page(name: &str) -> &'static str {
     // include_str! 要字面量，所以逐个分支写；漏一个在这里就编译不过。
@@ -22,6 +26,9 @@ fn page(name: &str) -> &'static str {
         "exam-look.html" => include_str!("../../../tests/fixtures/pages/exam-look.html"),
         "hw_detail.html" => include_str!("../../../tests/fixtures/pages/hw_detail.html"),
         "oo-exp9.html" => include_str!("../../../tests/fixtures/pages/oo-exp9.html"),
+        "synthetic-dowork-listening.html" => {
+            include_str!("../../../tests/fixtures/pages/synthetic-dowork-listening.html")
+        }
         "mooc1-api_exam-ans_exam_test_examcode_examlist.html" => {
             include_str!(
                 "../../../tests/fixtures/pages/mooc1-api_exam-ans_exam_test_examcode_examlist.html"
@@ -59,8 +66,16 @@ fn json_page(name: &str) -> &'static str {
     }
 }
 
-fn head(text: &str) -> String {
-    text.chars().take(STEM_HEAD_CHARS).collect()
+fn head(text: &str, chars: usize) -> String {
+    text.chars().take(chars).collect()
+}
+
+fn option_digest(option: &OptionItem) -> Value {
+    json!({
+        "key": option.key,
+        "label": option.label,
+        "text": option.text,
+    })
 }
 
 fn question_digest(question: &Question) -> Value {
@@ -69,8 +84,18 @@ fn question_digest(question: &Question) -> Value {
         "qid": question.qid,
         "kind": question.kind,
         "answer_type": question.answer_type,
-        "stem_head": head(&question.stem),
-        "options": question.options.len(),
+        "stem_head": head(&question.stem, DOWORK_STEM_CHARS),
+        "options": question.options.iter().map(option_digest).collect::<Vec<_>>(),
+        "response": question.response,
+        "children": question.children.iter().map(|child| json!({
+            "id": child.qid,
+            "number": child.number,
+            "kind": child.kind,
+            "answer_type": child.answer_type,
+            "stem_head": head(&child.stem, DOWORK_STEM_CHARS),
+            "options": child.options.iter().map(option_digest).collect::<Vec<_>>(),
+            "response": child.response,
+        })).collect::<Vec<_>>(),
         "attachment": question.attachment.as_ref().map(|a| a.filename.clone()),
     })
 }
@@ -86,6 +111,14 @@ fn dowork_digest(page: &DoworkPage) -> Value {
         "form_fields": page.form_fields,
         "question_count": page.questions.len(),
         "questions": page.questions.iter().map(question_digest).collect::<Vec<_>>(),
+        "assets": page.assets.iter().map(|asset| json!({
+            "id": asset.id,
+            "qid": asset.qid,
+            "child_id": asset.child_id,
+            "role": asset.role,
+            "option_key": asset.option_key,
+            "source": asset.source,
+        })).collect::<Vec<_>>(),
     })
 }
 
@@ -107,7 +140,7 @@ fn hw_result_digest(page: &HwResultPage) -> Value {
             "number": question.number,
             "qid": question.qid,
             "kind": question.kind,
-            "stem_head": head(&question.stem),
+            "stem_head": head(&question.stem, STEM_HEAD_CHARS),
             "options": question.options.len(),
             "my_answer": question.my_answer,
             "correct_answer": question.correct_answer,
@@ -160,6 +193,331 @@ fn parse_hw_detail() {
 fn parse_oo_exp9() {
     let parsed = dowork::parse_dowork(page("oo-exp9.html")).expect("oo-exp9 应能解析成作答页");
     insta::assert_json_snapshot!("oo_exp9", dowork_digest(&parsed));
+}
+
+/// 合成页的快照：组合题、两套选项布局与朗读音频只在这一页上有样本。
+#[test]
+fn parse_synthetic_dowork_listening() {
+    let parsed = dowork::parse_dowork(page("synthetic-dowork-listening.html"))
+        .expect("合成听力页应能解析成作答页");
+    insta::assert_json_snapshot!("dowork_listening_synthetic", dowork_digest(&parsed));
+}
+
+fn dowork_pages() -> Vec<(&'static str, DoworkPage)> {
+    [
+        "biz-dowork.html",
+        "biz-final-quiz.html",
+        "hw_detail.html",
+        "oo-exp9.html",
+        "synthetic-dowork-listening.html",
+    ]
+    .into_iter()
+    .map(|name| {
+        let parsed = dowork::parse_dowork(page(name)).unwrap_or_else(|err| panic!("{name}: {err}"));
+        (name, parsed)
+    })
+    .collect()
+}
+
+/// A4 的核心：提交 key 与显示字母分开给。`biz-final-quiz.html:735-747` 的四个选项
+/// `data` 是 C,D,A,B，显示却是 A,B,C,D。
+#[test]
+fn final_quiz_option_key_differs_from_visible_label() {
+    let parsed =
+        dowork::parse_dowork(page("biz-final-quiz.html")).expect("biz-final-quiz 应能解析成作答页");
+    let question = parsed
+        .questions
+        .iter()
+        .find(|question| question.qid == "406606706")
+        .expect("应有 qid 406606706");
+    let keys: Vec<&str> = question
+        .options
+        .iter()
+        .map(|option| option.key.as_str())
+        .collect();
+    let labels: Vec<&str> = question
+        .options
+        .iter()
+        .map(|option| option.label.as_str())
+        .collect();
+    assert_eq!(keys, ["C", "D", "A", "B"]);
+    assert_eq!(labels, ["A", "B", "C", "D"]);
+    assert_eq!(question.options[0].text, "result in");
+    assert_ne!(question.options[0].key, question.options[0].label);
+}
+
+/// 组合题的 children：`id` 是页面 `itemId`（uuid），不是数字 qid。
+#[test]
+fn composite_question_has_children() {
+    let parsed = dowork::parse_dowork(page("synthetic-dowork-listening.html"))
+        .expect("合成听力页应能解析成作答页");
+    let parent = parsed
+        .questions
+        .iter()
+        .find(|question| question.answer_type == "19")
+        .expect("合成页应有 answer_type = 19 的题");
+    assert_eq!(parent.response, Response::Composite);
+    assert!(
+        parent.children.len() >= 2,
+        "子题数 {}",
+        parent.children.len()
+    );
+    let ids: Vec<&str> = parent
+        .children
+        .iter()
+        .map(|child| child.qid.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "11111111-1111-4111-8111-111111111111",
+            "22222222-2222-4222-8222-222222222222"
+        ]
+    );
+    for (index, child) in parent.children.iter().enumerate() {
+        assert!(!child.qid.is_empty());
+        assert_ne!(child.qid, parent.qid);
+        assert_eq!(child.number, index as u32 + 1);
+    }
+    let first = &parent.children[0];
+    assert_eq!(first.answer_type, "0");
+    assert_eq!(first.response, Response::Choice);
+    assert_eq!(
+        first
+            .options
+            .iter()
+            .map(|option| (option.key.as_str(), option.text.as_str()))
+            .collect::<Vec<_>>(),
+        [("A", "alpha next line"), ("B", "beta")]
+    );
+    assert!(first.stem.contains("Nested title line"));
+    assert!(!first.stem.contains("[asset:"));
+
+    let second = &parent.children[1];
+    assert_eq!(second.answer_type, "1");
+    assert_eq!(second.response, Response::MultiChoice);
+    assert_eq!(
+        second
+            .options
+            .iter()
+            .map(|option| option.text.as_str())
+            .collect::<Vec<_>>(),
+        ["red", "blue"]
+    );
+
+    // 父题自己不收子题的选项；朗读音频挂在父题上。
+    assert!(parent.options.is_empty());
+    assert!(parent.stem.contains("[asset:a1]"));
+    assert_eq!(parsed.assets.len(), 1);
+    assert_eq!(parsed.assets[0].role, AssetRole::Audio);
+    assert_eq!(parsed.assets[0].qid, parent.qid);
+    assert_eq!(parsed.assets[0].child_id, None);
+}
+
+/// 非组合题的 children 必须是空数组，不是 null 也不是塞了一层的自己。
+#[test]
+fn non_composite_questions_have_no_children() {
+    let mut seen = 0;
+    for (name, page) in dowork_pages() {
+        for question in &page.questions {
+            if question.answer_type == "19" {
+                continue;
+            }
+            assert!(
+                question.children.is_empty(),
+                "{name} 的 {} 不是组合题却有子题",
+                question.qid
+            );
+            seen += 1;
+        }
+    }
+    assert!(seen > 20, "只看了 {seen} 道非组合题");
+}
+
+#[test]
+fn answer_type_maps_to_response_shapes() {
+    assert_eq!(Response::from_answer_type("0"), Response::Choice);
+    assert_eq!(Response::from_answer_type("1"), Response::MultiChoice);
+    assert_eq!(
+        Response::from_answer_type("2"),
+        Response::FillBlank { blanks: None }
+    );
+    assert_eq!(Response::from_answer_type("3"), Response::Judge);
+    for raw in ["4", "5", "6", "7", "8", "9", "18"] {
+        assert_eq!(Response::from_answer_type(raw), Response::Text, "码 {raw}");
+    }
+    assert_eq!(Response::from_answer_type("19"), Response::Composite);
+    for raw in ["17", "22", "24"] {
+        assert_eq!(
+            Response::from_answer_type(raw),
+            Response::Unsupported {
+                raw_type: raw.to_owned()
+            },
+            "码 {raw} 不许压成 text"
+        );
+    }
+}
+
+fn scan_placeholders(text: &str) -> Vec<String> {
+    text.split("[asset:")
+        .skip(1)
+        .filter_map(|rest| rest.split_once(']').map(|(id, _)| id.to_owned()))
+        .collect()
+}
+
+fn collect_placeholders(question: &Question, out: &mut Vec<String>) {
+    out.extend(scan_placeholders(&question.stem));
+    for option in &question.options {
+        out.extend(scan_placeholders(&option.text));
+    }
+    for child in &question.children {
+        collect_placeholders(child, out);
+    }
+}
+
+/// `assets[]` 与正文占位一一对应，role 只取四值。
+#[test]
+fn assets_match_placeholders_one_to_one() {
+    for (name, page) in dowork_pages() {
+        let mut placeholders = Vec::new();
+        for question in &page.questions {
+            collect_placeholders(question, &mut placeholders);
+        }
+        assert_eq!(
+            placeholders.len(),
+            page.assets.len(),
+            "{name}: 占位 {} 个，assets {} 条",
+            placeholders.len(),
+            page.assets.len()
+        );
+        for asset in &page.assets {
+            assert_eq!(
+                placeholders
+                    .iter()
+                    .filter(|id| id.as_str() == asset.id.as_str())
+                    .count(),
+                1,
+                "{name}: {} 在正文里的占位不是一个",
+                asset.id
+            );
+            assert!(!asset.qid.is_empty(), "{name}: {} 没有 qid", asset.id);
+            let role = serde_json::to_value(asset.role).expect("role 可序列化");
+            assert!(
+                ["stem_image", "option_image", "audio", "attachment"]
+                    .contains(&role.as_str().unwrap_or_default()),
+                "{name}: {} 的 role 是 {role}",
+                asset.id
+            );
+            match &asset.source {
+                AssetSource::ObjectId { objectid } => assert_eq!(
+                    objectid.len(),
+                    32,
+                    "{name}: {} 的 objectid 不是 32 位",
+                    asset.id
+                ),
+                AssetSource::DirectUrl { url } => assert!(
+                    url.starts_with("http") || url.starts_with("//"),
+                    "{name}: {} 的 url 是 {url}",
+                    asset.id
+                ),
+            }
+        }
+    }
+}
+
+/// 四种 role 都能被认出来：题干图、选项图、音频、附件。行内 HTML 是合成页。
+#[test]
+fn media_roles_and_sources() {
+    let html = r#"<html><body>
+<form id="submitForm" action="/mooc-ans/work/addStudentWorkNewWeb">
+<input type="hidden" id="answertype601" value="0" />
+<h2 class="mark_title">合成页：媒体占位</h2>
+<div class="questionLi" id="question601" typeName="单选题">
+<h3 class="mark_name">看图 <img src="https://p.ananas.chaoxing.com/star3/origin/bb579f578445378a3d000df5dedcc551.png" /></h3>
+<iframe class="ans-insertaudio-module audio" data="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" filename="../sample.mp3"></iframe>
+<div class="answerBg"><span data="C" class="num_option">A</span>
+<div class="answer_p"><p>选项图 <img src="https://example.com/opt.png" /></p></div></div>
+<div class="answerBg"><span data="D" class="num_option">B</span>
+<div class="answer_p"><p>纯文本</p></div></div>
+</div>
+</form></body></html>"#;
+    let parsed = dowork::parse_dowork(html).expect("合成页应能解析");
+    assert_eq!(parsed.assets.len(), 3);
+    assert_eq!(parsed.assets[0].role, AssetRole::StemImage);
+    assert_eq!(
+        parsed.assets[0].source,
+        AssetSource::DirectUrl {
+            url: "https://p.ananas.chaoxing.com/star3/origin/bb579f578445378a3d000df5dedcc551.png"
+                .to_owned()
+        }
+    );
+    assert_eq!(parsed.assets[1].role, AssetRole::OptionImage);
+    assert_eq!(parsed.assets[1].option_key.as_deref(), Some("C"));
+    assert_eq!(parsed.assets[2].role, AssetRole::Audio);
+    assert_eq!(
+        parsed.assets[2].source,
+        AssetSource::ObjectId {
+            objectid: "a".repeat(32)
+        }
+    );
+    let question = &parsed.questions[0];
+    assert_eq!(question.options[0].key, "C");
+    assert_eq!(question.options[0].label, "A");
+    assert_eq!(question.options[0].text, "选项图 [asset:a2]");
+    assert_eq!(question.stem, "看图 [asset:a1] [asset:a3]");
+}
+
+/// 真实附件：`hw_detail.html:711-713` 的 `iframe.attach-iframe`。
+#[test]
+fn attachment_iframe_becomes_an_asset() {
+    let parsed = dowork::parse_dowork(page("hw_detail.html")).expect("hw_detail 应能解析成作答页");
+    let question = &parsed.questions[0];
+    assert_eq!(
+        question.attachment.as_ref().map(|a| a.filename.as_str()),
+        Some("数字绘画大作业.docx")
+    );
+    let asset = parsed
+        .assets
+        .iter()
+        .find(|asset| asset.role == AssetRole::Attachment)
+        .expect("附件应进 assets");
+    assert_eq!(asset.qid, question.qid);
+    assert_eq!(
+        asset.source,
+        AssetSource::ObjectId {
+            objectid: "4d0e8c926e494117db8a63ad732257de".to_owned()
+        }
+    );
+    assert!(
+        question.stem.contains(&format!("[asset:{}]", asset.id)),
+        "题干里没有 {} 的占位：{}",
+        asset.id,
+        question.stem
+    );
+}
+
+/// 正文规范化：标签剥掉、空白压成一个、填空位置写成 `【n】`。
+#[test]
+fn stem_normalization_collapses_whitespace_and_numbers_blanks() {
+    let html = r#"<html><body>
+<form id="submitForm" action="/mooc-ans/work/addStudentWorkNewWeb">
+<input type="hidden" id="answertype501" value="4" />
+<input type="hidden" id="answertype502" value="2" />
+<h2 class="mark_title">合成页：正文规范化</h2>
+<div class="questionLi" id="question501" typeName="简答题">
+<h3 class="mark_name">1. (简答题)<p>甲&nbsp;&nbsp;乙</p></h3>
+</div>
+<div class="questionLi" id="question502" typeName="填空题">
+<h3 class="mark_name">2. (填空题)<p>甲<input type="text" name="answerEditor5021" />乙<input type="text" name="answerEditor5022" />丙<input type="text" name="answerEditor5023" />丁</p></h3>
+</div>
+</form></body></html>"#;
+    let parsed = dowork::parse_dowork(html).expect("合成页应能解析");
+    assert_eq!(parsed.questions[0].stem, "甲 乙");
+    assert_eq!(parsed.questions[1].stem, "甲【1】乙【2】丙【3】丁");
+    assert_eq!(
+        parsed.questions[1].response,
+        Response::FillBlank { blanks: Some(3) }
+    );
 }
 
 #[test]
@@ -333,7 +691,7 @@ fn fixture_manifest_matches_directory() {
         on_disk, registered,
         "fixtures/pages 与登记表不一致（新增页面要同时进 REGISTERED_PAGES/REGISTERED_JSON）"
     );
-    assert_eq!(on_disk.len(), 28, "25 页 + 3 个 JSON 响应");
+    assert_eq!(on_disk.len(), 29, "25 页 + A4 合成听力页 + 3 个 JSON 响应");
 
     for parsed in PARSED_PAGES {
         assert!(
@@ -351,6 +709,6 @@ fn fixture_manifest_matches_directory() {
             "{parsed} 已接 parser 但没登记进 REGISTERED_JSON"
         );
     }
-    assert_eq!(PARSED_PAGES.len(), 11, "六试点页 + M2 五页");
+    assert_eq!(PARSED_PAGES.len(), 12, "六试点页 + M2 五页 + A4 合成听力页");
     assert_eq!(PARSED_JSON.len(), 3, "课表 / 通知 / 云盘");
 }

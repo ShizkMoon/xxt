@@ -1,5 +1,6 @@
 //! 协议类型。M0 的解析类型 + M2 读侧新增的课表、通知、资料、云盘、章节与考试行。
 
+pub mod asset;
 pub mod chapter;
 pub mod civil;
 pub mod course;
@@ -12,6 +13,7 @@ pub mod progress;
 pub mod question;
 pub mod schedule;
 
+pub use asset::{AssetRef, AssetRole, AssetSource};
 pub use chapter::{ChapterNode, ChapterTree};
 pub use civil::{Date, DateTime};
 pub use course::{Course, CoursePageKeys};
@@ -23,5 +25,5 @@ pub use material::Material;
 pub use notice::{Notice, NoticePage};
 pub use pan::{PanItem, PanListing};
 pub use progress::Progress;
-pub use question::{Attachment, OptionItem, Question};
+pub use question::{Attachment, OptionItem, Question, Response};
 pub use schedule::{Curriculum, Lesson, Occurrence, Schedule, SectionTime};

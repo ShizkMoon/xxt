@@ -1,5 +1,6 @@
 use serde::Serialize;
 
+use super::asset::AssetRef;
 use super::progress::Progress;
 use super::question::Question;
 
@@ -20,6 +21,8 @@ pub struct DoworkPage {
     /// 表单内带 name 的控件数。提交 payload 的顺序与条数就是它，漂移从这里先看出来。
     pub form_fields: usize,
     pub questions: Vec<Question>,
+    /// 整页的媒体位置表，与题干/选项里的 `[asset:aN]` 一一对应。
+    pub assets: Vec<AssetRef>,
 }
 
 /// 作业详情结果页（`mooc-ans/mooc2/work/task`）。
