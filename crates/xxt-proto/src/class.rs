@@ -60,20 +60,25 @@ impl RateClass {
 
 /// 端点 id 到类别的映射。认不出的端点返回 None：调用方自己决定，不在这里猜。
 ///
-/// `Write` 暂时没有条目：提交与上传端点还没进 `endpoints.rs`（A5 的写集），到那时
-/// 在这里补两行。在那之前写路径的调用方直接把 `RateClass::Write` 交给闸门。
+/// 分类只影响节奏，不影响重试：读请求的 4/15/45 秒阶梯与写请求单发由
+/// `transport::classify` 按方法判，与这里无关。
+///
+/// 写侧整条家族（提交前校验、提交、回跳、验证码校验）都归 `Write`：它们在同一次提交里
+/// 前后发生，共用一个固定 3 秒节奏，人在浏览器里也是这个顺序与量级。验证码图片归
+/// `Page`：它必须拿到图片字节才能继续，和页面正文同类。
 pub fn class_of(endpoint_id: &str) -> Option<RateClass> {
     Some(match endpoint_id {
         // Auth：登录与登录态探测。
         "passport2/fanyalogin" | "i/base" => RateClass::Auth,
-        // Page：必须先拿到页面正文才能继续的端点。
+        // Page：必须先拿到页面正文（或图片字节）才能继续的端点。
         "mooc1/visit/stucoursemiddle"
         | "mooc-ans/work/dowork"
         | "mooc-ans/work/task"
         | "exam-ans/exam/test/look"
         | "mooc2-ans/mycourse/studentcourse"
         | "mooc-ans/knowledge/cards"
-        | "pan-yz/cldisk/pcuserpan/index" => RateClass::Page,
+        | "pan-yz/cldisk/pcuserpan/index"
+        | "mooc-ans/verifyCode/stuWork" => RateClass::Page,
         // List：列表与整页表格。
         "mooc2-ans/courselistdata"
         | "kb/curriculum/getMyLessons"
@@ -86,6 +91,12 @@ pub fn class_of(endpoint_id: &str) -> Option<RateClass> {
         "multimedia/log" | "ananas/status" => RateClass::Media,
         // Binary：下载入口与 CDN 分片。
         "mooc1/coursedata/downloadData" => RateClass::Binary,
+        // Write：提交前校验、提交、回跳页、验证码校验。四个都是写侧敏感端点：
+        // 前缀校验与验证码校验会泄露答案对不对，提交与回跳带刚刚创建的 answerId。
+        "mooc-ans/work/validate"
+        | "mooc-ans/work/addStudentWorkNewWeb"
+        | "mooc-ans/mooc2/work/prompt"
+        | "mooc-ans/work/verify/code" => RateClass::Write,
         _ => return None,
     })
 }
@@ -110,12 +121,26 @@ pub fn endpoint_of_scope(scope: &str) -> &str {
 mod tests {
     use super::*;
     use crate::endpoints::{
-        BASE, CHAPTER, COURSE_LIST, COURSE_PAGE, DATALIST, DOWNLOAD, DOWORK, EXAM_LIST, EXAM_LOOK,
-        HW_RESULT, KNOWLEDGE_CARDS, LOGIN, NOTICE_LIST, PAN_INDEX, PAN_LIST, SCHEDULE, WORK_LIST,
+        ALL as ENDPOINTS, BASE, CHAPTER, COURSE_LIST, COURSE_PAGE, DATALIST, DOWNLOAD, DOWORK,
+        EXAM_LIST, EXAM_LOOK, HW_RESULT, KNOWLEDGE_CARDS, LOGIN, NOTICE_LIST, PAN_INDEX, PAN_LIST,
+        SCHEDULE, WORK_CAPTCHA, WORK_LIST, WORK_PROMPT, WORK_SUBMIT, WORK_VALIDATE,
+        WORK_VERIFY_CODE,
     };
 
     #[test]
     fn every_registered_endpoint_has_a_class() {
+        // 穷尽性：`ALL` 里每一条都必须分类。漏一个端点等于让它绕过闸门。
+        for endpoint in ENDPOINTS {
+            assert!(
+                class_of(endpoint.id).is_some(),
+                "端点 {} 没有类别，会绕过闸门",
+                endpoint.id
+            );
+        }
+    }
+
+    #[test]
+    fn classes_match_the_design_table() {
         let table = [
             (LOGIN, RateClass::Auth),
             (BASE, RateClass::Auth),
@@ -126,6 +151,7 @@ mod tests {
             (CHAPTER, RateClass::Page),
             (KNOWLEDGE_CARDS, RateClass::Page),
             (PAN_INDEX, RateClass::Page),
+            (WORK_CAPTCHA, RateClass::Page),
             (COURSE_LIST, RateClass::List),
             (SCHEDULE, RateClass::List),
             (WORK_LIST, RateClass::List),
@@ -134,6 +160,10 @@ mod tests {
             (PAN_LIST, RateClass::List),
             (NOTICE_LIST, RateClass::List),
             (DOWNLOAD, RateClass::Binary),
+            (WORK_VALIDATE, RateClass::Write),
+            (WORK_SUBMIT, RateClass::Write),
+            (WORK_PROMPT, RateClass::Write),
+            (WORK_VERIFY_CODE, RateClass::Write),
         ];
         for (endpoint, expected) in table {
             assert_eq!(

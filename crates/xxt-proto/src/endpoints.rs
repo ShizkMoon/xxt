@@ -273,9 +273,51 @@ pub const KNOWLEDGE_CARDS: Endpoint = Endpoint {
     fixture: None,
 };
 
+/// 全部 `Endpoint` 常量，按上面的注册顺序。
+///
+/// 这份表是给「忘了登记」用的：`xxt_proto::class::class_of` 要覆盖每一个注册端点，
+/// 新增端点只往 `endpoints.rs` 加一项而不进 `ALL` 时，那张穷尽性测试不会变红。
+/// 所以加端点时顺手改这里，测试只校验 `ALL` 自身的完整性（id 不重复）与分类覆盖。
+/// 带路径参数的媒体路由（`multimedia/log`、`ananas/status`）没有 `Endpoint` 值，不在这里。
+pub const ALL: [&Endpoint; 22] = [
+    &LOGIN,
+    &BASE,
+    &COURSE_LIST,
+    &DOWORK,
+    &HW_RESULT,
+    &WORK_VALIDATE,
+    &WORK_SUBMIT,
+    &WORK_PROMPT,
+    &WORK_VERIFY_CODE,
+    &WORK_CAPTCHA,
+    &EXAM_LOOK,
+    &SCHEDULE,
+    &COURSE_PAGE,
+    &WORK_LIST,
+    &EXAM_LIST,
+    &CHAPTER,
+    &DATALIST,
+    &DOWNLOAD,
+    &PAN_INDEX,
+    &PAN_LIST,
+    &NOTICE_LIST,
+    &KNOWLEDGE_CARDS,
+];
+
 #[cfg(test)]
 mod tests {
     use super::MediaLogPrefix;
+
+    #[test]
+    fn every_endpoint_constant_is_in_all() {
+        // `ALL` 是手写的：漏一项不会编译报错。这里用数量与 id 唯一性把「漏」变成红。
+        assert_eq!(super::ALL.len(), 22, "ALL 的条目数");
+        let mut ids: Vec<&str> = super::ALL.iter().map(|endpoint| endpoint.id).collect();
+        let total = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), total, "ALL 里有重复的端点 id");
+    }
 
     #[test]
     fn media_log_url_carries_the_a_segment_only_for_mooc_ans() {

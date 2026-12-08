@@ -159,11 +159,13 @@ fn column_type(conn: &Connection, table: &str, column: &str) -> String {
 
 /// 抠出 `column IN (...)` 里的取值，按书写顺序。
 fn check_values(ddl: &str, column: &str) -> Vec<String> {
+    // CHECK 里的换行与对齐空格只是书写格式，先压成单空格再找 `column IN (...)`。
+    let squeezed = ddl.split_whitespace().collect::<Vec<_>>().join(" ");
     let needle = format!("{column} IN (");
-    let start = ddl
+    let start = squeezed
         .find(&needle)
         .unwrap_or_else(|| panic!("{column} 没有 CHECK 约束：{ddl}"));
-    let rest = &ddl[start + needle.len()..];
+    let rest = &squeezed[start + needle.len()..];
     let end = rest.find(')').expect("CHECK 的右括号");
     rest[..end]
         .split(',')
@@ -240,6 +242,28 @@ fn v1_upgrades_to_v5_and_lands_on_the_target_shape() {
         check_values(&ddl(&conn, "cache_negative"), "kind"),
         ["not_found", "gone"]
     );
+    // CHECK 的值集与 architecture.md §13.1 逐项相等：DDL 不缩到某条 lane 的插入形状。
+    assert_eq!(
+        check_values(&ddl(&conn, "jobs"), "kind"),
+        ["video", "audio", "document", "read", "quiz"]
+    );
+    assert_eq!(
+        check_values(&ddl(&conn, "jobs"), "state"),
+        [
+            "queued",
+            "running",
+            "paused",
+            "unconfirmed",
+            "done",
+            "failed",
+            "dead",
+            "skipped"
+        ]
+    );
+    assert_eq!(
+        check_values(&ddl(&conn, "control"), "command"),
+        ["pause", "resume", "stop"]
+    );
 
     // 历史行按新口径改写：risk → manual，hw_submit → homework_submit，时间转整秒。
     assert_eq!(
@@ -257,6 +281,24 @@ fn v1_upgrades_to_v5_and_lands_on_the_target_shape() {
         ),
         1,
         "jobs.created_at 应等于同一时刻的整秒"
+    );
+    // id 不重发：重建表时按原值搬过来，下一行的 id 接着 max(id) 走。
+    assert_eq!(
+        scalar::<i64>(&conn, "SELECT id FROM jobs WHERE jobid = 'job-1'"),
+        1,
+        "重建表不许换 id"
+    );
+    conn.execute(
+        "INSERT INTO jobs (profile_id, course_id, course_name, knowledge_id, jobid, kind, state,
+                           checkpoint_secs, attempts, created_at, updated_at)
+         VALUES (1, 'c-2', '课程二', 'k-2', 'job-2', 'read', 'queued', 0, 0, 0, 0)",
+        [],
+    )
+    .expect("迁移后还能插新行");
+    assert_eq!(
+        scalar::<i64>(&conn, "SELECT id FROM jobs WHERE jobid = 'job-2'"),
+        2,
+        "新行的 id 应接着 max(id)，不从头发号"
     );
     assert_eq!(
         scalar::<String>(&conn, "SELECT kind FROM pending_writes WHERE id = 1"),
@@ -322,6 +364,158 @@ fn a_fresh_database_reaches_v5_in_one_open() {
     assert!(
         table_names(&conn).iter().all(|name| name != "answer_cache"),
         "新库不该建 answer_cache"
+    );
+}
+
+/// 插一行 jobs，返回 rusqlite 的结果：允许与拒绝两种断言共用这一个入口。
+fn insert_job(
+    conn: &Connection,
+    jobid: &str,
+    kind: &str,
+    state: &str,
+    paused_reason: Option<&str>,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO jobs (profile_id, course_id, course_name, knowledge_id, jobid, kind, state,
+                           paused_reason, checkpoint_secs, attempts, created_at, updated_at)
+         VALUES (1, 'c-1', '课程一', 'k-1', ?1, ?2, ?3, ?4, 0, 0, 0, 0)",
+        rusqlite::params![jobid, kind, state, paused_reason],
+    )
+}
+
+/// 一个已迁到 v5 的空库，带一行账号（jobs/pending_writes 的外键）。
+fn v5_database(scratch: &Scratch) -> Connection {
+    let conn = Connection::open(scratch.db()).expect("建库");
+    schema::initialize(&conn).expect("新库到 v5");
+    conn.execute(
+        "INSERT INTO profiles (id, phone, name, uid, fid, created_at)
+         VALUES (1, '13800000000', '', '', '', 0)",
+        [],
+    )
+    .expect("插账号");
+    conn
+}
+
+/// P1-3 的正面：DDL 接受 architecture.md §13.1 允许的每一个值，不只看某条 lane 插入的那几个。
+#[test]
+fn every_design_value_passes_the_check_constraints() {
+    let scratch = Scratch::new("check-accept");
+    let conn = v5_database(&scratch);
+
+    // jobs.kind 与 jobs.state 的全集就是引擎导出的两份值集。
+    for kind in xxt_engine::JobKind::ALL {
+        insert_job(
+            &conn,
+            &format!("kind-{}", kind.as_str()),
+            kind.as_str(),
+            "queued",
+            None,
+        )
+        .unwrap_or_else(|err| panic!("jobs.kind = {} 被 CHECK 拒：{err}", kind.as_str()));
+    }
+    for state in xxt_engine::JobState::ALL {
+        insert_job(
+            &conn,
+            &format!("state-{}", state.as_str()),
+            "video",
+            state.as_str(),
+            None,
+        )
+        .unwrap_or_else(|err| panic!("jobs.state = {} 被 CHECK 拒：{err}", state.as_str()));
+    }
+
+    // 三个可落库的暂停原因（architecture.md:1290）。
+    for reason in ["captcha", "manual", "window"] {
+        insert_job(
+            &conn,
+            &format!("pause-{reason}"),
+            "video",
+            "paused",
+            Some(reason),
+        )
+        .unwrap_or_else(|err| panic!("jobs.paused_reason = {reason} 被 CHECK 拒：{err}"));
+    }
+
+    for kind in ["homework_submit", "homework_temp_save", "study_quiz"] {
+        conn.execute(
+            "INSERT INTO pending_writes (profile_id, kind, intent, payload_json, created_at)
+             VALUES (1, ?1, '', '{}', 0)",
+            [kind],
+        )
+        .unwrap_or_else(|err| panic!("pending_writes.kind = {kind} 被 CHECK 拒：{err}"));
+    }
+
+    for kind in ["not_found", "gone"] {
+        conn.execute(
+            "INSERT INTO cache_negative (key, kind, until_at, note) VALUES (?1, ?2, 0, NULL)",
+            rusqlite::params![format!("key-{kind}"), kind],
+        )
+        .unwrap_or_else(|err| panic!("cache_negative.kind = {kind} 被 CHECK 拒：{err}"));
+    }
+
+    for command in ["pause", "resume", "stop"] {
+        conn.execute(
+            "INSERT INTO control (command, created_at) VALUES (?1, 0)",
+            [command],
+        )
+        .unwrap_or_else(|err| panic!("control.command = {command} 被 CHECK 拒：{err}"));
+    }
+}
+
+/// P1-3 的反面：设计之外的值照样被拒，尤其是 `risk` 不许借道 jobs 落库（D47）。
+#[test]
+fn values_outside_the_design_are_rejected() {
+    let scratch = Scratch::new("check-reject");
+    let conn = v5_database(&scratch);
+
+    let rejected = [
+        ("risk 暂停原因", "video", "paused", Some("risk")),
+        ("未知的 kind", "exam", "queued", None),
+        ("未知的 state", "video", "blocked", None),
+        (
+            "pause 与原因不配对时原因仍须合法",
+            "video",
+            "queued",
+            Some("manual"),
+        ),
+    ];
+    for (case, kind, state, reason) in rejected {
+        let result = insert_job(&conn, case, kind, state, reason);
+        if case.starts_with("pause 与原因不配对") {
+            // 这一行只验证「原因合法就放行」，与 state 无关：DDL 不约束两者的组合。
+            result.unwrap_or_else(|err| panic!("{case} 应当被接受：{err}"));
+        } else {
+            assert!(
+                result.is_err(),
+                "{case}（{kind}/{state}/{reason:?}）不该被接受"
+            );
+        }
+    }
+
+    assert!(
+        conn.execute(
+            "INSERT INTO pending_writes (profile_id, kind, intent, payload_json, created_at)
+             VALUES (1, 'hw_submit', '', '{}', 0)",
+            [],
+        )
+        .is_err(),
+        "迁移前的旧 kind 名不该还能插入"
+    );
+    assert!(
+        conn.execute(
+            "INSERT INTO cache_negative (key, kind, until_at, note) VALUES ('k', 'stale', 0, NULL)",
+            [],
+        )
+        .is_err(),
+        "cache_negative.kind 只有 not_found 与 gone"
+    );
+    assert!(
+        conn.execute(
+            "INSERT INTO control (command, created_at) VALUES ('kill', 0)",
+            []
+        )
+        .is_err(),
+        "control.command 只有 pause/resume/stop"
     );
 }
 

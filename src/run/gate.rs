@@ -17,11 +17,15 @@ use xxt_engine::pool::Clock;
 use xxt_proto::class::{endpoint_of_scope, RateClass};
 use xxt_proto::error::ProtoError;
 
+use crate::run::clock::UnixClock;
 use crate::store::rate::{self, Reserve};
 use crate::store::Store;
 
 /// 抖动种子。固定值：节奏必须可复现，验算窗口与相邻间隔都靠它（§12.2）。
 pub const JITTER_SEED: u64 = 42;
+
+/// 竞争失败的等待者最多错开多少毫秒再重来。
+pub const STAGGER_MAX_MS: u64 = 20;
 
 /// 一类的节奏预算。数值是本地初值，不是协议事实（§12.2 表格与「本地初值」定位）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +71,17 @@ pub struct AccountGate<'a> {
 }
 
 impl<'a> AccountGate<'a> {
-    pub fn new(store: &'a Store, clock: Arc<dyn Clock>, profile_id: i64) -> Self {
+    /// 生产构造：时钟固定是 `UnixClock`，签名里没有注入口。
+    ///
+    /// `rate_state` 跨进程共享，写进去的毫秒只有与读出来的用同一条时间基才有意义；
+    /// engine 的 `SystemClock` 是进程内相对时刻，接了它就会在第一次 acquire 上睡到
+    /// epoch 追平（约 56 年）。所以这里不给调用方选时钟的机会，测试要假时钟走 `with_clock`。
+    pub fn new(store: &'a Store, profile_id: i64) -> Self {
+        Self::with_clock(store, Arc::new(UnixClock::new()), profile_id)
+    }
+
+    /// 注入时钟的构造函数。测试用假时钟（epoch 毫秒），生产走 `new`。
+    pub fn with_clock(store: &'a Store, clock: Arc<dyn Clock>, profile_id: i64) -> Self {
         Self::with_seed(store, clock, profile_id, JITTER_SEED)
     }
 
@@ -87,6 +101,9 @@ impl<'a> AccountGate<'a> {
     /// `scope` 用 `xxt_proto::class::scope_for(端点 id)`；`class:Page` 这类类别 scope
     /// 只给测试与本地节奏基准用。
     pub fn acquire(&self, class: RateClass, scope: &str) -> Result<Permit<'_>> {
+        // 睡眠已经发生过一次之后才错开：第一觉睡到游标点是所有等待者共同的信息，
+        // 错开它只会把节奏拖长；真正要打散的是「醒来发现游标又被人推走」的那批重试。
+        let mut slept_once = false;
         loop {
             let now = self.now_ms();
             let interval = self.interval_ms(class);
@@ -108,8 +125,14 @@ impl<'a> AccountGate<'a> {
                 }
                 Reserve::Wait { until } => {
                     // 睡到点再问一次：等待期间别的进程可能刚撞了 9010，游标或退避会变。
-                    self.clock
-                        .sleep_until(Duration::from_millis(until.max(now) as u64));
+                    let deadline = until.max(now) as u64;
+                    let deadline = if slept_once {
+                        deadline + stagger_ms(scope, until)
+                    } else {
+                        deadline
+                    };
+                    self.clock.sleep_until(Duration::from_millis(deadline));
+                    slept_once = true;
                 }
                 Reserve::Backoff { until } => {
                     tracing::debug!(scope, until, "端点退避未到期，请求不发");
@@ -139,9 +162,8 @@ impl<'a> AccountGate<'a> {
         self.in_flight.load(Ordering::SeqCst)
     }
 
-    /// 时钟按 Unix 毫秒解释。`rate_state` 要跨进程共享，两边必须是同一个时间基，
-    /// 所以注入的 `Clock` 得是 epoch 基准的（测试用假时钟，接线时用 epoch 时钟）。
-    /// engine 的 `SystemClock` 是进程内相对时刻，只够单进程用。
+    /// 时钟按 Unix 毫秒解释。生产时钟由 `new` 定成 `UnixClock`；`with_clock` 的注入
+    /// 口只给测试，注入的时钟必须是 epoch 基准的（`rate_state` 两边同一个时间基）。
     fn now_ms(&self) -> i64 {
         self.clock.now().as_millis() as i64
     }
@@ -157,6 +179,20 @@ impl<'a> AccountGate<'a> {
         let mut rng = self.jitter.lock().expect("jitter rng lock");
         base + rng.random_range(-jitter..=jitter)
     }
+}
+
+/// 等待重试的错开量，0 到 `STAGGER_MAX_MS` 毫秒。
+///
+/// 用 pid 与 `(scope, until)` 散列：同一个 `with_seed(42)` 的测试进程内逐次可复现，
+/// 两个真实进程拿到不同偏移。`DefaultHasher::new()` 的键是固定的，所以不是随机数，
+/// 是「谁在等」的函数。
+fn stagger_ms(scope: &str, until: i64) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::process::id().hash(&mut hasher);
+    scope.hash(&mut hasher);
+    until.hash(&mut hasher);
+    hasher.finish() % (STAGGER_MAX_MS + 1)
 }
 
 /// 一次许可。Drop 即归还：闸门不缓存、不吞许可，也不需要调用方显式释放。
@@ -175,5 +211,26 @@ impl<'a> Permit<'a> {
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_restart_stagger_is_bounded_and_reproducible() {
+        for until in [1_700_000_000_000, 1_700_000_060_000, 1_700_003_600_000] {
+            let stagger = stagger_ms("endpoint:mooc1/visit/stucoursemiddle", until);
+            assert!(
+                stagger <= STAGGER_MAX_MS,
+                "错开量 {stagger}ms 超过上限 {STAGGER_MAX_MS}ms"
+            );
+            assert_eq!(
+                stagger,
+                stagger_ms("endpoint:mooc1/visit/stucoursemiddle", until),
+                "同一进程、同一次等待的错开量必须稳定"
+            );
+        }
     }
 }

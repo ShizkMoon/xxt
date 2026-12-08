@@ -33,6 +33,8 @@ pub enum Reserve {
 }
 
 /// 一行 `rate_state`。字段名与列名一一对应，读出来只给 `account status` 与测试看。
+/// `class` 是 `RateClass::as_str` 的线上写法（Auth/Page/…），这里是字符串而不是枚举：
+/// 这一层不该在读到未知类别时失败，未知值原样交给调用方，认不认由它决定。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RateState {
     pub scope: String,
@@ -44,6 +46,9 @@ pub struct RateState {
 }
 
 /// 一次命中的结果：写进库的三个值原样返回，调用方不必再读一遍。
+///
+/// `strikes` 与 `probe_after_secs` 是这一次命中算出来的；`backoff_until` 是库里
+/// 最终生效的到期时刻，库里原有更晚的退避时它比 `now + probe_after_secs` 更远。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hit {
     pub strikes: i64,
@@ -162,6 +167,10 @@ pub fn reserve(
 ///
 /// 24 小时没新增命中的话，先把 strikes 归零再算这一次，于是长期限流过的端点不会
 /// 因为一周前的一次 9010 一上来就退避半小时。
+///
+/// 已有的 `backoff_until` 只会被推远，不会被缩短：命中一次算出 60 秒，而库里那一行
+/// 还有半小时的人工退避时，提前放行等于把人工设定的冷却改短。返回值里的
+/// `backoff_until` 是库里实际生效的那一个，可能大于 `probe_after_secs` 算出的值。
 pub fn note_hit(
     store: &Store,
     profile_id: i64,
@@ -171,13 +180,17 @@ pub fn note_hit(
 ) -> Result<Hit> {
     let tx = begin(store)?;
     let row = read_row(&tx, profile_id, scope)?;
-    let (stored_strikes, last_hit) = match row {
-        Some((_, _, strikes, last_hit)) => (strikes, last_hit),
-        None => (0, None),
+    let (stored_strikes, last_hit, stored_backoff) = match row {
+        Some((_, backoff_until, strikes, last_hit)) => (strikes, last_hit, backoff_until),
+        None => (0, None, None),
     };
     let strikes = decayed(stored_strikes, last_hit, now) + 1;
     let probe_after_secs = probe_after_secs(strikes);
-    let backoff_until = now + probe_after_secs * 1000;
+    let computed = now + probe_after_secs * 1000;
+    let backoff_until = match stored_backoff {
+        Some(existing) if existing > computed => existing,
+        _ => computed,
+    };
     tx.execute(
         "INSERT INTO rate_state (profile_id, scope, class, next_at, backoff_until, strikes, last_hit)
          VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)
