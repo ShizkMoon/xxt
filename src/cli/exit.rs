@@ -104,7 +104,9 @@ impl ExitCode {
             Some(ProtoError::Risk(_)) => ExitCode::RiskControl,
             Some(ProtoError::ParseDrift { .. }) => ExitCode::ParseDrift,
             // `Unconfirmed` 不再单独占一个码：它属于写侧的不确定，按 WriteUncertain 走。
-            Some(ProtoError::UncertainWrite(_) | ProtoError::Unconfirmed) => ExitCode::WriteUncertain,
+            Some(ProtoError::UncertainWrite(_) | ProtoError::Unconfirmed) => {
+                ExitCode::WriteUncertain
+            }
             None => ExitCode::Transport,
         }
     }

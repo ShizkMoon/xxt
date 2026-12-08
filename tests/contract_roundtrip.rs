@@ -41,13 +41,18 @@ fn schema_path(stem: &str) -> PathBuf {
 }
 
 fn golden_path(stem: &str) -> PathBuf {
-    root().join("tests").join("fixtures").join("contract").join(format!("{stem}.json"))
+    root()
+        .join("tests")
+        .join("fixtures")
+        .join("contract")
+        .join(format!("{stem}.json"))
 }
 
 fn read_json(path: &Path) -> Value {
     let text = std::fs::read_to_string(path)
         .unwrap_or_else(|err| panic!("读 {} 失败：{err}", path.display()));
-    serde_json::from_str(&text).unwrap_or_else(|err| panic!("{} 不是合法 JSON：{err}", path.display()))
+    serde_json::from_str(&text)
+        .unwrap_or_else(|err| panic!("{} 不是合法 JSON：{err}", path.display()))
 }
 
 /// 手写类型的往返：反序列化再序列化回 `Value`。错误就是「这条反例被拒收」。
@@ -77,15 +82,20 @@ where
 }
 
 fn validator(schema: &Value) -> jsonschema::Validator {
-    jsonschema::validator_for(schema)
-        .unwrap_or_else(|err| panic!("schema 自身不合法：{err}"))
+    jsonschema::validator_for(schema).unwrap_or_else(|err| panic!("schema 自身不合法：{err}"))
 }
 
 #[test]
 fn eleven_schema_files_carry_their_own_version_as_id() {
     let mut names: Vec<String> = std::fs::read_dir(root().join("schemas"))
         .expect("schemas/ 必须存在")
-        .map(|entry| entry.expect("目录项可读").file_name().into_string().expect("文件名是 UTF-8"))
+        .map(|entry| {
+            entry
+                .expect("目录项可读")
+                .file_name()
+                .into_string()
+                .expect("文件名是 UTF-8")
+        })
         .filter(|name| name.ends_with(".json"))
         .collect();
     names.sort();
@@ -94,7 +104,8 @@ fn eleven_schema_files_carry_their_own_version_as_id() {
     for (stem, version) in CASES {
         let schema = read_json(&schema_path(stem));
         assert_eq!(
-            schema["$id"], version.as_str(),
+            schema["$id"],
+            version.as_str(),
             "{stem}: $id 必须与 schema_version 同值"
         );
         assert_eq!(
@@ -119,7 +130,12 @@ fn eleven_schema_files_carry_their_own_version_as_id() {
         .collect();
     let actual: Vec<String> = names
         .iter()
-        .map(|name| read_json(&root().join("schemas").join(name))["$id"].as_str().unwrap().to_owned())
+        .map(|name| {
+            read_json(&root().join("schemas").join(name))["$id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
         .collect();
     assert_eq!(actual.len(), expected.len());
     for version in &expected {
@@ -132,7 +148,8 @@ fn every_golden_roundtrips_byte_stable() {
     for (stem, version) in CASES {
         let golden = read_json(&golden_path(stem));
         assert_eq!(
-            golden["schema_version"], version.as_str(),
+            golden["schema_version"],
+            version.as_str(),
             "{stem}: golden 的 schema_version 与用例表不符"
         );
 
@@ -159,7 +176,10 @@ fn every_golden_validates_against_its_schema() {
             .iter_errors(&golden)
             .map(|err| format!("{} at {}", err, err.instance_path()))
             .collect();
-        assert!(errors.is_empty(), "{stem}: golden 未通过 schema：{errors:?}");
+        assert!(
+            errors.is_empty(),
+            "{stem}: golden 未通过 schema：{errors:?}"
+        );
     }
 }
 

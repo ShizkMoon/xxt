@@ -326,12 +326,9 @@ fn has_complete(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
-    entries.filter_map(|entry| entry.ok()).any(|entry| {
-        entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| is_complete(name))
-    })
+    entries
+        .filter_map(|entry| entry.ok())
+        .any(|entry| entry.file_name().to_str().is_some_and(is_complete))
 }
 
 fn crash_child(root: PathBuf) -> ! {
@@ -358,7 +355,7 @@ fn clean_respects_mtime_and_whitelist() {
     let old = assets.join("stale.bin");
     let fresh = assets.join("fresh.bin");
     let chained = captcha.join("challenge.png");
-    let nested_dir = staging.join(&"a".repeat(64));
+    let nested_dir = staging.join("a".repeat(64));
     let nested = nested_dir.join("artifact.pdf");
     let foreign_dir = scratch.path.join("not-our-business");
     let foreign = foreign_dir.join("keep.txt");

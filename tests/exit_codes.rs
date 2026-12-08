@@ -29,7 +29,11 @@ fn thirteen_error_types_share_twelve_exit_codes() {
         (ExitCode::AmbiguousTarget, ErrorType::AmbiguousTarget, 6),
         (ExitCode::PartialResult, ErrorType::PartialResult, 7),
         (ExitCode::Captcha, ErrorType::Captcha, 8),
-        (ExitCode::WaitingExternalAnswer, ErrorType::WaitingExternalAnswer, 9),
+        (
+            ExitCode::WaitingExternalAnswer,
+            ErrorType::WaitingExternalAnswer,
+            9,
+        ),
         (ExitCode::RiskControl, ErrorType::RiskControl, 10),
         (ExitCode::Interrupted, ErrorType::Interrupted, 130),
     ];
@@ -61,9 +65,17 @@ fn thirteen_error_types_share_twelve_exit_codes() {
 #[test]
 fn proto_errors_land_on_the_documented_codes() {
     let cases = [
-        (ProtoError::Transport("超时".into()), ErrorType::Transport, 1),
+        (
+            ProtoError::Transport("超时".into()),
+            ErrorType::Transport,
+            1,
+        ),
         (ProtoError::Auth, ErrorType::Auth, 3),
-        (ProtoError::LoginRejected("密码错误".into()), ErrorType::Auth, 3),
+        (
+            ProtoError::LoginRejected("密码错误".into()),
+            ErrorType::Auth,
+            3,
+        ),
         (ProtoError::Captcha, ErrorType::Captcha, 8),
         (ProtoError::Risk("滑块".into()), ErrorType::RiskControl, 10),
         (
@@ -71,7 +83,11 @@ fn proto_errors_land_on_the_documented_codes() {
             ErrorType::ParseDrift,
             4,
         ),
-        (ProtoError::UncertainWrite("提交 502".into()), ErrorType::WriteUncertain, 5),
+        (
+            ProtoError::UncertainWrite("提交 502".into()),
+            ErrorType::WriteUncertain,
+            5,
+        ),
         // Unconfirmed 不再单独占一个码：写侧不确定按 WriteUncertain 走。
         (ProtoError::Unconfirmed, ErrorType::WriteUncertain, 5),
     ];
@@ -125,7 +141,10 @@ fn the_envelope_has_five_required_fields_and_an_optional_hint() {
     assert_eq!(value["ok"], false);
     assert_eq!(value["error"]["type"], "InputInvalid");
     assert_eq!(value["error"]["code"], 2);
-    assert_eq!(value["error"]["message"], "InputInvalid: answers: 重复 qid 406450980");
+    assert_eq!(
+        value["error"]["message"],
+        "InputInvalid: answers: 重复 qid 406450980"
+    );
     assert_eq!(value["error"]["hint"], "同一个 qid 只能出现一次");
 }
 
@@ -136,7 +155,10 @@ fn captcha_and_write_uncertain_envelopes_carry_their_codes() {
     assert_eq!(value["error"]["type"], "Captcha");
     assert_eq!(value["error"]["code"], 8);
     assert_eq!(value["error"]["message"], "触发 9010 人机验证");
-    assert!(value["error"].get("hint").is_none(), "hint 只在有下一步时出现");
+    assert!(
+        value["error"].get("hint").is_none(),
+        "hint 只在有下一步时出现"
+    );
 
     let uncertain = wrap(ProtoError::UncertainWrite("提交 502".to_owned()));
     let value: serde_json::Value = serde_json::to_value(envelope(&uncertain)).expect("信封");
@@ -236,10 +258,7 @@ fn a_usage_error_exits_two_and_keeps_stdout_empty() {
             "{args:?} 的 stdout 不许出现第二种形状：{:?}",
             String::from_utf8_lossy(&output.stdout)
         );
-        assert!(
-            !output.stderr.is_empty(),
-            "{args:?} 的用法必须打到 stderr"
-        );
+        assert!(!output.stderr.is_empty(), "{args:?} 的用法必须打到 stderr");
     }
     let _ = std::fs::remove_dir_all(&home);
 }

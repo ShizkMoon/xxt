@@ -70,11 +70,9 @@ pub fn whoami_result(profile: &Profile) -> OperationResult {
 }
 
 fn nullable(value: &Option<String>) -> serde_json::Value {
-    value
-        .as_ref()
-        .map_or(serde_json::Value::Null, |text| {
-            serde_json::Value::String(text.clone())
-        })
+    value.as_ref().map_or(serde_json::Value::Null, |text| {
+        serde_json::Value::String(text.clone())
+    })
 }
 
 pub async fn doctor_command(cli: &Cli, online: bool) -> Result<()> {
