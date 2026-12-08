@@ -10,6 +10,7 @@ pub mod config;
 pub mod contract;
 pub mod creds;
 pub mod doctor;
+pub mod run;
 pub mod store;
 
 pub use config::Paths;

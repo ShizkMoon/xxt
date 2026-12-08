@@ -3,6 +3,7 @@
 //! 这一层只做「库」，不做决策：状态转移的合法性在 engine（D7），
 //! 这里提供的是幂等的 upsert/读取，供 app 用例与 engine 的 `CheckpointStore` 实现共用。
 
+pub mod rate;
 pub mod schema;
 
 use std::collections::BTreeMap;
@@ -63,6 +64,8 @@ impl Store {
     }
 
     /// 登录成功或 cookie 轮换后写回。密码从不进这里（D4）。
+    ///
+    /// 时间列是 Unix 整秒（schema 5）：`profiles.created_at` 走默认，`last_login_at` 在这里写。
     pub fn save_session(
         &self,
         master: &MasterKey,
@@ -76,15 +79,15 @@ impl Store {
         let blob = master.encrypt(&plaintext)?;
         self.conn
             .execute(
-                "INSERT INTO profiles (phone, name, uid, fid, cookie_blob_enc, last_login_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'))
+                "INSERT INTO profiles (phone, name, uid, fid, cookie_blob_enc, created_at, last_login_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, CAST(strftime('%s','now') AS INTEGER), CAST(strftime('%s','now') AS INTEGER))
                  ON CONFLICT(phone) DO UPDATE SET
                      name = excluded.name,
                      uid = excluded.uid,
                      fid = excluded.fid,
                      cookie_blob_enc = excluded.cookie_blob_enc,
                      last_login_at = excluded.last_login_at",
-                rusqlite::params![phone, name, uid, fid, blob],
+                rusqlite::params![phone, name.unwrap_or(""), uid, fid, blob],
             )
             .context("写入 profiles 失败")?;
         Ok(())
@@ -95,7 +98,7 @@ impl Store {
         let age: Option<f64> = self
             .conn
             .query_row(
-                "SELECT ROUND((julianday('now') - julianday(last_login_at)) * 24.0, 1)
+                "SELECT ROUND((strftime('%s','now') - last_login_at) / 3600.0, 1)
                  FROM profiles
                  WHERE cookie_blob_enc IS NOT NULL AND last_login_at IS NOT NULL
                  ORDER BY last_login_at DESC

@@ -1,6 +1,10 @@
 //! 四条传输策略的离线单测（D6）：退避阶梯、写不重放、3xx 跳登录页=确定未写入、9010 识别。
 
+use xxt_proto::endpoints::COURSE_PAGE;
 use xxt_proto::transport::{classify, Method, Verdict, READ_BACKOFF_SECS};
+
+/// 一条普通读端点的注册表 id：`Captcha` 要把它原样带回来。
+const EP: &str = COURSE_PAGE.id;
 
 /// 9010 提示页的真实形态：状态码 200，正文带「9010」与「验证码」。
 const ANTISPIDER_BODY: &str = "<html><body>错误码 9010：请完成验证码校验</body></html>";
@@ -11,7 +15,7 @@ fn read_request_backs_off_4_15_45_then_pauses() {
 
     for (attempt, expected) in READ_BACKOFF_SECS.iter().enumerate() {
         assert_eq!(
-            classify(Method::Get, attempt, Some(200), None, ANTISPIDER_BODY),
+            classify(EP, Method::Get, attempt, Some(200), None, ANTISPIDER_BODY),
             Verdict::Retry {
                 delay_secs: *expected
             },
@@ -21,11 +25,13 @@ fn read_request_backs_off_4_15_45_then_pauses() {
 
     // 阶梯用尽：读请求把账号交给人工，写请求则连一次重试都不给。
     assert_eq!(
-        classify(Method::Get, 3, Some(200), None, ANTISPIDER_BODY),
-        Verdict::Captcha
+        classify(EP, Method::Get, 3, Some(200), None, ANTISPIDER_BODY),
+        Verdict::Captcha {
+            endpoint: EP.to_owned()
+        }
     );
     assert_eq!(
-        classify(Method::Post, 0, Some(200), None, ANTISPIDER_BODY),
+        classify(EP, Method::Post, 0, Some(200), None, ANTISPIDER_BODY),
         Verdict::Uncertain
     );
 }
@@ -34,24 +40,24 @@ fn read_request_backs_off_4_15_45_then_pauses() {
 fn write_request_is_never_replayed() {
     for attempt in 0..4 {
         assert_eq!(
-            classify(Method::Post, attempt, Some(503), None, ""),
+            classify(EP, Method::Post, attempt, Some(503), None, ""),
             Verdict::Uncertain,
             "写请求 5xx 在 attempt={attempt} 也不能重试"
         );
         assert_eq!(
-            classify(Method::Post, attempt, Some(429), None, ""),
+            classify(EP, Method::Post, attempt, Some(429), None, ""),
             Verdict::Uncertain,
             "写请求被限流同样不重放"
         );
     }
     // 连接层失败（status=None）对写请求同样是「结果不确定」。
     assert_eq!(
-        classify(Method::Post, 0, None, None, ""),
+        classify(EP, Method::Post, 0, None, None, ""),
         Verdict::Uncertain
     );
     // 读请求同样 5xx 才走退避。
     assert_eq!(
-        classify(Method::Get, 0, Some(503), None, ""),
+        classify(EP, Method::Get, 0, Some(503), None, ""),
         Verdict::Retry { delay_secs: 4 }
     );
 }
@@ -61,6 +67,7 @@ fn redirect_to_login_page_is_a_definite_non_write() {
     for method in [Method::Get, Method::Post] {
         assert_eq!(
             classify(
+                EP,
                 method,
                 0,
                 Some(302),
@@ -72,6 +79,7 @@ fn redirect_to_login_page_is_a_definite_non_write() {
         );
         assert_eq!(
             classify(
+                EP,
                 method,
                 0,
                 Some(302),
@@ -84,6 +92,7 @@ fn redirect_to_login_page_is_a_definite_non_write() {
     // 非登录页的重定向不消耗重试预算，也不当成未登录。
     assert_eq!(
         classify(
+            EP,
             Method::Get,
             0,
             Some(302),
@@ -98,6 +107,7 @@ fn redirect_to_login_page_is_a_definite_non_write() {
 fn antispider_is_recognised_by_location_or_body() {
     assert_eq!(
         classify(
+            EP,
             Method::Get,
             0,
             Some(200),
@@ -107,18 +117,19 @@ fn antispider_is_recognised_by_location_or_body() {
         Verdict::Retry { delay_secs: 4 }
     );
     assert_eq!(
-        classify(Method::Get, 0, Some(200), None, ANTISPIDER_BODY),
+        classify(EP, Method::Get, 0, Some(200), None, ANTISPIDER_BODY),
         Verdict::Retry { delay_secs: 4 }
     );
     // 只出现 9010 而没有验证码字样：不当成拦截，否则每个带错误码的页面都会退避。
     assert_eq!(
-        classify(Method::Get, 0, Some(200), None, "错误码 9010：参数缺失"),
+        classify(EP, Method::Get, 0, Some(200), None, "错误码 9010：参数缺失"),
         Verdict::Ok
     );
     // 正文单出现 antispider 字样同样不判定：正常页面的脚本引用里就有这个词，
     // 旧实现 session.py::looks_like_antispider 也只认 Location 与 9010+验证码提示页。
     assert_eq!(
         classify(
+            EP,
             Method::Get,
             0,
             Some(200),
@@ -205,6 +216,32 @@ mod seam {
     }
 
     #[tokio::test]
+    async fn write_request_after_5xx_is_sent_exactly_once() {
+        let mut session = Session::new(FakeTransport::new(vec![response(503)]));
+
+        // 业务写请求（不是登录）：提交端点的 POST。501/503 一视同仁。
+        let err = session
+            .call_url(
+                Method::Post,
+                "https://mooc1.chaoxing.com/mooc-ans/work/addStudentWork".to_owned(),
+                vec![("courseId".to_owned(), "1".to_owned())],
+                None,
+            )
+            .await
+            .expect_err("写请求 5xx 应判结果不确定");
+
+        assert!(
+            matches!(err, ProtoError::UncertainWrite(_)),
+            "写请求 5xx 应落 UncertainWrite（退出码 5），实际 {err:?}"
+        );
+        assert_eq!(
+            session.transport().requests().len(),
+            1,
+            "写请求 5xx 后只发一次：闸门的节奏逻辑不许把重放加回来（D6）"
+        );
+    }
+
+    #[tokio::test]
     async fn login_hitting_antispider_maps_to_captcha_not_uncertain() {
         let mut blocked = response(200);
         blocked.body = "错误码 9010：请完成验证码校验".to_owned();
@@ -216,7 +253,7 @@ mod seam {
             .expect_err("登录撞 9010 应判 Captcha");
 
         assert!(
-            matches!(err, ProtoError::Captcha),
+            matches!(err, ProtoError::Captcha { .. }),
             "登录撞 9010 应判 Captcha（D8），实际 {err:?}"
         );
         assert_eq!(session.transport().requests().len(), 1, "写请求不重放");

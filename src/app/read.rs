@@ -1032,7 +1032,7 @@ pub async fn exam_list(app: &App, all: bool) -> Result<Vec<ExamRow>> {
 /// 9010 与未登录不是「这一门课没拉到」：当成单课失败循环会把剩下的课再打一遍，
 /// 账号只会更糟。这两类直接抛出去，退出码由 `cli::exit::ExitCode::of` 映射成 3/2。
 fn fatal_for_account(error: &ProtoError) -> bool {
-    matches!(error, ProtoError::Captcha | ProtoError::Auth)
+    matches!(error, ProtoError::Captcha { .. } | ProtoError::Auth)
 }
 
 /// 课名匹配：先精确同名，再取第一个包含者（`client.py:561-579`）。
@@ -1216,11 +1216,16 @@ mod tests {
     fn only_captcha_and_logout_stop_the_whole_loop() {
         // 这两个错误重试剩下来的课只会把账号推得更糟，必须直接抛出（退出码 3/2）；
         // 其余错误仍按「这门课没拉到」聚合，不整条命令停摆。
-        assert!(fatal_for_account(&ProtoError::Captcha));
+        assert!(fatal_for_account(&ProtoError::Captcha {
+            endpoint: "mooc1/visit/stucoursemiddle".into()
+        }));
         assert!(fatal_for_account(&ProtoError::Auth));
         for other in [
             ProtoError::Transport("超时".into()),
-            ProtoError::Risk("滑块".into()),
+            ProtoError::Risk {
+                endpoint: "滑块".into(),
+                until: None,
+            },
             ProtoError::drift("mooc-ans/work/dowork", "缺字段"),
             ProtoError::UncertainWrite("提交 502".into()),
             ProtoError::Unconfirmed,

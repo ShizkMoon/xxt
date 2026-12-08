@@ -338,7 +338,9 @@ impl<T: Transport> Session<T> {
             )));
         };
         if location.to_ascii_lowercase().contains("antispider") {
-            return Err(ProtoError::Captcha);
+            return Err(ProtoError::Captcha {
+                endpoint: DOWNLOAD.id.to_owned(),
+            });
         }
         let mut fetched = self
             .transport()

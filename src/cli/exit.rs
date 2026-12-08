@@ -102,8 +102,8 @@ impl ExitCode {
         match error.downcast_ref::<ProtoError>() {
             Some(ProtoError::Transport(_)) => ExitCode::Transport,
             Some(ProtoError::Auth | ProtoError::LoginRejected(_)) => ExitCode::Auth,
-            Some(ProtoError::Captcha) => ExitCode::Captcha,
-            Some(ProtoError::Risk(_)) => ExitCode::RiskControl,
+            Some(ProtoError::Captcha { .. }) => ExitCode::Captcha,
+            Some(ProtoError::Risk { .. }) => ExitCode::RiskControl,
             Some(ProtoError::ParseDrift { .. }) => ExitCode::ParseDrift,
             // `Unconfirmed` 不再单独占一个码：它属于写侧的不确定，按 WriteUncertain 走。
             Some(ProtoError::UncertainWrite(_) | ProtoError::Unconfirmed) => {

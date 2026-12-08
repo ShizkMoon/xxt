@@ -281,20 +281,29 @@ pub enum Verdict {
     Ok,
     /// 换一次请求再试，先睡这么久。
     Retry { delay_secs: u64 },
-    /// 被 9010 拦住且重试阶梯用尽：账号暂停等人工。
-    Captcha,
+    /// 被 9010 拦住且重试阶梯用尽：把端点交给人过验证码。
+    Captcha { endpoint: String },
+    /// 端点级退避未到期。`classify` 不产出它：一条响应给不出到期时刻，`until` 由
+    /// run 层的闸门填（`src/run/gate.rs` 的 `AccountGate::acquire`）。
+    Risk {
+        endpoint: String,
+        until: Option<i64>,
+    },
     /// 跳到登录页。对写请求而言这是「确定没写进去」（D6）。
     LoginPage,
     /// 写请求 5xx/超时：结果不确定，落 pending_writes，不重放。
     Uncertain,
-    /// 读请求重试用尽或其他失败。
-    Failed,
+    /// 重试用尽或其他不可重试的失败。读请求的 4/15/45s 阶梯走完就是这里。
+    Fatal,
 }
 
 /// 一次响应的归类。
 ///
+/// `endpoint` 是注册表 id，随 `Captcha` 一起交出去。带路径参数、没有注册表 id 的
+/// 路由（`multimedia/log`）传完整 URL：退避与报错都按这个字符串认端点。
 /// `attempt` 是已经用掉的退避次数（0 表示首次尝试），`status` 为 None 表示连接层失败。
 pub fn classify(
+    endpoint: &str,
     method: Method,
     attempt: usize,
     status: Option<u16>,
@@ -304,7 +313,9 @@ pub fn classify(
     if is_antispider(location, body) {
         return match retry_delay(method, attempt) {
             Some(delay_secs) => Verdict::Retry { delay_secs },
-            None if method.is_idempotent() => Verdict::Captcha,
+            None if method.is_idempotent() => Verdict::Captcha {
+                endpoint: endpoint.to_owned(),
+            },
             // 写请求撞上 9010：拦截发生在业务写入之前，但服务端是否落库无法确认。
             None => Verdict::Uncertain,
         };
@@ -316,7 +327,7 @@ pub fn classify(
         Some(code) if code < 500 && code != 429 => Verdict::Ok,
         _ => match retry_delay(method, attempt) {
             Some(delay_secs) => Verdict::Retry { delay_secs },
-            None if method.is_idempotent() => Verdict::Failed,
+            None if method.is_idempotent() => Verdict::Fatal,
             None => Verdict::Uncertain,
         },
     }

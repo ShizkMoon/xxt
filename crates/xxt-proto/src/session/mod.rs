@@ -152,7 +152,7 @@ impl<T: Transport> Session<T> {
             referer: None,
             cookies: Vec::new(),
         };
-        let response = self.send_with_policy(request).await?;
+        let response = self.send_with_policy(request, endpoint.id).await?;
         self.jar.absorb(&response.set_cookies);
         Ok(response)
     }
@@ -166,6 +166,8 @@ impl<T: Transport> Session<T> {
         params: Vec<(String, String)>,
         referer: Option<String>,
     ) -> Result<Response, ProtoError> {
+        // 没有注册表 id 的端点用完整 URL 当端点名：退避与报错都按它认端点。
+        let endpoint_id = url.clone();
         let request = Request {
             method,
             url,
@@ -180,7 +182,7 @@ impl<T: Transport> Session<T> {
             referer,
             cookies: Vec::new(),
         };
-        let response = self.send_with_policy(request).await?;
+        let response = self.send_with_policy(request, &endpoint_id).await?;
         self.jar.absorb(&response.set_cookies);
         Ok(response)
     }
@@ -197,7 +199,13 @@ impl<T: Transport> Session<T> {
         Ok(response)
     }
 
-    async fn send_with_policy(&mut self, request: Request) -> Result<Response, ProtoError> {
+    /// `endpoint` 是注册表 id（带路径参数的路由传完整 URL），随 `Verdict::Captcha`
+    /// 一起交出去，上层据此决定写哪一行 `rate_state`。
+    async fn send_with_policy(
+        &mut self,
+        request: Request,
+        endpoint: &str,
+    ) -> Result<Response, ProtoError> {
         // jar 是 cookie 的唯一真源：每条出网请求都从它取一次，调用方不必关心。
         let mut request = request;
         request.cookies = self.jar.pairs();
@@ -213,15 +221,20 @@ impl<T: Transport> Session<T> {
                 ),
                 Err(_) => (None, None, ""),
             };
-            match classify(method, attempt, status, location, body) {
+            match classify(endpoint, method, attempt, status, location, body) {
                 Verdict::Ok => return outcome,
                 Verdict::LoginPage => return Err(ProtoError::Auth),
-                Verdict::Captcha => return Err(ProtoError::Captcha),
+                Verdict::Captcha { endpoint } => return Err(ProtoError::Captcha { endpoint }),
+                Verdict::Risk { endpoint, until } => {
+                    return Err(ProtoError::Risk { endpoint, until })
+                }
                 Verdict::Uncertain if request.url == LOGIN.url => {
                     // 登录不是业务写：撞 9010 是账号被风控暂停（D8：Captcha=3），5xx/超时是
                     // 会话没建立起来的传输失败。两条都不进 pending_writes。
                     return Err(if crate::transport::is_antispider(location, body) {
-                        ProtoError::Captcha
+                        ProtoError::Captcha {
+                            endpoint: LOGIN.id.to_owned(),
+                        }
                     } else {
                         ProtoError::Transport(format!(
                             "登录请求未完成（HTTP {}）",
@@ -241,7 +254,7 @@ impl<T: Transport> Session<T> {
                             .unwrap_or_else(|| "无响应".into())
                     )))
                 }
-                Verdict::Failed => {
+                Verdict::Fatal => {
                     return Err(match outcome {
                         Err(err) => err,
                         Ok(resp) => ProtoError::Transport(format!(
@@ -283,14 +296,17 @@ impl<T: Transport> Session<T> {
             };
             let url = location.replacen("http://", "https://", 1);
             response = match self
-                .send_with_policy(Request {
-                    method: Method::Get,
-                    url,
-                    query: Vec::new(),
-                    form: Vec::new(),
-                    referer: None,
-                    cookies: Vec::new(),
-                })
+                .send_with_policy(
+                    Request {
+                        method: Method::Get,
+                        url,
+                        query: Vec::new(),
+                        form: Vec::new(),
+                        referer: None,
+                        cookies: Vec::new(),
+                    },
+                    BASE.id,
+                )
                 .await
             {
                 Ok(response) => response,

@@ -7,6 +7,7 @@
 //! `Transport`。这条边界靠 crate 依赖方向在编译期成立，删掉它协议层就会长出文件写入
 //! 与终端输出，parser 单测要先 mock 一个终端（architecture.md §2.3）。
 
+pub mod class;
 pub mod endpoints;
 pub mod error;
 pub mod fixtures;

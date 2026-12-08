@@ -14,12 +14,17 @@ pub enum ProtoError {
     /// 账号密码登录被服务端拒绝（密码错、需要额外验证等），同属 Auth 类。
     #[error("{0}")]
     LoginRejected(String),
-    /// 9010 / antispider 拦截，需人工过验证码。
-    #[error("触发 9010 人机验证")]
-    Captcha,
-    /// 风控标记。
-    #[error("风控标记：{0}")]
-    Risk(String),
+    /// 9010 / antispider 拦截，需人工过验证码。`endpoint` 是注册表 id；带路径参数的
+    /// 路由（`multimedia/log`）用完整 URL。退避按它写 `rate_state` 的 scope（§12.5）。
+    #[error("触发 9010 人机验证（端点 {endpoint}）")]
+    Captcha { endpoint: String },
+    /// 风控标记：端点级退避未到期。`until` 是到期时刻（Unix 毫秒，None 表示未知），
+    /// 给「退避 端点:x 到 18:02:41」那种人话行用（§12.4）；消息本身只说端点。
+    #[error("风控退避：端点 {endpoint} 的退避未到期")]
+    Risk {
+        endpoint: String,
+        until: Option<i64>,
+    },
     /// 端点改版导致字段缺失。endpoint 是注册表 id，detail 说明哪一项没对上。
     #[error("端点 {endpoint} 解析漂移：{detail}")]
     ParseDrift {

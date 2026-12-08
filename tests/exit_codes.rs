@@ -76,8 +76,21 @@ fn proto_errors_land_on_the_documented_codes() {
             ErrorType::Auth,
             3,
         ),
-        (ProtoError::Captcha, ErrorType::Captcha, 8),
-        (ProtoError::Risk("滑块".into()), ErrorType::RiskControl, 10),
+        (
+            ProtoError::Captcha {
+                endpoint: "mooc1/visit/stucoursemiddle".into(),
+            },
+            ErrorType::Captcha,
+            8,
+        ),
+        (
+            ProtoError::Risk {
+                endpoint: "mooc1/visit/stucoursemiddle".into(),
+                until: Some(1_700_000_060_000),
+            },
+            ErrorType::RiskControl,
+            10,
+        ),
         (
             ProtoError::drift("mooc-ans/work/dowork", "缺 h2.mark_title"),
             ErrorType::ParseDrift,
@@ -150,11 +163,16 @@ fn the_envelope_has_five_required_fields_and_an_optional_hint() {
 
 #[test]
 fn captcha_and_write_uncertain_envelopes_carry_their_codes() {
-    let captcha = wrap(ProtoError::Captcha);
+    let captcha = wrap(ProtoError::Captcha {
+        endpoint: "mooc1/visit/stucoursemiddle".into(),
+    });
     let value: serde_json::Value = serde_json::to_value(envelope(&captcha)).expect("信封");
     assert_eq!(value["error"]["type"], "Captcha");
     assert_eq!(value["error"]["code"], 8);
-    assert_eq!(value["error"]["message"], "触发 9010 人机验证");
+    assert_eq!(
+        value["error"]["message"],
+        "触发 9010 人机验证（端点 mooc1/visit/stucoursemiddle）"
+    );
     assert!(
         value["error"].get("hint").is_none(),
         "hint 只在有下一步时出现"
