@@ -22,7 +22,7 @@ pub mod state;
 
 pub use error::EngineError;
 pub use event::Event;
-pub use job::{JobKind, JobRecord, JobState, PausedReason};
+pub use job::{JobKind, JobRecord, JobState, PauseCause, PausedReason};
 pub use orphan::{find_orphans, recover_orphans};
 pub use pool::{hop_wait, Clock, HopOutcome, Pool, PoolConfig, RunOutcome, SystemClock};
 pub use port::{Answer, AnswerQuery, AnswerSource, CheckpointStore, EventSink, QueryOption};

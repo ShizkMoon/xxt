@@ -1,13 +1,13 @@
 //! 10 条合法边逐条、3 条非法边、两条恢复边与矩阵完备性（architecture.md §5.3、§9.2，D7）。
 
 use xxt_engine::{
-    after_failure, EngineError, JobState, PausedReason, TransitionCause, MAX_ATTEMPTS,
+    after_failure, EngineError, JobState, PauseCause, PausedReason, TransitionCause, MAX_ATTEMPTS,
 };
 
 /// 每条边的触发因。矩阵里需要原因的边只有三处：running → paused 与两条 paused → queued。
 fn cause_for(from: JobState, to: JobState) -> Option<TransitionCause> {
     match (from, to) {
-        (JobState::Running, JobState::Paused) => Some(TransitionCause::Pause(PausedReason::Manual)),
+        (JobState::Running, JobState::Paused) => Some(TransitionCause::Pause(PauseCause::Manual)),
         (JobState::Paused, JobState::Queued) => Some(TransitionCause::ManualRelease),
         _ => None,
     }
@@ -79,7 +79,7 @@ fn running_to_failed_is_legal() {
 /// quiz 任务点没有预载答案：running → paused(manual)。
 #[test]
 fn quiz_without_an_answer_pauses_the_job_with_manual() {
-    let cause = TransitionCause::Pause(PausedReason::Manual);
+    let cause = TransitionCause::Pause(PauseCause::Manual);
 
     assert_eq!(
         JobState::Running
@@ -152,7 +152,7 @@ fn paused_to_queued_without_a_cause_is_illegal() {
     assert!(matches!(
         JobState::Paused.transition(
             JobState::Queued,
-            Some(TransitionCause::Pause(PausedReason::Manual))
+            Some(TransitionCause::Pause(PauseCause::Manual))
         ),
         Err(EngineError::IllegalTransition { .. })
     ));

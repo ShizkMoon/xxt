@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use support::{cycler, job, quiz_job, FakeClock, HopLog, MemStore, RecordingSink};
 use xxt_engine::{
-    hop_wait, EngineError, Event, HopOutcome, JobKind, JobState, PausedReason, Pool, PoolConfig,
-    RunOutcome,
+    hop_wait, EngineError, Event, HopOutcome, JobKind, JobState, PauseCause, PausedReason, Pool,
+    PoolConfig, RunOutcome,
 };
 
 #[test]
@@ -209,14 +209,14 @@ fn captcha_pauses_every_in_flight_job_and_stops_the_pool() {
     let mut samples = cycler(&[0.5]);
     let mut hop = |_: &xxt_engine::JobRecord| {
         hops += 1;
-        Ok(HopOutcome::Paused(PausedReason::Captcha))
+        Ok(HopOutcome::Paused(PauseCause::Captcha))
     };
 
     let outcome = pool.run(&mut jobs, &mut samples, &mut hop).unwrap();
 
     assert_eq!(
         outcome,
-        RunOutcome::AccountPaused(PausedReason::Captcha),
+        RunOutcome::AccountPaused(PauseCause::Captcha),
         "调用方靠这个值把 captcha 回放成 exit=3"
     );
     assert_eq!(hops, 1, "命中 9010 后不再发下一跳");
@@ -234,11 +234,11 @@ fn captcha_pauses_every_in_flight_job_and_stops_the_pool() {
         vec![
             Event::Paused {
                 job_id: 1,
-                reason: PausedReason::Captcha
+                cause: PauseCause::Captcha
             },
             Event::Paused {
                 job_id: 2,
-                reason: PausedReason::Captcha
+                cause: PauseCause::Captcha
             },
         ]
     );
@@ -257,7 +257,7 @@ fn manual_pause_stops_only_that_job() {
     let mut hop = |row: &xxt_engine::JobRecord| {
         let count = log.record(row.id);
         if row.id == 1 {
-            Ok(HopOutcome::Paused(PausedReason::Manual))
+            Ok(HopOutcome::Paused(PauseCause::Manual))
         } else if count < 2 {
             Ok(HopOutcome::Progress {
                 secs: 30,
@@ -292,7 +292,7 @@ fn window_pause_stops_only_that_job() {
     let mut hop = |row: &xxt_engine::JobRecord| {
         let count = log.record(row.id);
         if row.id == 1 {
-            Ok(HopOutcome::Paused(PausedReason::Window))
+            Ok(HopOutcome::Paused(PauseCause::Window))
         } else if count < 2 {
             Ok(HopOutcome::Progress {
                 secs: 30,
@@ -320,7 +320,7 @@ fn window_pause_stops_only_that_job() {
         vec![
             Event::Paused {
                 job_id: 1,
-                reason: PausedReason::Window
+                cause: PauseCause::Window
             },
             Event::Progress {
                 job_id: 2,
@@ -371,7 +371,7 @@ fn quiz_needing_an_answer_stops_only_that_job() {
         vec![
             Event::Paused {
                 job_id: 1,
-                reason: PausedReason::Manual
+                cause: PauseCause::Manual
             },
             Event::Passed { job_id: 2 },
         ]
@@ -412,28 +412,41 @@ fn risk_pauses_every_in_flight_job_and_stops_the_pool() {
     let mut samples = cycler(&[0.5]);
     let mut hop = |_: &xxt_engine::JobRecord| {
         hops += 1;
-        Ok(HopOutcome::Paused(PausedReason::Risk))
+        Ok(HopOutcome::Paused(PauseCause::Risk))
     };
 
     let outcome = pool.run(&mut jobs, &mut samples, &mut hop).unwrap();
 
-    assert_eq!(outcome, RunOutcome::AccountPaused(PausedReason::Risk));
+    assert_eq!(outcome, RunOutcome::AccountPaused(PauseCause::Risk));
     assert_eq!(hops, 1, "风控命中后不再发下一跳");
     assert_eq!(store.get(1).state, JobState::Paused);
-    assert_eq!(store.get(1).paused_reason, Some(PausedReason::Risk));
+    // 库里落 manual：`jobs.paused_reason` 的 CHECK 没有 risk，风控真相在 rate_state。
+    assert_eq!(store.get(1).paused_reason, Some(PausedReason::Manual));
     assert_eq!(store.get(2).state, JobState::Paused);
-    assert_eq!(store.get(2).paused_reason, Some(PausedReason::Risk));
+    assert_eq!(store.get(2).paused_reason, Some(PausedReason::Manual));
+    assert_eq!(
+        jobs[0].paused_reason,
+        Some(PausedReason::Manual),
+        "调用方从入参行看到的也是列值"
+    );
     assert_eq!(
         store.get(3).state,
         JobState::Queued,
         "没认领的行保持 queued"
     );
-    assert!(
-        !sink
-            .events()
-            .iter()
-            .any(|event| matches!(event, Event::Error { .. })),
-        "账号级暂停不落 Error 事件"
+    assert_eq!(
+        sink.events(),
+        vec![
+            Event::Paused {
+                job_id: 1,
+                cause: PauseCause::Risk
+            },
+            Event::Paused {
+                job_id: 2,
+                cause: PauseCause::Risk
+            },
+        ],
+        "事件带运行时原因：库里看不到 risk，流水里看得到"
     );
 }
 

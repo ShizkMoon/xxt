@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::error::EngineError;
 use crate::event::Event;
-use crate::job::{JobRecord, JobState, PausedReason};
+use crate::job::{JobRecord, JobState, PauseCause};
 use crate::pacing::{SECONDS_MAX, SECONDS_MIN};
 use crate::port::{CheckpointStore, EventSink};
 use crate::state::{after_failure, TransitionCause};
@@ -107,7 +107,7 @@ pub enum HopOutcome {
     Unconfirmed,
     /// 命中 captcha / risk / manual / window。前两者是账号级暂停：池把同账号在飞的 job
     /// 一并暂停并停下（roadmap M4 交付物 6）；后两者只停这一个 job。
-    Paused(PausedReason),
+    Paused(PauseCause),
     /// 命中 quiz 任务点，`AnswerSource` 没有预载答案（architecture.md §9.2）。
     ///
     /// 池把它当单个 job 的暂停：落 `paused(manual)`，发 `Paused` 事件，然后继续认领下一个
@@ -125,7 +125,7 @@ pub enum RunOutcome {
     /// 所有 job 都离开了 running：done、dead、skipped、unconfirmed、paused(manual|window)。
     Drained,
     /// 账号级暂停（captcha/risk）：在飞的 job 全部暂停，剩下 queued 的留给人工 resume。
-    AccountPaused(PausedReason),
+    AccountPaused(PauseCause),
 }
 
 struct Slot {
@@ -246,7 +246,7 @@ impl<'a> Pool<'a> {
 
             let account_paused = matches!(
                 outcome,
-                HopOutcome::Paused(PausedReason::Captcha | PausedReason::Risk)
+                HopOutcome::Paused(PauseCause::Captcha | PauseCause::Risk)
             );
 
             match outcome {
@@ -278,19 +278,19 @@ impl<'a> Pool<'a> {
                         message: "上报后复查仍未通过".to_string(),
                     });
                 }
-                HopOutcome::Paused(reason) => {
-                    self.pause(&mut jobs[index], reason)?;
+                HopOutcome::Paused(cause) => {
+                    self.pause(&mut jobs[index], cause)?;
                     if account_paused {
                         for slot in in_flight.drain(..) {
-                            self.pause(&mut jobs[slot.index], reason)?;
+                            self.pause(&mut jobs[slot.index], cause)?;
                         }
                         // 账号级暂停（captcha/risk）：剩下的 queued 行留给人工 resume，池停下。
-                        return Ok(RunOutcome::AccountPaused(reason));
+                        return Ok(RunOutcome::AccountPaused(cause));
                     }
                 }
                 HopOutcome::NeedsAnswer => {
                     // 只停当前 job：槽位直接空出来，下一轮循环认领下一个 queued 行。
-                    self.pause(&mut jobs[index], PausedReason::Manual)?;
+                    self.pause(&mut jobs[index], PauseCause::Manual)?;
                 }
                 HopOutcome::Failed { message } => {
                     let attempts = self.store.fail(id, &message)?;
@@ -314,17 +314,20 @@ impl<'a> Pool<'a> {
     }
 
     /// Running → Paused：一条事务写状态与原因，再广播事件。
-    fn pause(&self, job: &mut JobRecord, reason: PausedReason) -> Result<(), EngineError> {
+    ///
+    /// 落库的 `paused_reason` 取 `cause.persisted()`（9010 的 `risk` 落 `manual`），事件带
+    /// 完整的运行时原因：库里看不到 `risk`，流水里看得到，两处信息不重复存也不相互矛盾。
+    fn pause(&self, job: &mut JobRecord, cause: PauseCause) -> Result<(), EngineError> {
         self.store.transition(
             job.id,
             JobState::Paused,
-            Some(TransitionCause::Pause(reason)),
+            Some(TransitionCause::Pause(cause)),
         )?;
         job.state = JobState::Paused;
-        job.paused_reason = Some(reason);
+        job.paused_reason = Some(cause.persisted());
         self.sink.publish(Event::Paused {
             job_id: job.id,
-            reason,
+            cause,
         });
         Ok(())
     }

@@ -10,12 +10,12 @@
 //!
 //! 矩阵里有两条边共用同一对 (from, to)：paused → queued 既可能是 `study answer` 写进答案后
 //! 恢复，也可能是 `study resume` 人工解除。两者落库后是同一行（`state = queued`、
-//! `paused_reason` 清空），`PausedReason` 因此分不开它们：一行 paused(manual) 既可能等答案，
+//! `paused_reason` 清空），`PauseCause` 因此分不开它们：一行 paused(manual) 既可能等答案，
 //! 也可能等人解除。恢复后的动作确实不同（前者带新答案重认领，后者不带），所以
 //! `TransitionCause` 把这两条边分开，不合成一条带参数的边。
 
 use crate::error::EngineError;
-use crate::job::{JobState, PausedReason};
+use crate::job::{JobState, PauseCause, PausedReason};
 
 /// 失败上限。attempts 达到 5 转 dead，未达则退避重排回 queued（D7）。
 pub const MAX_ATTEMPTS: u32 = 5;
@@ -34,13 +34,14 @@ pub fn after_failure(attempts: u32) -> JobState {
 /// - `running → paused` 带暂停原因，`Pause` 的原因决定 `jobs.paused_reason` 落什么。
 /// - `paused → queued` 带是哪一个恢复，`AnswerWritten` 与 `ManualRelease` 是两条边。
 ///
-/// 命中 quiz 任务点、`AnswerSource` 又没有预载答案时走 `Pause(Manual)`：`jobs.paused_reason`
-/// 的 CHECK 只有 `captcha`/`manual`/`window` 三个可落库的值，等外部答案不新增原因值
-/// （architecture.md §9.3）。
+/// 原因的类型是运行时的 `PauseCause`（四个值，含 `risk`），而 `paused_reason()` 交出去的是
+/// 可落库的 `PausedReason`（三个值）：9010 的 `risk` 在 `PauseCause::persisted` 里落 `manual`。
+/// 命中 quiz 任务点、`AnswerSource` 又没有预载答案时走 `Pause(Manual)`；等外部答案不新增
+/// 原因值（architecture.md §9.3）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransitionCause {
     /// `running → paused`：暂停原因。
-    Pause(PausedReason),
+    Pause(PauseCause),
     /// `paused → queued`：`study answer` 把答案写进答案表后恢复。
     AnswerWritten,
     /// `paused → queued`：`study resume` 人工解除，不带新答案（窗口、人工放行等）。
@@ -49,9 +50,12 @@ pub enum TransitionCause {
 
 impl TransitionCause {
     /// 这条转移要落到 `jobs.paused_reason` 的值。恢复边把它清空。
+    ///
+    /// 返回类型是可落库的 `PausedReason`：`PauseCause::Risk` 在这里变成 `Manual`，所以这条
+    /// 返回值不存在写进 CHECK 会被拒的值。
     pub fn paused_reason(self) -> Option<PausedReason> {
         match self {
-            TransitionCause::Pause(reason) => Some(reason),
+            TransitionCause::Pause(cause) => Some(cause.persisted()),
             TransitionCause::AnswerWritten | TransitionCause::ManualRelease => None,
         }
     }
