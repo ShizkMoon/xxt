@@ -32,6 +32,8 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 keyring = "4.2"
 aes-gcm = "0.10"
 rand = "0.9"
+# asset 内容寻址（A2）：文件名就是 sha256，读前复算同一份字节。
+sha2 = "0.11"
 # 测试
 insta = { version = "1.49", features = ["json"] }
 xxt-proto = { path = "crates/xxt-proto" }
@@ -66,6 +68,7 @@ keyring.workspace = true
 aes-gcm.workspace = true
 base64.workspace = true
 rand.workspace = true
+sha2.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

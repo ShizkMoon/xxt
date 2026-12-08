@@ -7,6 +7,8 @@ pub mod read;
 #[cfg(debug_assertions)]
 pub mod replay;
 
+pub mod temp;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
