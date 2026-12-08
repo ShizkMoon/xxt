@@ -13,7 +13,7 @@
 use std::path::Path;
 
 use super::{head, params, Session};
-use crate::endpoints::{Endpoint, WORK_PROMPT, WORK_VALIDATE, WORK_VERIFY_CODE};
+use crate::endpoints::{Endpoint, WORK_PROMPT, WORK_SUBMIT, WORK_VALIDATE, WORK_VERIFY_CODE};
 use crate::error::ProtoError;
 use crate::model::{PromptPage, SubmitForm, SubmitOutcome, ValidationStatus, VerifyCodeOutcome};
 use crate::parse;
@@ -55,9 +55,9 @@ impl<T: Transport> Session<T> {
             .await
         {
             Ok(response) => response,
-            Err(err @ (ProtoError::Auth | ProtoError::Captcha | ProtoError::Risk(_))) => {
-                return Err(err)
-            }
+            Err(
+                err @ (ProtoError::Auth | ProtoError::Captcha { .. } | ProtoError::Risk { .. }),
+            ) => return Err(err),
             Err(err) => {
                 tracing::debug!(error = %err, "提交前校验探测失败，按跳过处理");
                 return Ok(ValidationStatus::Skipped);
@@ -95,7 +95,10 @@ impl<T: Transport> Session<T> {
                 });
             }
         };
+        // 端点名用注册表 id：提交的 URL 虽由页面 action 拼出，退避与限速仍按注册表
+        // 里的那一条认（`class_of` 只认注册表 id）。
         match classify(
+            WORK_SUBMIT.id,
             Method::Post,
             0,
             Some(response.status),
@@ -104,10 +107,16 @@ impl<T: Transport> Session<T> {
         ) {
             // 302 到登录页 = 确定没写进去，不是「不确定」。
             Verdict::LoginPage => return Err(ProtoError::Auth),
-            Verdict::Captcha => return Err(ProtoError::Captcha),
+            // POST 不是幂等请求，`classify` 不会给写请求判 Captcha；这一臂只为穷尽。
+            Verdict::Captcha { .. } => {
+                return Err(ProtoError::Captcha {
+                    endpoint: WORK_SUBMIT.id.to_owned(),
+                })
+            }
             Verdict::Ok => {}
-            // 写请求的 5xx、429 与 9010 都落在这里：结果不确定，不重放。
-            Verdict::Uncertain | Verdict::Failed | Verdict::Retry { .. } => {
+            // 写请求的 5xx、429 与 9010 都落在这里：结果不确定，不重放。后三臂 POST 到
+            // 不了：`classify` 不给非幂等请求判 `Fatal`/`Retry`，`Risk` 由闸门产出。
+            Verdict::Uncertain | Verdict::Fatal | Verdict::Retry { .. } | Verdict::Risk { .. } => {
                 return Ok(SubmitOutcome::Uncertain {
                     reason: format!("提交返回 HTTP {}", response.status),
                 })
