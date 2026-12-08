@@ -7,9 +7,15 @@
 //! 三条刻意堵死的边：paused 不能直接回 running（必须先 queued，让 worker 重新认领时
 //! 重读 checkpoint 与 attempts）；unconfirmed 不能直接回 running（复查由 queued 重入
 //! 触发，路径唯一）；done/dead/skipped 无出边（终态，避免状态被悄悄改写）。
+//!
+//! 矩阵里有两条边共用同一对 (from, to)：paused → queued 既可能是 `study answer` 写进答案后
+//! 恢复，也可能是 `study resume` 人工解除。两者落库后是同一行（`state = queued`、
+//! `paused_reason` 清空），`PausedReason` 因此分不开它们：一行 paused(manual) 既可能等答案，
+//! 也可能等人解除。恢复后的动作确实不同（前者带新答案重认领，后者不带），所以
+//! `TransitionCause` 把这两条边分开，不合成一条带参数的边。
 
 use crate::error::EngineError;
-use crate::job::JobState;
+use crate::job::{JobState, PausedReason};
 
 /// 失败上限。attempts 达到 5 转 dead，未达则退避重排回 queued（D7）。
 pub const MAX_ATTEMPTS: u32 = 5;
@@ -20,6 +26,34 @@ pub fn after_failure(attempts: u32) -> JobState {
         JobState::Queued
     } else {
         JobState::Dead
+    }
+}
+
+/// 一次转移的触发因。只在矩阵里需要它的边上给值：
+///
+/// - `running → paused` 带暂停原因，`Pause` 的原因决定 `jobs.paused_reason` 落什么。
+/// - `paused → queued` 带是哪一个恢复，`AnswerWritten` 与 `ManualRelease` 是两条边。
+///
+/// 命中 quiz 任务点、`AnswerSource` 又没有预载答案时走 `Pause(Manual)`：`jobs.paused_reason`
+/// 的 CHECK 只有 `captcha`/`manual`/`window` 三个可落库的值，等外部答案不新增原因值
+/// （architecture.md §9.3）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionCause {
+    /// `running → paused`：暂停原因。
+    Pause(PausedReason),
+    /// `paused → queued`：`study answer` 把答案写进答案表后恢复。
+    AnswerWritten,
+    /// `paused → queued`：`study resume` 人工解除，不带新答案（窗口、人工放行等）。
+    ManualRelease,
+}
+
+impl TransitionCause {
+    /// 这条转移要落到 `jobs.paused_reason` 的值。恢复边把它清空。
+    pub fn paused_reason(self) -> Option<PausedReason> {
+        match self {
+            TransitionCause::Pause(reason) => Some(reason),
+            TransitionCause::AnswerWritten | TransitionCause::ManualRelease => None,
+        }
     }
 }
 
@@ -41,23 +75,34 @@ impl JobState {
     /// 一次状态转移。返回新状态，非法边返回 `IllegalTransition`。
     ///
     /// 自环也算非法：转移只走矩阵里的边，重复写同一状态说明调用方逻辑出错。
-    pub fn transition(self, to: JobState) -> Result<JobState, EngineError> {
-        match (self, to) {
-            (JobState::Queued, JobState::Running)
-            | (JobState::Queued, JobState::Skipped)
-            | (JobState::Running, JobState::Paused)
-            | (JobState::Running, JobState::Unconfirmed)
-            | (JobState::Running, JobState::Done)
-            | (JobState::Running, JobState::Failed)
-            | (JobState::Paused, JobState::Queued)
-            | (JobState::Unconfirmed, JobState::Queued)
-            | (JobState::Failed, JobState::Queued)
-            | (JobState::Failed, JobState::Dead) => Ok(to),
+    /// `cause` 只在 `running → paused` 与 `paused → queued` 两条（对）边上给值；在别的边上
+    /// 带原因算非法转移，因为那说明调用方把自己认为的因写到了不相干的边上。
+    pub fn transition(
+        self,
+        to: JobState,
+        cause: Option<TransitionCause>,
+    ) -> Result<JobState, EngineError> {
+        match (self, to, cause) {
+            (JobState::Queued, JobState::Running, None)
+            | (JobState::Queued, JobState::Skipped, None)
+            | (JobState::Running, JobState::Unconfirmed, None)
+            | (JobState::Running, JobState::Done, None)
+            | (JobState::Running, JobState::Failed, None)
+            | (JobState::Unconfirmed, JobState::Queued, None)
+            | (JobState::Failed, JobState::Queued, None)
+            | (JobState::Failed, JobState::Dead, None) => Ok(to),
+            (JobState::Running, JobState::Paused, Some(TransitionCause::Pause(_))) => Ok(to),
+            // 两条 paused → queued 边：写入答案后恢复。
+            (JobState::Paused, JobState::Queued, Some(TransitionCause::AnswerWritten)) => Ok(to),
+            // 人工解除，不带新答案。
+            (JobState::Paused, JobState::Queued, Some(TransitionCause::ManualRelease)) => Ok(to),
             _ => Err(EngineError::IllegalTransition { from: self, to }),
         }
     }
 
-    /// 矩阵查询，不产生错误：判断一条边是否合法。
+    /// 矩阵查询，不产生错误：判断这对 (from, to) 是否在 10 条边里。
+    ///
+    /// 它只回答 pair 层面。`paused → queued` 还要求一个 `TransitionCause`，单看 pair 不够。
     pub fn can_transition_to(self, to: JobState) -> bool {
         Self::LEGAL_EDGES.contains(&(self, to))
     }

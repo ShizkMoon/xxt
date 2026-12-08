@@ -24,6 +24,10 @@ pub fn find_orphans(running: &[JobRecord], owned: &[i64]) -> Vec<i64> {
 /// 扫一个账号的 running 行，把孤儿置回 queued，返回处理的行数。
 ///
 /// `owned` 是本进程此刻持有一跳的 job；`brush start` 传自己的池，`brush resume` 传空表。
+///
+/// 只改 `state`，不碰 `attempts`：复位是「这一跳没发生过」的修复，不是失败，连续复位多少次
+/// `attempts` 都保持原值。加 attempts 的路径只有 `CheckpointStore::fail`（running → failed），
+/// 达 5 进 dead 的判据因此不会因为进程崩了又起而提前触发。
 pub fn recover_orphans(
     store: &dyn CheckpointStore,
     profile_id: i64,

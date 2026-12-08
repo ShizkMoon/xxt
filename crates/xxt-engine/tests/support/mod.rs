@@ -10,7 +10,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use xxt_engine::{
-    CheckpointStore, Clock, EngineError, Event, EventSink, JobRecord, JobState, PausedReason,
+    CheckpointStore, Clock, EngineError, Event, EventSink, JobKind, JobRecord, JobState,
+    TransitionCause,
 };
 
 /// 虚拟时钟：`sleep_until` 把当前时刻推到 deadline，并把每次调用记下来供断言。
@@ -143,14 +144,14 @@ impl CheckpointStore for MemStore {
         &self,
         job_id: i64,
         to: JobState,
-        paused_reason: Option<PausedReason>,
+        cause: Option<TransitionCause>,
     ) -> Result<(), EngineError> {
         let mut state = self.state.lock().unwrap();
         let from = {
             let row = state.get_mut(job_id)?;
             let from = row.record.state;
-            row.record.state = from.transition(to)?;
-            row.record.paused_reason = paused_reason;
+            row.record.state = from.transition(to, cause)?;
+            row.record.paused_reason = cause.and_then(|cause| cause.paused_reason());
             from
         };
         state.transitions.push((job_id, from, to));
@@ -178,7 +179,7 @@ impl CheckpointStore for MemStore {
         let (from, attempts) = {
             let row = state.get_mut(job_id)?;
             let from = row.record.state;
-            row.record.state = from.transition(JobState::Failed)?;
+            row.record.state = from.transition(JobState::Failed, None)?;
             row.record.attempts += 1;
             row.last_error = Some(message.to_string());
             (from, row.record.attempts)
@@ -246,14 +247,27 @@ impl EventSink for RecordingSink {
     }
 }
 
-/// 造一行任务点。
+/// 造一行任务点。默认是视频，要 quiz 的测试自己改 `kind`。
 pub fn job(id: i64) -> JobRecord {
     JobRecord {
         id,
+        course_id: "course-1".to_string(),
+        course_name: "高等数学".to_string(),
+        knowledge_id: format!("knowledge-{id}"),
+        jobid: format!("jobid-{id}"),
+        kind: JobKind::Video,
         state: JobState::Queued,
         paused_reason: None,
         checkpoint_secs: 0,
         attempts: 0,
+    }
+}
+
+/// 造一行 quiz 任务点。
+pub fn quiz_job(id: i64) -> JobRecord {
+    JobRecord {
+        kind: JobKind::Quiz,
+        ..job(id)
     }
 }
 

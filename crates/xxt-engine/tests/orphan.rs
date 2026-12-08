@@ -74,3 +74,33 @@ fn reset_orphans_leaves_rows_that_are_not_running_alone() {
     assert_eq!(store.get(1).state, JobState::Queued);
     assert_eq!(store.get(3).state, JobState::Paused, "非 running 的行不动");
 }
+
+/// 复位是「这一跳没发生过」的修复，不是失败：连崩 10 次、连复位 10 次，attempts 还是原值。
+#[test]
+fn recovery_never_bumps_attempts() {
+    let mut row = job_in(1, JobState::Running);
+    row.attempts = 2;
+    let store = MemStore::new_for_profile(&[row], 7);
+
+    for round in 1..=10 {
+        assert_eq!(recover_orphans(&store, 7, &[]).unwrap(), 1, "第 {round} 次");
+        assert_eq!(store.get(1).state, JobState::Queued);
+        assert_eq!(
+            store.get(1).attempts,
+            2,
+            "第 {round} 次复位后 attempts 仍为原值"
+        );
+        // 模拟下一次崩溃：行又在 running 上躺着。
+        store.transition(1, JobState::Running, None).unwrap();
+    }
+
+    assert_eq!(store.resets().len(), 10);
+    assert_eq!(store.get(1).attempts, 2);
+    assert!(
+        store
+            .transitions()
+            .iter()
+            .all(|(_, to, _)| *to != JobState::Failed),
+        "崩溃与复位都不走 failed，attempts 只由 fail 加"
+    );
+}

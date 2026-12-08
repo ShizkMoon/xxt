@@ -16,7 +16,7 @@ use crate::event::Event;
 use crate::job::{JobRecord, JobState, PausedReason};
 use crate::pacing::{SECONDS_MAX, SECONDS_MIN};
 use crate::port::{CheckpointStore, EventSink};
-use crate::state::after_failure;
+use crate::state::{after_failure, TransitionCause};
 
 /// 账号内并发默认值（D10，出处 Samueli924 config jobs=2 一侧的保守起点）。
 pub const DEFAULT_CONCURRENCY: usize = 2;
@@ -108,6 +108,12 @@ pub enum HopOutcome {
     /// 命中 captcha / risk / manual / window。前两者是账号级暂停：池把同账号在飞的 job
     /// 一并暂停并停下（roadmap M4 交付物 6）；后两者只停这一个 job。
     Paused(PausedReason),
+    /// 命中 quiz 任务点，`AnswerSource` 没有预载答案（architecture.md §9.2）。
+    ///
+    /// 池把它当单个 job 的暂停：落 `paused(manual)`，发 `Paused` 事件，然后继续认领下一个
+    /// job。等答案不是失败也不是账号级结论，`RunOutcome` 因此还是 `Drained`；输出 question-set
+    /// 与 exit 9 是调用方（B7）的事。
+    NeedsAnswer,
     /// Transport 类错误，`message` 落 `jobs.last_error`。
     Failed { message: String },
 }
@@ -153,8 +159,9 @@ impl<'a> Pool<'a> {
 
     /// 跑完所有 queued 的 job，直到它们各自离开 running。
     ///
-    /// 返回值区分两种停下：`RunOutcome::Drained` 是全部落定，`AccountPaused` 是 captcha/risk
-    /// 把账号停了、剩下 queued 的行等人工 resume（调用方据此回 exit=3，D8）。
+    /// 返回值区分两种停下：`RunOutcome::Drained` 是全部落定（含 paused：等外部答案、窗口外、
+    /// 人工暂停都算落定），`AccountPaused` 是 captcha/risk 把账号停了、剩下 queued 的行等人工
+    /// resume（调用方据此回 exit=3，D8）。一个 quiz job 等答案不改账号级结论。
     ///
     /// 输入行必须是 queued：崩溃残留的 running 行先由 `crate::orphan::recover_orphans`
     /// 置回 queued 再进来（§5.4 第 2 条）。`sample` 每次需要新间隔时调用一次，`hop`
@@ -281,6 +288,10 @@ impl<'a> Pool<'a> {
                         return Ok(RunOutcome::AccountPaused(reason));
                     }
                 }
+                HopOutcome::NeedsAnswer => {
+                    // 只停当前 job：槽位直接空出来，下一轮循环认领下一个 queued 行。
+                    self.pause(&mut jobs[index], PausedReason::Manual)?;
+                }
                 HopOutcome::Failed { message } => {
                     let attempts = self.store.fail(id, &message)?;
                     jobs[index].attempts = attempts;
@@ -304,8 +315,11 @@ impl<'a> Pool<'a> {
 
     /// Running → Paused：一条事务写状态与原因，再广播事件。
     fn pause(&self, job: &mut JobRecord, reason: PausedReason) -> Result<(), EngineError> {
-        self.store
-            .transition(job.id, JobState::Paused, Some(reason))?;
+        self.store.transition(
+            job.id,
+            JobState::Paused,
+            Some(TransitionCause::Pause(reason)),
+        )?;
         job.state = JobState::Paused;
         job.paused_reason = Some(reason);
         self.sink.publish(Event::Paused {

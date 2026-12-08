@@ -4,9 +4,10 @@ mod support;
 
 use std::time::Duration;
 
-use support::{cycler, job, FakeClock, HopLog, MemStore, RecordingSink};
+use support::{cycler, job, quiz_job, FakeClock, HopLog, MemStore, RecordingSink};
 use xxt_engine::{
-    hop_wait, EngineError, Event, HopOutcome, JobState, PausedReason, Pool, PoolConfig, RunOutcome,
+    hop_wait, EngineError, Event, HopOutcome, JobKind, JobState, PausedReason, Pool, PoolConfig,
+    RunOutcome,
 };
 
 #[test]
@@ -329,6 +330,74 @@ fn window_pause_stops_only_that_job() {
             Event::Passed { job_id: 2 },
         ]
     );
+}
+
+/// quiz 任务点没有预载答案：只停这一个 job，同账号另一个 job 继续跑到 done。
+#[test]
+fn quiz_needing_an_answer_stops_only_that_job() {
+    let mut jobs = vec![quiz_job(1), job(2)];
+    let clock = FakeClock::new();
+    let store = MemStore::new(&jobs);
+    let sink = RecordingSink::new();
+    let pool = Pool::new(PoolConfig::new(2), &clock, &store, &sink);
+
+    let mut log = HopLog::default();
+    let mut samples = cycler(&[0.5]);
+    let mut hop = |row: &xxt_engine::JobRecord| {
+        log.record(row.id);
+        if row.kind == JobKind::Quiz {
+            Ok(HopOutcome::NeedsAnswer)
+        } else {
+            Ok(HopOutcome::Passed)
+        }
+    };
+
+    assert_eq!(
+        pool.run(&mut jobs, &mut samples, &mut hop).unwrap(),
+        RunOutcome::Drained,
+        "一个 job 等答案，其它 job 继续跑完"
+    );
+
+    assert_eq!(store.get(1).state, JobState::Paused);
+    assert_eq!(store.get(1).paused_reason, Some(PausedReason::Manual));
+    assert_eq!(
+        store.get(2).state,
+        JobState::Done,
+        "同账号另一个 job 跑到 done"
+    );
+    assert_eq!(log.counts[&1], 1, "等答案的 job 不再被认领");
+    assert_eq!(
+        sink.events(),
+        vec![
+            Event::Paused {
+                job_id: 1,
+                reason: PausedReason::Manual
+            },
+            Event::Passed { job_id: 2 },
+        ]
+    );
+}
+
+/// 等答案不是账号级结论：RunOutcome 仍是 Drained，退出码 9 由调用方按 job 状态决定。
+#[test]
+fn quiz_needing_an_answer_leaves_the_run_outcome_drained() {
+    let mut jobs = vec![quiz_job(1)];
+    let clock = FakeClock::new();
+    let store = MemStore::new(&jobs);
+    let sink = RecordingSink::new();
+    let pool = Pool::new(PoolConfig::default(), &clock, &store, &sink);
+
+    let mut samples = cycler(&[0.5]);
+    let mut hop = |_: &xxt_engine::JobRecord| Ok(HopOutcome::NeedsAnswer);
+
+    let outcome = pool.run(&mut jobs, &mut samples, &mut hop).unwrap();
+
+    assert_eq!(outcome, RunOutcome::Drained, "quiz 暂停不改账号级结论");
+    assert_eq!(store.get(1).state, JobState::Paused);
+    assert_eq!(store.get(1).paused_reason, Some(PausedReason::Manual));
+    assert_eq!(store.get(1).attempts, 0, "等答案不记失败");
+    assert_eq!(jobs[0].state, JobState::Paused, "调用方从入参行看到停点");
+    assert_eq!(jobs[0].attempts, 0);
 }
 
 #[test]

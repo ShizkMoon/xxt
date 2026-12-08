@@ -7,6 +7,9 @@
 //!
 //! 已落地：状态与事件（`state`、`event`）、端口契约（`port`）、跳间隔与并发（`pacing`、
 //! `pool`）、孤儿恢复（`orphan`）。执行器（`brush` 的 8 态推进）随 M4 落地。
+//!
+//! 依赖只有 `thiserror`（错误）与 `serde`（`JobRecord` 的结构化形状）：
+//! serde 是为了 `JobRecord` 能在 checkpoint 与事件里走同一份结构，不引入任何 IO。
 
 pub mod error;
 pub mod event;
@@ -19,8 +22,8 @@ pub mod state;
 
 pub use error::EngineError;
 pub use event::Event;
-pub use job::{JobRecord, JobState, PausedReason};
+pub use job::{JobKind, JobRecord, JobState, PausedReason};
 pub use orphan::{find_orphans, recover_orphans};
 pub use pool::{hop_wait, Clock, HopOutcome, Pool, PoolConfig, RunOutcome, SystemClock};
-pub use port::{Answer, AnswerQuery, AnswerSource, CheckpointStore, EventSink};
-pub use state::{after_failure, MAX_ATTEMPTS};
+pub use port::{Answer, AnswerQuery, AnswerSource, CheckpointStore, EventSink, QueryOption};
+pub use state::{after_failure, TransitionCause, MAX_ATTEMPTS};

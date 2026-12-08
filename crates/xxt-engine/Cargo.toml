@@ -8,3 +8,8 @@ description = "刷课与作业执行引擎：8 态状态机、pacing、worker �
 
 [dependencies]
 thiserror.workspace = true
+# `JobRecord` 的 serde 形状：字段名与 `jobs` 列同名，B7 的 checkpoint 映射不另写一套键。
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
