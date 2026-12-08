@@ -1,99 +1,150 @@
-//! 错误分类到退出码的唯一映射（D8，architecture.md §7）。
+//! 错误分类到退出码的唯一映射（architecture.md §11，D55）。
 //!
-//! 七类错误 + SIGINT。`main` 只在边界调用一次 `code()`；任何函数自己 `exit()` 都算重复。
+//! 十二个码，十三个 `error.type`：`Usage` 与 `InputInvalid` 同为码 2。`ExitCode::spec` 是
+//! 唯一一张 (type, 码) 表，`code()` 与 `error_type()` 都从它取，新增一类只改一处。
+//!
+//! `main` 只在边界调用一次 `of()`；任何函数自己 `exit()` 都算重复。
 
 use anyhow::Error;
 use xxt_proto::error::ProtoError;
 
 use crate::app::probe::ProbeHalt;
+use crate::contract::error::{ErrorBody, ErrorEnvelope, ErrorType};
+use crate::contract::{ContractError, SchemaVersion};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitCode {
     Ok,
-    /// 网络/端点改版/写结果不确定，都是「这次没成，但环境没坏」。
+    /// 网络、5xx、超时、内部错误。读请求已退避重试，写请求不重放。
     Transport,
-    /// 未登录或登录被拒。
+    /// 参数不合法、缺必填旗标、未知子命令。
+    Usage,
+    /// answer-set / captcha-answer / artifact 校验失败。
+    InputInvalid,
+    /// 3xx 到登录页，登录态失效。
     Auth,
-    /// 9010 人机验证。
+    /// 端点改版，字段缺失或形状变化。
+    ParseDrift,
+    /// 写结果不确定：落 pending，不重放。
+    WriteUncertain,
+    /// 课程名或作业序号命中多条。
+    AmbiguousTarget,
+    /// 多项部分失败：stdout 仍是完整对象，stderr 给清单。
+    PartialResult,
+    /// 平台侧挑战页，等人交答案。
     Captcha,
-    /// 风控标记。
-    Risk,
-    /// 上报到位但复查未通过。
-    Unconfirmed,
-    /// Ctrl+C：checkpoint 已落盘。
+    /// 刷课 quiz 需要外部答案。
+    WaitingExternalAnswer,
+    /// 9010 命中且端点退避未到期。
+    RiskControl,
+    /// SIGINT / Ctrl+C：checkpoint 落盘后退出。
     Interrupted,
 }
 
 impl ExitCode {
-    pub fn code(self) -> u8 {
+    /// 全部变体，测试按它核对「十二个码、十三个 type」。
+    pub const ALL: [ExitCode; 13] = [
+        ExitCode::Ok,
+        ExitCode::Transport,
+        ExitCode::Usage,
+        ExitCode::InputInvalid,
+        ExitCode::Auth,
+        ExitCode::ParseDrift,
+        ExitCode::WriteUncertain,
+        ExitCode::AmbiguousTarget,
+        ExitCode::PartialResult,
+        ExitCode::Captcha,
+        ExitCode::WaitingExternalAnswer,
+        ExitCode::RiskControl,
+        ExitCode::Interrupted,
+    ];
+
+    /// (error.type, 退出码)。§11 的表逐行落地，只有这一处写死数值。
+    fn spec(self) -> (ErrorType, u8) {
         match self {
-            ExitCode::Ok => 0,
-            ExitCode::Transport => 1,
-            ExitCode::Auth => 2,
-            ExitCode::Captcha => 3,
-            ExitCode::Risk => 4,
-            ExitCode::Unconfirmed => 5,
-            ExitCode::Interrupted => 130,
+            ExitCode::Ok => (ErrorType::Ok, 0),
+            ExitCode::Transport => (ErrorType::Transport, 1),
+            ExitCode::Usage => (ErrorType::Usage, 2),
+            ExitCode::InputInvalid => (ErrorType::InputInvalid, 2),
+            ExitCode::Auth => (ErrorType::Auth, 3),
+            ExitCode::ParseDrift => (ErrorType::ParseDrift, 4),
+            ExitCode::WriteUncertain => (ErrorType::WriteUncertain, 5),
+            ExitCode::AmbiguousTarget => (ErrorType::AmbiguousTarget, 6),
+            ExitCode::PartialResult => (ErrorType::PartialResult, 7),
+            ExitCode::Captcha => (ErrorType::Captcha, 8),
+            ExitCode::WaitingExternalAnswer => (ErrorType::WaitingExternalAnswer, 9),
+            ExitCode::RiskControl => (ErrorType::RiskControl, 10),
+            ExitCode::Interrupted => (ErrorType::Interrupted, 130),
         }
     }
 
-    /// 错误信封里的 `type`：与错误类同名，脚本按它分流。
-    pub fn error_type(error: &Error) -> &'static str {
-        // ProbeHalt 与退出码 3 同语义：信封 type 标 Captcha，脚本按 type 分流所见一致。
-        if error.downcast_ref::<ProbeHalt>().is_some() {
-            return "Captcha";
-        }
-        match error.downcast_ref::<ProtoError>() {
-            Some(ProtoError::Transport(_)) => "Transport",
-            Some(ProtoError::Auth | ProtoError::LoginRejected(_)) => "Auth",
-            Some(ProtoError::Captcha) => "Captcha",
-            Some(ProtoError::Risk(_)) => "Risk",
-            Some(ProtoError::ParseDrift { .. }) => "ParseDrift",
-            Some(ProtoError::UncertainWrite(_)) => "UncertainWrite",
-            Some(ProtoError::Unconfirmed) => "Unconfirmed",
-            None => "Internal",
-        }
+    pub fn error_type(self) -> ErrorType {
+        self.spec().0
     }
 
+    pub fn code(self) -> u8 {
+        self.spec().1
+    }
+
+    /// 一次 `anyhow` 链只看最外层能认出的那一类：本 crate 的 `ContractError` 优先，
+    /// 其次是探针停跑，最后是协议层八类；都不认得就按一般失败（Transport, 1）。
     pub fn of(error: &Error) -> Self {
-        // 探针停跑是根 package 自己的错误类型（写侧非 200 或响应含 9010），不在 ProtoError
-        // 七类里。roadmap §3 与 D27 都把它定为退出码 3，不与 Transport 合并。
+        if let Some(contract) = error.downcast_ref::<ContractError>() {
+            return ExitCode::from(contract.error_type);
+        }
+        // 探针停跑是根 package 自己的错误类型（写侧非 200 或响应含 9010）。A3 把验证码
+        // 端点化之后改这一支；在那之前它与 `ProtoError::Captcha` 同归码 8。
         if error.downcast_ref::<ProbeHalt>().is_some() {
             return ExitCode::Captcha;
         }
         match error.downcast_ref::<ProtoError>() {
+            Some(ProtoError::Transport(_)) => ExitCode::Transport,
             Some(ProtoError::Auth | ProtoError::LoginRejected(_)) => ExitCode::Auth,
             Some(ProtoError::Captcha) => ExitCode::Captcha,
-            Some(ProtoError::Risk(_)) => ExitCode::Risk,
-            Some(ProtoError::Unconfirmed) => ExitCode::Unconfirmed,
-            // Transport / ParseDrift / UncertainWrite 与任何未分类错误都按「一般失败」退出。
-            _ => ExitCode::Transport,
+            Some(ProtoError::Risk(_)) => ExitCode::RiskControl,
+            Some(ProtoError::ParseDrift { .. }) => ExitCode::ParseDrift,
+            // `Unconfirmed` 不再单独占一个码：它属于写侧的不确定，按 WriteUncertain 走。
+            Some(ProtoError::UncertainWrite(_) | ProtoError::Unconfirmed) => ExitCode::WriteUncertain,
+            None => ExitCode::Transport,
         }
     }
 }
 
-/// `{"ok":false,"error":{"type":…,"message":…}}`。`message` 用 Display：Auth 恰好是「未登录」。
-///
-/// 用带字段顺序的结构体而不是 `json!` 宏：`json!` 的 Object 是不保序的 map，
-/// 输出会变成按字母排的 `{"error":…,"ok":…}`，与文档里的样子对不上。
-pub fn envelope(error: &Error) -> ErrorEnvelope<'_> {
-    ErrorEnvelope {
-        ok: false,
-        error: ErrorBody {
-            r#type: ExitCode::error_type(error),
-            message: format!("{error:#}"),
-        },
+/// `error.type` 到退出码的翻译。与 `spec` 互为逆映射，`tests/exit_codes.rs` 逐值断言。
+impl From<ErrorType> for ExitCode {
+    fn from(error_type: ErrorType) -> Self {
+        match error_type {
+            ErrorType::Ok => ExitCode::Ok,
+            ErrorType::Transport => ExitCode::Transport,
+            ErrorType::Usage => ExitCode::Usage,
+            ErrorType::InputInvalid => ExitCode::InputInvalid,
+            ErrorType::Auth => ExitCode::Auth,
+            ErrorType::ParseDrift => ExitCode::ParseDrift,
+            ErrorType::WriteUncertain => ExitCode::WriteUncertain,
+            ErrorType::AmbiguousTarget => ExitCode::AmbiguousTarget,
+            ErrorType::PartialResult => ExitCode::PartialResult,
+            ErrorType::Captcha => ExitCode::Captcha,
+            ErrorType::WaitingExternalAnswer => ExitCode::WaitingExternalAnswer,
+            ErrorType::RiskControl => ExitCode::RiskControl,
+            ErrorType::Interrupted => ExitCode::Interrupted,
+        }
     }
 }
 
-#[derive(Debug, serde::Serialize)]
-pub struct ErrorEnvelope<'a> {
-    pub ok: bool,
-    pub error: ErrorBody<'a>,
-}
-
-#[derive(Debug, serde::Serialize)]
-pub struct ErrorBody<'a> {
-    pub r#type: &'a str,
-    pub message: String,
+/// 失败信封：五个必填字段（`schema_version`、`ok`、`error.type`、`error.code`、`error.message`），
+/// `error.hint` 只在有下一步时出现。
+pub fn envelope(error: &Error) -> ErrorEnvelope {
+    let exit = ExitCode::of(error);
+    ErrorEnvelope {
+        schema_version: SchemaVersion::Error,
+        ok: false,
+        error: ErrorBody {
+            r#type: exit.error_type(),
+            code: exit.code(),
+            message: format!("{error:#}"),
+            hint: error
+                .downcast_ref::<ContractError>()
+                .and_then(|contract| contract.hint.clone()),
+        },
+    }
 }

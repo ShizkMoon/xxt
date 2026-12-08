@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "xxt.captcha-result/v1",
+  "title": "xxt.captcha-result/v1",
+  "description": "验证码提交的回执（architecture.md §10.1）。写请求从不自动重放，调用方要重新 submit。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "challenge_id",
+    "endpoint",
+    "verified",
+    "notes",
+    "hint"
+  ],
+  "properties": {
+    "schema_version": { "const": "xxt.captcha-result/v1" },
+    "challenge_id": { "type": "string", "minLength": 1 },
+    "endpoint": { "type": "string", "minLength": 1 },
+    "verified": { "type": "boolean" },
+    "notes": { "type": "array", "items": { "type": "string" } },
+    "hint": { "type": ["string", "null"] }
+  }
+}

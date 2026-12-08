@@ -73,3 +73,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+# schema 契约测试：schema 文件与手写类型对同一份 golden 结论一致（architecture.md §15.1）。
+# 关掉默认 feature：`tls-aws-lc-rs` 在 Windows 上要 cmake + nasm，测试不读远端 `$ref`。
+jsonschema = { version = "0.65", default-features = false }

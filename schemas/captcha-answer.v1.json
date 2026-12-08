@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "xxt.captcha-answer/v1",
+  "title": "xxt.captcha-answer/v1",
+  "description": "人（或外部 Agent）交回验证码文本（architecture.md §10.1）。challenge_id 必须与挑战一致。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "challenge_id", "text"],
+  "properties": {
+    "schema_version": { "const": "xxt.captcha-answer/v1" },
+    "challenge_id": { "type": "string", "minLength": 1 },
+    "text": { "type": "string", "minLength": 1, "maxLength": 8, "pattern": "\\S" }
+  }
+}

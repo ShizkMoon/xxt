@@ -1,0 +1,8 @@
+{
+  "schema_version": "xxt.captcha-result/v1",
+  "challenge_id": "4f6c1a8e2b9d4c70a3e5f8172c6b9d04",
+  "endpoint": "visit/stucoursemiddle",
+  "verified": true,
+  "notes": ["读请求请重试", "写请求不自动重放，请重新 submit"],
+  "hint": null
+}

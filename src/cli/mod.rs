@@ -6,6 +6,7 @@
 pub mod account;
 pub mod brush;
 pub mod exit;
+pub mod output;
 pub mod read;
 
 use std::path::{Path, PathBuf};

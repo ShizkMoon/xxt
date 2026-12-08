@@ -1,0 +1,33 @@
+{
+  "schema_version": "xxt.write-preview/v1",
+  "target": {
+    "kind": "homework",
+    "course_id": "23456789",
+    "course_name": "高等数学（二）",
+    "clazz_id": "1122334",
+    "work_id": "4556677",
+    "exam_id": null,
+    "job_id": null,
+    "index": 3,
+    "title": "第三章 习题"
+  },
+  "mode": "dry_run",
+  "questions": [
+    {
+      "qid": "406450980",
+      "number": 1,
+      "kind": "单选题",
+      "type": "choice",
+      "planned": { "answer406450980": "B" },
+      "warnings": []
+    }
+  ],
+  "uploads": [],
+  "validation": { "valid": true, "issues": [] },
+  "warnings": [],
+  "will_write": {
+    "endpoint_path": "/mooc-ans/work/addStudentWorkNew",
+    "field_count": 1,
+    "mode": "submit"
+  }
+}

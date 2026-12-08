@@ -1,0 +1,215 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "xxt.answer-set/v1",
+  "title": "xxt.answer-set/v1",
+  "description": "Agent 交给 xxt 的答案包（architecture.md §7）。target 必须与当前 question-set 逐字段相等，否则退出码 2。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "target", "answers"],
+  "properties": {
+    "schema_version": { "const": "xxt.answer-set/v1" },
+    "target": { "$ref": "#/$defs/target" },
+    "answers": { "type": "array", "items": { "$ref": "#/$defs/answer" } }
+  },
+  "$defs": {
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "course_id",
+        "course_name",
+        "clazz_id",
+        "work_id",
+        "exam_id",
+        "job_id",
+        "index",
+        "title"
+      ],
+      "properties": {
+        "kind": { "enum": ["homework", "exam", "study_quiz"] },
+        "course_id": { "type": "string", "minLength": 1 },
+        "course_name": { "type": "string" },
+        "clazz_id": { "type": "string", "minLength": 1 },
+        "work_id": { "type": ["string", "null"] },
+        "exam_id": { "type": ["string", "null"] },
+        "job_id": { "type": ["string", "null"] },
+        "index": { "type": ["integer", "null"] },
+        "title": { "type": "string" }
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "path", "filename", "mime", "sha256"],
+      "properties": {
+        "kind": { "enum": ["image", "file"] },
+        "path": { "type": "string", "pattern": "^(/|[A-Za-z]:[\\\\/])" },
+        "filename": { "type": ["string", "null"] },
+        "mime": { "type": ["string", "null"] },
+        "sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "blank": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["index", "text"],
+      "properties": {
+        "index": { "type": "integer", "minimum": 1 },
+        "text": { "type": "string" }
+      }
+    },
+    "answer": {
+      "oneOf": [
+        { "$ref": "#/$defs/choice" },
+        { "$ref": "#/$defs/multi_choice" },
+        { "$ref": "#/$defs/judge" },
+        { "$ref": "#/$defs/fill_blank" },
+        { "$ref": "#/$defs/text" },
+        { "$ref": "#/$defs/composite" }
+      ]
+    },
+    "choice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "qid", "choices"],
+      "properties": {
+        "type": { "const": "choice" },
+        "qid": { "type": "string", "minLength": 1 },
+        "choices": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "multi_choice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "qid", "choices"],
+      "properties": {
+        "type": { "const": "multi_choice" },
+        "qid": { "type": "string", "minLength": 1 },
+        "choices": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "judge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "qid", "value"],
+      "properties": {
+        "type": { "const": "judge" },
+        "qid": { "type": "string", "minLength": 1 },
+        "value": { "type": "boolean" }
+      }
+    },
+    "fill_blank": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "qid", "blanks"],
+      "properties": {
+        "type": { "const": "fill_blank" },
+        "qid": { "type": "string", "minLength": 1 },
+        "blanks": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/blank" } }
+      }
+    },
+    "text": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "qid", "text", "artifacts"],
+      "properties": {
+        "type": { "const": "text" },
+        "qid": { "type": "string", "minLength": 1 },
+        "text": { "type": "string" },
+        "artifacts": { "type": "array", "items": { "$ref": "#/$defs/artifact" } }
+      }
+    },
+    "composite": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "qid", "children"],
+      "properties": {
+        "type": { "const": "composite" },
+        "qid": { "type": "string", "minLength": 1 },
+        "children": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/child_answer" } }
+      }
+    },
+    "child_answer": {
+      "oneOf": [
+        { "$ref": "#/$defs/child_choice" },
+        { "$ref": "#/$defs/child_multi_choice" },
+        { "$ref": "#/$defs/child_judge" },
+        { "$ref": "#/$defs/child_fill_blank" },
+        { "$ref": "#/$defs/child_text" }
+      ]
+    },
+    "child_choice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "choices"],
+      "description": "组合题子答案用 id 而不是 qid，与 question-set 的 children[].id 一致。",
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": { "const": "choice" },
+        "choices": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "child_multi_choice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "choices"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": { "const": "multi_choice" },
+        "choices": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "child_judge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "value"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": { "const": "judge" },
+        "value": { "type": "boolean" }
+      }
+    },
+    "child_fill_blank": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "blanks"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": { "const": "fill_blank" },
+        "blanks": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/blank" } }
+      }
+    },
+    "child_text": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "text", "artifacts"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": { "const": "text" },
+        "text": { "type": "string" },
+        "artifacts": { "type": "array", "items": { "$ref": "#/$defs/artifact" } }
+      }
+    }
+  }
+}

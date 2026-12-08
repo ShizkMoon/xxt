@@ -6,9 +6,12 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 
 use crate::app::{account as account_app, App};
+use crate::cli::output::emit;
 use crate::cli::Cli;
 use crate::config::Paths;
+use crate::contract::{OperationData, OperationResult, SchemaVersion};
 use crate::doctor;
+use xxt_proto::session::Profile;
 
 pub async fn login(cli: &Cli, phone: &str, password_stdin: bool) -> Result<()> {
     if !password_stdin {
@@ -38,17 +41,40 @@ pub async fn whoami(cli: &Cli) -> Result<()> {
     let app = App::open(paths()?, cli.replay().map(Path::to_path_buf))?;
     let profile = account_app::whoami(&app).await?;
     if cli.json {
-        print_json(&serde_json::json!({
-            "name": profile.name,
-            "school": profile.school,
-            "uid": profile.uid,
-        }))?;
+        emit(&whoami_result(&profile))?;
     } else {
         println!("姓名  {}", profile.name.as_deref().unwrap_or("?"));
         println!("学校  {}", profile.school.as_deref().unwrap_or("?"));
         println!("uid   {}", profile.uid);
     }
     Ok(())
+}
+
+/// `whoami --json` 的载荷：`xxt.operation-result/v1`，`data.kind` 为 `account.profile`。
+///
+/// 键集固定为 `kind`、`name`、`school`、`uid`；不出 token、cookie 与带 query 的完整地址。
+/// 公开是为了让测试拿同一份构造去核信封形状，不必造一个已登录的会话。
+pub fn whoami_result(profile: &Profile) -> OperationResult {
+    let data = OperationData::new("account.profile")
+        .with("name", nullable(&profile.name))
+        .with("school", nullable(&profile.school))
+        .with("uid", serde_json::Value::String(profile.uid.clone()));
+    OperationResult {
+        schema_version: SchemaVersion::OperationResult,
+        ok: true,
+        action: "account.whoami".to_owned(),
+        data: Some(data),
+        count: None,
+        notes: Vec::new(),
+    }
+}
+
+fn nullable(value: &Option<String>) -> serde_json::Value {
+    value
+        .as_ref()
+        .map_or(serde_json::Value::Null, |text| {
+            serde_json::Value::String(text.clone())
+        })
 }
 
 pub async fn doctor_command(cli: &Cli, online: bool) -> Result<()> {
