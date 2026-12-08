@@ -7,6 +7,10 @@
 //! 路径口径：`temp_root()` 是进程默认根（`XXT_TMP` 覆盖），`Temp::at(root)` 把根钉到任意
 //! 目录。四个子目录 getter 因此是方法而不是自由函数：根必须可注入，否则并行跑的测试会共用
 //! 同一个系统临时目录，`XXT_TMP` 的覆盖语义也没法在原地断言。
+//!
+//! 内容寻址的口径是「一份字节一条路径」：路径里的 sha256 由字节算出，扩展名只由首次物化
+//! 时的 mime 决定。同一份字节第二次以别的 mime 物化，返回的是首次那条路径，盘上不会多出
+//! 第二份拷贝，否则 manifest 里同一内容会出现两个 `path`。
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -27,11 +31,23 @@ const STAGING: &str = "staging";
 const SUBDIRS: [&str; 4] = [ASSETS, CAPTCHA, PROBE, STAGING];
 
 /// 进程默认临时根：`XXT_TMP` 优先，否则 `<系统临时目录>/xxt`。
+///
+/// 只有绝对路径的 `XXT_TMP` 生效。相对路径（含空串）按未设置处理：`rel` 拼出来的根会让
+/// `create_dir_all` 落进 CWD，与「工作区零写入」冲突，也让 [`MaterializedAsset::path`]
+/// 承诺的绝对路径不成立。回落到系统临时目录并留一条 warn，因为静默改口径更难查。
 pub fn temp_root() -> PathBuf {
-    match std::env::var_os(TMP_ENV) {
-        Some(dir) => PathBuf::from(dir).join(ROOT_NAME),
-        None => std::env::temp_dir().join(ROOT_NAME),
+    if let Some(dir) = std::env::var_os(TMP_ENV) {
+        let dir = PathBuf::from(dir);
+        if dir.is_absolute() {
+            return dir.join(ROOT_NAME);
+        }
+        tracing::warn!(
+            env = TMP_ENV,
+            value = %dir.display(),
+            "XXT_TMP 不是绝对路径，按未设置处理"
+        );
     }
+    std::env::temp_dir().join(ROOT_NAME)
 }
 
 /// 一次物化的结果。`path` 是绝对路径，`sha256` 是小写 64 位 hex，`bytes` 是字节数。
@@ -95,16 +111,26 @@ impl Temp {
 
     /// 内容寻址物化：`<assets>/<sha256>.<ext>`。
     ///
-    /// 同一份字节第二次调用返回同一路径且不重写（mtime 不变）。`mime` 只用来定扩展名，
-    /// 归一化后原样放进返回值，空串按 `None` 处理。
+    /// 同一份字节永远只有一条路径：先查盘上已有的 `<sha256>.<ext>`，命中就复用，不重写
+    /// （mtime 不变）。`mime` 只决定首次物化的扩展名，归一化后原样放进返回值，空串按
+    /// `None` 处理；因此后续用别的 mime 物化同一份字节时，返回的 `mime` 是本次调用的口径，
+    /// `path` 仍是首次那条，两者可以不同。这是「一份字节一条路径」的代价，写进 manifest 的
+    /// 是 `path`。
+    ///
+    /// 复用前核对长度与字节：`<sha256>.<ext>` 被外部截断或等长污染时 `exists()` 仍为真，
+    /// 只信文件名等于把坏文件留到读取时才炸。核对不过的陈旧副本直接删掉再重写。
     pub fn materialize(&self, bytes: &[u8], mime: Option<&str>) -> Result<MaterializedAsset> {
         let dir = self.assets_dir()?;
         let mime = mime.map(normalize_mime).filter(|mime| !mime.is_empty());
         let sha256 = hex_sha256(bytes);
-        let path = dir.join(format!("{sha256}.{}", extension_for(mime.as_deref())));
-        if !path.exists() {
-            write_atomic(&path, bytes)?;
-        }
+        let path = match existing_asset(&dir, &sha256, bytes)? {
+            Some(path) => path,
+            None => {
+                let path = dir.join(format!("{sha256}.{}", extension_for(mime.as_deref())));
+                write_atomic(&path, bytes)?;
+                path
+            }
+        };
         Ok(MaterializedAsset {
             path,
             sha256,
@@ -136,6 +162,7 @@ impl Temp {
     /// 按 mtime 扫四个白名单子目录，删掉 `older_than` 之前的文件。`dry_run` 只报告不删。
     ///
     /// 子目录（`staging/<sha256>/`）在文件删空后一并删掉；四个根目录本身保留，权限不动。
+    /// 顶层四项先 `symlink_metadata`：`assets/` 被换成指向别处的符号链接时跳过，理由见下。
     pub fn clean(&self, older_than: Duration, dry_run: bool) -> Result<CleanReport> {
         let cutoff = SystemTime::now()
             .checked_sub(older_than)
@@ -146,7 +173,22 @@ impl Temp {
             dry_run,
         };
         for name in SUBDIRS {
-            self.sweep(&self.root.join(name), cutoff, &mut report)?;
+            let dir = self.root.join(name);
+            match std::fs::symlink_metadata(&dir) {
+                // 不跟随链接：`read_dir` 会照常进到目标目录里，把不属于临时根、也不受 0700
+                // 保护的旧文件按我们的规则删掉。条目级用 `entry.metadata()` 本来就不跟随，
+                // 缺口只在顶层这四项。
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    tracing::warn!(path = %dir.display(), "clean 跳过符号链接子目录");
+                    continue;
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| format!("读元数据失败：{}", dir.display()))
+                }
+            }
+            self.sweep(&dir, cutoff, &mut report)?;
         }
         Ok(report)
     }
@@ -200,6 +242,81 @@ impl Temp {
         }
         Ok(())
     }
+}
+
+/// 同一份字节只有一条路径的实现：找 `<assets>/<sha256>.<ext>`，命中且内容一致就复用它。
+///
+/// 命中要求长度与字节都一致。只比长度会让等长污染蒙混过关，只比存在性会把截断的文件当
+/// 好文件交出去。同一个 sha 的多条副本（旧版本按 mime 各写一份留下的）只保留第一条可用的，
+/// 其余删掉，盘上不会同时存在两棵指向同一内容的路径。
+fn existing_asset(dir: &Path, sha256: &str, bytes: &[u8]) -> Result<Option<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("读 assets 目录失败：{}", dir.display()))
+        }
+    };
+    let mut candidates = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("读目录项失败：{}", dir.display()))?;
+        let name = entry.file_name();
+        let Some((stem, _)) = name.to_str().and_then(complete_asset_name) else {
+            continue;
+        };
+        if !stem.eq_ignore_ascii_case(sha256) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("读元数据失败：{}", path.display()))
+            }
+        };
+        // 只碰普通文件：符号链接与同名目录既不能复用也不该在这里删。
+        if meta.file_type().is_file() {
+            candidates.push(path);
+        }
+    }
+
+    let mut keep = None;
+    for path in candidates {
+        if keep.is_none() && has_exact_bytes(&path, bytes)? {
+            keep = Some(path);
+            continue;
+        }
+        std::fs::remove_file(&path)
+            .with_context(|| format!("删陈旧 asset 失败：{}", path.display()))?;
+    }
+    Ok(keep)
+}
+
+/// 复用前的核对：长度先筛，长度相同再比字节（字节相等蕴含 sha256 相等，省掉一次编码）。
+fn has_exact_bytes(path: &Path, bytes: &[u8]) -> Result<bool> {
+    let meta =
+        std::fs::metadata(path).with_context(|| format!("读元数据失败：{}", path.display()))?;
+    if meta.len() != bytes.len() as u64 {
+        return Ok(false);
+    }
+    let existing =
+        std::fs::read(path).with_context(|| format!("读 asset 失败：{}", path.display()))?;
+    Ok(existing == bytes)
+}
+
+/// `<64 位小写 hex>.<png|mp3|pdf|bin>` 的形态判定。`<sha>.bin.tmp.<pid>` 这类半成品
+/// 扩展名不是四条之一，因此不会被当成可复用的完整文件。
+fn complete_asset_name(name: &str) -> Option<(&str, &str)> {
+    let (stem, ext) = name.split_once('.')?;
+    let is_hex64 = stem.len() == 64
+        && stem
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if !is_hex64 || !matches!(ext, "png" | "mp3" | "pdf" | "bin") {
+        return None;
+    }
+    Some((stem, ext))
 }
 
 /// 建目录并复核权限。已存在的 0777 也要压回 0700：只在新建成时设权限等于把上一次的松权限

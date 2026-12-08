@@ -1,7 +1,7 @@
 //! A2 验收：临时根、内容寻址物化、权限、原子写与清理。
 //!
 //! 每条断言对应 ticket 的一条验收标准；测试各自建根，不共用系统临时目录，
-//! 唯一读 `XXT_TMP` 的是根口径的两条（同一把锁串行，避免并行测试互相看到对方的覆盖）。
+//! 唯一读 `XXT_TMP` 的是根口径的三条（同一把锁串行，避免并行测试互相看到对方的覆盖）。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -93,13 +93,148 @@ fn same_bytes_materialize_to_one_path_without_rewrite() {
     let temp = scratch.temp();
 
     let first = temp.materialize(PNG, Some("image/png")).expect("首次物化");
-    let before = mtime(&first.path);
+    // 把 mtime 推到一小时前：第二次若真重写，mtime 会被刷到现在。直接比较两次物化后的
+    // mtime 证明不了什么，同一次时钟 tick 内（粗粒度 1 到 4ms）即使重写也可能相等。
+    let now = SystemTime::now();
+    let stale = now - Duration::from_secs(3600);
+    set_mtime(&first.path, stale);
     let second = temp.materialize(PNG, Some("image/png")).expect("再次物化");
 
     assert_eq!(first.path, second.path, "同一份字节只有一条路径");
     assert_eq!(first.sha256, second.sha256);
-    assert_eq!(mtime(&second.path), before, "复用已有文件，不重写");
+    // 允许文件系统把 stale 截断到自己的时间粒度，所以用一小时做阈值而不是相等。
+    assert!(
+        mtime(&second.path) + Duration::from_secs(1800) < now,
+        "复用不得刷新 mtime：{:?}",
+        mtime(&second.path)
+    );
     assert_eq!(fs::read(&second.path).expect("读回字节"), PNG);
+}
+
+#[test]
+fn same_bytes_across_mimes_keep_one_path() {
+    let scratch = Scratch::new("cross-mime");
+    let temp = scratch.temp();
+
+    let png = temp.materialize(PNG, Some("image/png")).expect("首次物化");
+    let now = SystemTime::now();
+    set_mtime(&png.path, now - Duration::from_secs(3600));
+
+    for mime in [None, Some("audio/mpeg"), Some("application/octet-stream")] {
+        let again = temp.materialize(PNG, mime).expect("换 mime 再物化");
+        assert_eq!(
+            again.path, png.path,
+            "同一份字节跨 mime 只允许一条路径：{mime:?}"
+        );
+        assert_eq!(again.sha256, png.sha256);
+        assert_eq!(
+            again.mime.as_deref(),
+            mime,
+            "返回值里的 mime 是本次调用的口径"
+        );
+    }
+
+    let assets = temp.assets_dir().expect("建 assets");
+    let names: Vec<String> = fs::read_dir(&assets)
+        .expect("读 assets")
+        .map(|entry| {
+            entry
+                .expect("目录项可读")
+                .file_name()
+                .to_str()
+                .expect("文件名是 ASCII")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(names.len(), 1, "盘上只能有一份拷贝，实际 {names:?}");
+    assert!(
+        mtime(&png.path) + Duration::from_secs(1800) < SystemTime::now(),
+        "跨 mime 复用得走已存在的文件，不得重写"
+    );
+    temp.verify(&png.path, &png.sha256)
+        .expect("复用后仍然可校验");
+}
+
+/// 盘上已有的 `<sha256>.<ext>` 被截断或等长污染时，复用前必须发现并重写。
+#[test]
+fn corrupt_existing_asset_is_rewritten_before_reuse() {
+    let scratch = Scratch::new("stale-reuse");
+    let temp = scratch.temp();
+    let asset = temp.materialize(PNG, Some("image/png")).expect("首次物化");
+
+    // 长度不同：只比 exists() 会当成命中。
+    fs::write(&asset.path, b"truncated").expect("截断已有文件");
+    let again = temp
+        .materialize(PNG, Some("image/png"))
+        .expect("截断后重新物化");
+    assert_eq!(again.path, asset.path);
+    assert_eq!(
+        fs::read(&again.path).expect("读回字节"),
+        PNG,
+        "截断后必须重写"
+    );
+    temp.verify(&again.path, &again.sha256)
+        .expect("重写后可校验");
+
+    // 长度相同、内容不同：只比长度会放过这一种。
+    let mut polluted = PNG.to_vec();
+    let last = polluted.len() - 1;
+    polluted[last] ^= 0xff;
+    fs::write(&asset.path, &polluted).expect("等长污染已有文件");
+    let again = temp
+        .materialize(PNG, Some("image/png"))
+        .expect("污染后重新物化");
+    assert_eq!(again.path, asset.path);
+    assert_eq!(
+        fs::read(&again.path).expect("读回字节"),
+        PNG,
+        "等长污染也必须重写"
+    );
+    temp.verify(&again.path, &again.sha256)
+        .expect("重写后可校验");
+}
+
+/// sha2 官方向量（FIPS 180-2 / NIST CAVP）：换成任何别的摘要都能被这组常量抓住。
+#[test]
+fn sha256_matches_official_vectors() {
+    let scratch = Scratch::new("vectors");
+    let temp = scratch.temp();
+
+    for (bytes, expected) in [
+        (
+            b"".as_slice(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        ),
+        (
+            b"abc".as_slice(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        ),
+        (
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".as_slice(),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        ),
+        (
+            b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+                .as_slice(),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+        ),
+    ] {
+        let asset = temp.materialize(bytes, None).expect("物化");
+        assert_eq!(
+            asset.sha256,
+            expected,
+            "{} 字节输入的 sha256",
+            bytes.len()
+        );
+    }
+
+    // 一百万个 'a'：官方长消息向量。
+    let million = vec![b'a'; 1_000_000];
+    let asset = temp.materialize(&million, None).expect("物化");
+    assert_eq!(
+        asset.sha256,
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    );
 }
 
 #[test]
@@ -202,13 +337,43 @@ fn xxt_tmp_env_overrides_root() {
     assert!(assets.is_dir(), "首次使用时把子目录建出来");
 }
 
+/// 相对或空的 `XXT_TMP` 会让 `create_dir_all` 落进 CWD，与「工作区零写入」冲突。
+#[test]
+fn relative_or_empty_xxt_tmp_is_ignored() {
+    let _guard = env_guard();
+    let previous = std::env::var_os(temp::TMP_ENV);
+
+    std::env::set_var(temp::TMP_ENV, "relative-tmp");
+    let relative = temp::temp_root();
+    std::env::set_var(temp::TMP_ENV, "");
+    let empty = temp::temp_root();
+    std::env::set_var(temp::TMP_ENV, "relative-tmp/xxt/assets");
+    let nested = temp::temp_root();
+    match previous {
+        Some(value) => std::env::set_var(temp::TMP_ENV, value),
+        None => std::env::remove_var(temp::TMP_ENV),
+    }
+
+    let system = std::env::temp_dir().join("xxt");
+    assert_eq!(relative, system, "相对路径按未设置处理，不落到 CWD");
+    assert_eq!(empty, system, "空值按未设置处理");
+    assert_eq!(nested, system, "带分隔符的相对路径也不接受");
+    assert!(relative.is_absolute(), "根永远是绝对路径");
+}
+
 #[test]
 fn root_follows_harness_xxt_tmp() {
     let _guard = env_guard();
     let Some(dir) = std::env::var_os(temp::TMP_ENV) else {
         return;
     };
-    let expected = PathBuf::from(dir).join("xxt");
+    // 相对值的口径在 relative_or_empty_xxt_tmp_is_ignored 里单独断言，这里跟随它。
+    let dir = PathBuf::from(dir);
+    let expected = if dir.is_absolute() {
+        dir.join("xxt")
+    } else {
+        std::env::temp_dir().join("xxt")
+    };
     assert_eq!(temp::temp_root(), expected);
     assert_eq!(Temp::new().root(), expected);
     assert_eq!(Temp::default().root(), expected);
@@ -272,7 +437,8 @@ fn unknown_mime_falls_back_to_bin_and_still_verifies() {
     }
 }
 
-/// 让子进程在被 kill 时正处在物化过程中：`kill` 之后目录里只允许完整文件或半截 tmp。
+/// 让子进程在被 kill 时正处在物化与 staging 写入过程中：`kill` 之后两个目录里只允许
+/// 完整文件或 `<名字>.tmp.<pid>`，不允许出现半截的最终名。
 const CRASH_ENV: &str = "XXT_A2_CRASH_ROOT";
 
 #[test]
@@ -284,6 +450,7 @@ fn kill_mid_materialize_leaves_only_tmp_or_complete() {
     let scratch = Scratch::new("kill");
     let root = scratch.root();
     let assets = root.join("assets");
+    let staging = root.join("staging");
 
     let mut child = std::process::Command::new(std::env::current_exe().expect("测试二进制路径"))
         .args([
@@ -298,8 +465,11 @@ fn kill_mid_materialize_leaves_only_tmp_or_complete() {
         .expect("拉起自身作为写者");
 
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !has_complete(&assets) {
-        assert!(Instant::now() < deadline, "写者 20s 内没有写出完整文件");
+    while !has_complete(&assets) || !has_staging_orphan(&staging) {
+        assert!(
+            Instant::now() < deadline,
+            "写者 20s 内没有同时写出完整 asset 与 staging 副本"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
     child.kill().expect("kill 写者");
@@ -320,6 +490,59 @@ fn kill_mid_materialize_leaves_only_tmp_or_complete() {
             );
         }
     }
+
+    // staging 孤儿：kill 落在 `<staging>/<sha>/payload.bin` 的写入与 rename 之间时，
+    // 留下的只能是 tmp 残片；rename 之后则是内容与目录名对得上的完整副本。
+    for entry in fs::read_dir(&staging).expect("staging 目录存在") {
+        let entry = entry.expect("目录项可读");
+        let dir_name = entry
+            .file_name()
+            .to_str()
+            .expect("文件名是 ASCII")
+            .to_owned();
+        assert!(
+            is_hex64(&dir_name),
+            "staging 下只允许 <sha256>/ 子目录，实际 {dir_name}"
+        );
+        for inner in fs::read_dir(entry.path()).expect("staging 子目录可读") {
+            let inner = inner.expect("目录项可读");
+            let name = inner
+                .file_name()
+                .to_str()
+                .expect("文件名是 ASCII")
+                .to_owned();
+            if name == "payload.bin" {
+                temp.verify(&inner.path(), &dir_name)
+                    .expect("staging 里的完整副本必须对得上目录名");
+            } else {
+                let pid = name
+                    .strip_prefix("payload.bin.tmp.")
+                    .and_then(|pid| pid.parse::<u32>().ok());
+                assert!(
+                    pid.is_some(),
+                    "staging 里只允许 payload.bin 或 payload.bin.tmp.<pid>，实际 {name}"
+                );
+            }
+        }
+    }
+
+    // gc 底座必须能把孤儿收走：20ms 后 cutoff 一定晚于残留文件的 mtime，粗时钟粒度也不打紧。
+    std::thread::sleep(Duration::from_millis(20));
+    let report = temp
+        .clean(Duration::ZERO, false)
+        .expect("清掉 kill 留下的残片");
+    assert!(
+        report.removed.iter().any(|path| path.starts_with(&staging)),
+        "staging 孤儿要在清理清单里：{:?}",
+        report.removed
+    );
+    assert!(
+        fs::read_dir(&staging)
+            .expect("staging 目录还在")
+            .next()
+            .is_none(),
+        "清理后 staging 不留条目"
+    );
 }
 
 fn has_complete(dir: &Path) -> bool {
@@ -331,16 +554,45 @@ fn has_complete(dir: &Path) -> bool {
         .any(|entry| entry.file_name().to_str().is_some_and(is_complete))
 }
 
+/// staging 里已经出现一个带内容的 `<sha256>/` 子目录。
+fn has_staging_orphan(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries
+        .filter_map(|entry| entry.ok())
+        .any(|entry| fs::read_dir(entry.path()).is_ok_and(|mut inner| inner.next().is_some()))
+}
+
 fn crash_child(root: PathBuf) -> ! {
     let temp = Temp::at(root);
     let mut nth: u64 = 0;
+    let mut staged: Option<PathBuf> = None;
     loop {
         let mut bytes = vec![0x5au8; 4 * 1024 * 1024];
         bytes[..8].copy_from_slice(&nth.to_le_bytes());
         // 每次字节不同，所以每次都是新路径，写操作持续发生。
-        let _ = temp.materialize(&bytes, Some("application/octet-stream"));
+        let Ok(asset) = temp.materialize(&bytes, Some("application/octet-stream")) else {
+            std::process::exit(2);
+        };
+        // staging 里只留一份：上一份在写新的之前删掉，否则跑到被杀时已经是几百 MB。
+        if let Some(previous) = staged.take() {
+            let _ = fs::remove_dir_all(previous);
+        }
+        staged = Some(stage_once(&temp, &asset.sha256, &bytes));
         nth += 1;
     }
+}
+
+/// 复刻 staging 的写入口径：`<staging>/<sha>/payload.bin` 先写 `.tmp.<pid>` 再 rename。
+/// 被 kill 时盘上只可能是 tmp 残片或完整文件，这正是父进程要断言的两种形态。
+fn stage_once(temp: &Temp, sha256: &str, bytes: &[u8]) -> PathBuf {
+    let dir = temp.staging_dir().expect("建 staging").join(sha256);
+    fs::create_dir_all(&dir).expect("建 staging 子目录");
+    let tmp = dir.join(format!("payload.bin.tmp.{}", std::process::id()));
+    fs::write(&tmp, bytes).expect("写 staging 临时文件");
+    fs::rename(&tmp, dir.join("payload.bin")).expect("rename 到最终名");
+    dir
 }
 
 #[test]
@@ -405,4 +657,59 @@ fn clean_on_missing_root_creates_nothing() {
     assert!(report.removed.is_empty());
     assert_eq!(report.bytes, 0);
     assert!(!temp.root().exists(), "clean 不负责建目录");
+}
+
+/// 顶层四项被换成符号链接时，`read_dir` 会跟进目标目录并删掉其中的旧文件。
+/// Windows 建目录链接需要开发者模式或管理员，建不出来就跳过。
+#[test]
+fn clean_skips_symlinked_subdir() {
+    let scratch = Scratch::new("clean-symlink");
+    let temp = scratch.temp();
+
+    let outside = scratch.path.join("outside");
+    fs::create_dir_all(&outside).expect("建符号链接目标目录");
+    let victim = outside.join("keep.txt");
+    fs::write(&victim, b"bytes").expect("写目标文件");
+    set_mtime(&victim, SystemTime::now() - Duration::from_secs(2 * 3600));
+
+    let assets = temp.assets_dir().expect("建 assets");
+    fs::remove_dir(&assets).expect("assets 是空的，可以换成链接");
+    if !link_dir(&outside, &assets) {
+        eprintln!("当前账户建不了目录符号链接，跳过");
+        return;
+    }
+
+    let report = temp
+        .clean(Duration::from_secs(3600), false)
+        .expect("遇到符号链接不报错");
+    assert!(
+        !report.removed.contains(&victim),
+        "不得跟随符号链接：{:?}",
+        report.removed
+    );
+    assert!(victim.exists(), "符号链接目标里的文件必须还在");
+    assert!(
+        fs::symlink_metadata(&assets)
+            .expect("链接还在")
+            .file_type()
+            .is_symlink(),
+        "clean 不动顶层子目录本身"
+    );
+}
+
+/// 建目录符号链接；建不出来（Windows 无权限）返回 false。
+fn link_dir(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(target, link).is_ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        false
+    }
 }
