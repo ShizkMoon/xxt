@@ -3,6 +3,7 @@
 - 日期：2026-12-08（修订 R3：Agent-first 契约重写）。状态：定稿。里程碑结论产出后修订对应章节，并在文末变更记录追加一行。
 - 上游：docs/design/decisions.md（D0..D66，权威）；docs/design/architecture.md（架构正本）；docs/input/REDESIGN-v1.md（下称草案，只读输入）；scout 全量勘察（路径见草案 §12）。
 - 冲突裁定顺序：decisions.md 高于本文，本文高于草案。
+- 施工图：docs/design/implementation-plan.md（ticket 拆分、wave 排期、文件所有权矩阵）。
 - 本文只回答三件事：先做哪个、做完怎么验、验不过退到哪。架构取舍归 architecture.md，理由归 decisions.md。
 
 ## 0. 里程碑总览

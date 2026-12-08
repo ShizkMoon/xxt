@@ -906,7 +906,7 @@ xxt 不发明答案格式。提交的是作答页 `#submitForm` 的原生字段�
 | 简答、论述、其它 | `answer{qid}` | 富文本 HTML |
 | 组合、听力 | `answer{qid}` | 原生 JSON 串 `[{"<子题uuid>":{"type":0,"answer":"A"}}]` |
 
-其余字段从页面透传，不手抄：`courseId`、`classId`、`knowledgeid`、`cpi`、`workRelationId`、`workAnswerId`、`jobid`、`standardEnc`、`enc_work`、`totalQuestionNum`、`answerwqbid`、`mooc2`、`randomOptions`、`workTimesEnc`。`answerwqbid` 是全部 qid 的尾随逗号串，页面 JS 在提交前填（`biz-dowork.html:1973`）。
+其余字段从页面透传，不手抄：`courseId`、`classId`、`knowledgeid`、`cpi`、`workRelationId`、`workAnswerId`、`jobid`、`standardEnc`、`enc_work`、`totalQuestionNum`、`answerwqbid`、`mooc2`、`randomOptions`、`workTimesEnc`。`answerwqbid` 是全部 qid 的尾随逗号串，页面 JS 在提交前填（`biz-dowork.html:1973`）。`workTimesEnc` 例外地不是常量：初值空串，只有 `/work/verify/code` 成功后才由响应的 `data.enc` 填入（`biz-final-quiz.html:248-250`），没走验证码就保持空串，不许提前生成或复用上一次的值。
 
 URL 后缀两套（`submit.py:30-35`）：
 
@@ -1095,7 +1095,7 @@ stateDiagram-v2
 xxt study answer <job-id> --input answers.json --json
 ```
 
-它校验 answer-set（§7），把答案写进进程内答案表，把 job 置回 `queued`，输出 `xxt.job-status/v1`，然后由 worker 重认领。这条命令不提交、不回查，所以输出不是 write-result。`study resume` 保留给不需要新答案的暂停（窗口、人工解除），不带 `--input`。两套词的分工写死：带答案的恢复只有 `study answer`，`study resume` 不接受答案文件。
+它校验 answer-set（§7），把答案写进进程内答案表，把 job 置回 `queued`，输出 `xxt.job-status/v1`，然后由 worker 重认领。这条命令不提交、不回查，所以输出不是 write-result。`study resume` 保留给不需要新答案的暂停（窗口、人工解除），不带 `--input`。两套词的分工写死：带答案的恢复只有 `study answer`，`study resume` 不接受答案文件。M3 没有常驻 worker，所以「写进进程内答案表」要到 M6 有 daemon 后才成立：无存活 worker 时 `study answer` 退出码 2、答案不落库，恢复走 `study start --answers`（实施计划 §11 第 2 条的默认值 (a)，票 B7 第 4 条）。
 
 ### 9.3 状态机与 checkpoint
 
@@ -1426,14 +1426,14 @@ xxtd 用单实例文件锁：路径固定为私有根下的 `state/xxtd.lock`，
 | `xxt homework list <课程> --json` | `xxt.operation-result/v1` | 作业列表 | 0/3/10 |
 | `xxt homework show <课程> <序号> --json` | `xxt.operation-result/v1` | 作业详情 | 0/3/10 |
 | `xxt homework info <课程> <序号> --json` | `xxt.operation-result/v1` | 剩余次数、时限等元信息 | 0/3/10 |
-| `xxt homework questions <课程> <序号> [--allow-partial] --json` | `xxt.question-set/v1` | 作答页 → 题目包，不下载字节 | 0/2/4/7/10 |
-| `xxt homework files <课程> <序号> --json` | `xxt.asset-manifest/v1` | 物化 asset 到 Temp | 0/7 |
-| `xxt homework submit <课程> <序号> --input answers.json --dry-run --json` | `xxt.write-preview/v1` | 校验加预览，不上传不提交 | 0/2 |
-| `xxt homework submit <课程> <序号> --input answers.json --yes [--allow-partial] --json` | `xxt.write-result/v1` | 上传、提交、回查 | 0/5/7/8/10 |
+| `xxt homework questions <课程> <序号> [--allow-partial] --json` | `xxt.question-set/v1` | 作答页 → 题目包，不下载字节 | 0/2/3/4/7/8/10 |
+| `xxt homework files <课程> <序号> --json` | `xxt.asset-manifest/v1` | 物化 asset 到 Temp | 0/3/7/8/10 |
+| `xxt homework submit <课程> <序号> --input answers.json --dry-run --json` | `xxt.write-preview/v1` | 校验加预览，不上传不提交 | 0/2/3/8/10 |
+| `xxt homework submit <课程> <序号> --input answers.json --yes [--allow-partial] --json` | `xxt.write-result/v1` | 上传、提交、回查 | 0/2/3/5/7/8/10 |
 | `xxt exam list <课程> --json` | `xxt.operation-result/v1` | 考试列表 | 0/3/10 |
-| `xxt exam questions <课程> <序号> --json` | `xxt.question-set/v1` | M7 起；协议未验证部分不承诺 | 0/2/4/10 |
-| `xxt exam files <课程> <序号> --json` | `xxt.asset-manifest/v1` | 同上 | 0/7 |
-| `xxt exam submit <课程> <序号> --input answers.json --dry-run\|--yes --json` | `xxt.write-preview/v1` 或 `xxt.write-result/v1` | M7 起；提交映射未验证 | 0/2/5/7/8 |
+| `xxt exam questions <课程> <序号> --json` | `xxt.question-set/v1` | M7 起；协议未验证部分不承诺 | 0/2/3/4/8/10 |
+| `xxt exam files <课程> <序号> --json` | `xxt.asset-manifest/v1` | 同上 | 0/3/7/8/10 |
+| `xxt exam submit <课程> <序号> --input answers.json --dry-run\|--yes --json` | `xxt.write-preview/v1` 或 `xxt.write-result/v1` | M7 起；提交映射未验证 | 0/2/3/5/7/8/10 |
 | `xxt exam assist <课程> <序号> --json` | `xxt.operation-result/v1` | 浏览器内点选辅助，不提交（D14） | 0/2 |
 | `xxt study plan [--course <课程>] --json` | `xxt.job-status/v1` | 只列任务点与策略，不跑 | 0/4 |
 | `xxt study start <课程> [--answers answers.json] [--concurrency <n>] --json` | `xxt.job-status/v1` 或 `xxt.question-set/v1` | 建 job 并启动；无预载答案遇 quiz 暂停 | 0/8/9/10 |
