@@ -25,5 +25,5 @@ pub use material::Material;
 pub use notice::{Notice, NoticePage};
 pub use pan::{PanItem, PanListing};
 pub use progress::Progress;
-pub use question::{Attachment, OptionItem, Question, Response};
+pub use question::{kind_name, Attachment, OptionItem, Question, Response};
 pub use schedule::{Curriculum, Lesson, Occurrence, Schedule, SectionTime};

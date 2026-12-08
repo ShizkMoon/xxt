@@ -7,6 +7,7 @@ expression: dowork_digest(&parsed)
   "assets": [
     {
       "child_id": null,
+      "filename": "../sample.mp3",
       "id": "a1",
       "option_key": null,
       "qid": "99",
@@ -29,13 +30,13 @@ expression: dowork_digest(&parsed)
         {
           "answer_type": "0",
           "id": "11111111-1111-4111-8111-111111111111",
-          "kind": "",
+          "kind": "单选题",
           "number": 1,
           "options": [
             {
               "key": "A",
               "label": "A",
-              "text": "alpha next line"
+              "text": "alpha\n\nnext line"
             },
             {
               "key": "B",
@@ -46,12 +47,12 @@ expression: dowork_digest(&parsed)
           "response": {
             "type": "choice"
           },
-          "stem_head": "First & question? Nested title line"
+          "stem_head": "First & question?\n\nNested title line"
         },
         {
           "answer_type": "1",
           "id": "22222222-2222-4222-8222-222222222222",
-          "kind": "",
+          "kind": "多选题",
           "number": 2,
           "options": [
             {
@@ -78,7 +79,7 @@ expression: dowork_digest(&parsed)
       "response": {
         "type": "composite"
       },
-      "stem_head": "Listen to the recording, then answer the two questions below. [asset:a1]"
+      "stem_head": "Listen to the recording, then answer the two questions below.\n[asset:a1]"
     },
     {
       "answer_type": "0",

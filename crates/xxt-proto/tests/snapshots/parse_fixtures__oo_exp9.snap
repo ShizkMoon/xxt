@@ -7,6 +7,7 @@ expression: dowork_digest(&parsed)
   "assets": [
     {
       "child_id": null,
+      "filename": "实验9(1).pdf",
       "id": "a1",
       "option_key": null,
       "qid": "406450636",
@@ -18,6 +19,7 @@ expression: dowork_digest(&parsed)
     },
     {
       "child_id": null,
+      "filename": "实验9(2).pdf",
       "id": "a2",
       "option_key": null,
       "qid": "406450638",
@@ -44,7 +46,7 @@ expression: dowork_digest(&parsed)
       "response": {
         "type": "text"
       },
-      "stem_head": "[asset:a1] //提交内容：拍一张清晰可见的包含[屏幕]和[你手指操作电脑键盘]的照片,屏幕内容为游戏运行的界面."
+      "stem_head": "[asset:a1]\n\n//提交内容：拍一张清晰可见的包含[屏幕]和[你手指操作电脑键盘]的照片,屏幕内容为游戏运行的界面."
     },
     {
       "answer_type": "8",
@@ -57,7 +59,7 @@ expression: dowork_digest(&parsed)
       "response": {
         "type": "text"
       },
-      "stem_head": "[asset:a2] // 提交两张清晰可见的照片 1. `PlayerInputActions` 中 `Move`、`StepUp` 的绑定配置完的界面照片 "
+      "stem_head": "[asset:a2]\n\n// 提交两张清晰可见的照片\n\n1. `PlayerInputActions` 中 `Move`、`StepUp` 的绑定配置完的界面照"
     },
     {
       "answer_type": "8",
@@ -70,7 +72,7 @@ expression: dowork_digest(&parsed)
       "response": {
         "type": "text"
       },
-      "stem_head": "//本题提交的是[手写答案]的清晰照片,要求内容清晰可辨, 每小题5分。 1. 旧系统中，`Input.GetKey()` 和 `Input.GetKeyDow"
+      "stem_head": "//本题提交的是[手写答案]的清晰照片,要求内容清晰可辨, 每小题5分。\n\n1. 旧系统中，`Input.GetKey()` 和 `Input.GetKeyDo"
     }
   ],
   "title": "实验9",

@@ -2,10 +2,12 @@
 //!
 //! 选项有三套 DOM：`div.answerBg`（当前作答页）、`ul.mark_letter > li`（老页与组合题
 //! 子题）、`div.answer`（组合题子题）。三套都输出同一个形状：`key` 是提交值
-//! （`span.num_option` 的 `data`），`label` 是页面显示的字母，两者可以不同。
+//! （`span.num_option` / `span.num_option_dx` 的 `data`），`label` 是页面显示的字母，
+//! 两者可以不同。
 //!
 //! 题干与选项里的图片、音频、附件换成 `[asset:aN]`，出处进 `DoworkPage::assets`；
-//! 填空位置写成 `【n】`。调用方拿到的正文是纯文本，不必回读 HTML。
+//! 填空位置写成 `【n】`；块级标签的换行保留（段落之间 `\n\n`，`<br>` 是 `\n`）。
+//! 调用方拿到的正文是纯文本，不必回读 HTML。
 
 use std::collections::HashMap;
 
@@ -17,7 +19,8 @@ use super::{
 use crate::endpoints;
 use crate::error::ProtoError;
 use crate::model::{
-    AssetRef, AssetRole, AssetSource, Attachment, DoworkPage, OptionItem, Question, Response,
+    kind_name, AssetRef, AssetRole, AssetSource, Attachment, DoworkPage, OptionItem, Question,
+    Response,
 };
 
 pub fn parse_dowork(html: &str) -> Result<DoworkPage, ProtoError> {
@@ -101,6 +104,7 @@ impl Media {
         scope: Scope<'_>,
         kind: AssetKind,
         source: AssetSource,
+        filename: Option<String>,
     ) -> String {
         self.count += 1;
         let id = format!("a{}", self.count);
@@ -121,6 +125,7 @@ impl Media {
             role,
             option_key,
             source,
+            filename,
         });
         format!("[asset:{id}]")
     }
@@ -142,20 +147,14 @@ fn question(
         .select(&selector("h3.mark_name"))
         .next()
         .ok_or_else(|| ProtoError::drift(endpoints::DOWORK.id, format!("题目 {qid} 没有题干")))?;
-    // 属性名在 HTML 解析后统一小写，所以查 `typename`；题干里的 span.colorShallow 作兜底。
-    let kind = node
-        .value()
-        .attr("typename")
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            first_text(node, "span.colorShallow")
-                .map(|text| text.trim_matches(['(', ')', '（', '）']).trim().to_owned())
-                .filter(|text| !text.is_empty())
-        })
-        .unwrap_or_default();
-    let answer_type = answer_types.get(&qid).cloned().unwrap_or_default();
+    // 属性名在 HTML 解析后统一小写，所以查 `typename`。
+    let answer_type = answer_types.get(&qid).cloned().ok_or_else(|| {
+        ProtoError::drift(
+            endpoints::DOWORK.id,
+            format!("题目 {qid} 没有 answertype 隐藏域"),
+        )
+    })?;
+    let kind = kind_label(node, &answer_type);
     let composite = answer_type == "19";
     let owner = Owner {
         qid: &qid,
@@ -171,14 +170,21 @@ fn question(
         Vec::new()
     };
 
-    let (mut stem, blanks) = normalized(h3, owner, Scope::Stem, media);
-    let (options, option_rows) = options(node, composite, owner, media);
-    // 题干外的媒体（朗读音频、附件入口）没有正文位置，占位接到题干末尾，
-    // 保证 assets 与占位一一对应。
-    let tail = block_assets(node, Some(h3), &option_rows, composite, owner, media);
+    // 选项行先切出来：媒体按文档序编号，编号前要先知道它属于哪个选项。
+    let rows = option_rows(node, composite);
+    let plan = plan_media(node, &rows, composite, owner, media);
+
+    let (mut stem, blanks) = normalized(h3, &plan, owner, Scope::Stem, media);
+    let options: Vec<OptionItem> = rows
+        .iter()
+        .map(|row| row_option(row, &plan, owner, media))
+        .collect();
+    // 题干外的媒体（朗读音频、附件入口）没有正文位置，占位接到题干末尾；
+    // 编号已经按文档序取过，这里只负责让占位落在正文里。
+    let tail = tail_placeholders(&plan, node, Some(h3), &rows);
     if !tail.is_empty() {
-        if !stem.is_empty() && !stem.ends_with(' ') {
-            stem.push(' ');
+        if !stem.is_empty() && !stem.ends_with('\n') {
+            stem.push('\n');
         }
         stem.push_str(&tail);
     }
@@ -193,6 +199,7 @@ fn question(
     if let Response::FillBlank { blanks: slots } = &mut response {
         *slots = (blanks > 0).then_some(blanks);
     }
+    require_options(&response, &options, &qid)?;
 
     Ok(Question {
         number,
@@ -233,26 +240,32 @@ fn child_question(
     let answer_type = node
         .value()
         .attr("qtype")
-        .unwrap_or_default()
-        .trim()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ProtoError::drift(
+                endpoints::DOWORK.id,
+                format!("组合题 {parent_qid} 的子题 {item_id} 没有 qtype"),
+            )
+        })?
         .to_owned();
-    let kind = node
-        .value()
-        .attr("typename")
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
+    let kind = kind_label(node, &answer_type);
 
     let title = node.select(&selector("div.reader_answer_tit")).next();
+    let rows = option_rows(node, false);
+    let plan = plan_media(node, &rows, false, owner, media);
     let (mut stem, blanks) = match title {
-        Some(title) => normalized(title, owner, Scope::Stem, media),
+        Some(title) => normalized(title, &plan, owner, Scope::Stem, media),
         None => (String::new(), 0),
     };
-    let (options, option_rows) = options(node, false, owner, media);
-    let tail = block_assets(node, title, &option_rows, false, owner, media);
+    let options: Vec<OptionItem> = rows
+        .iter()
+        .map(|row| row_option(row, &plan, owner, media))
+        .collect();
+    let tail = tail_placeholders(&plan, node, title, &rows);
     if !tail.is_empty() {
-        if !stem.is_empty() && !stem.ends_with(' ') {
-            stem.push(' ');
+        if !stem.is_empty() && !stem.ends_with('\n') {
+            stem.push('\n');
         }
         stem.push_str(&tail);
     }
@@ -262,6 +275,7 @@ fn child_question(
     if let Response::FillBlank { blanks: slots } = &mut response {
         *slots = (blanks > 0).then_some(blanks);
     }
+    require_options(&response, &options, &item_id)?;
 
     // 子题的 children 不展开：页面上没出现过嵌套组合题，遇到时宁可空数组也不猜。
     Ok(Question {
@@ -289,23 +303,42 @@ fn answer_type_hidden_inputs(doc: &Html) -> HashMap<String, String> {
         .collect()
 }
 
-/// 选项两套布局。返回选项与它们的行元素：行元素决定「哪些媒体已经被正文收下」。
-fn options<'a>(
-    node: ElementRef<'a>,
-    composite: bool,
-    owner: Owner<'_>,
-    media: &mut Media,
-) -> (Vec<OptionItem>, Vec<ElementRef<'a>>) {
+/// 一行选项：`element` 决定媒体归属，`key`/`label` 是提交值与显示字母，
+/// `body` 是正文所在子树（`div.answer_p`，没有就是整行）。
+struct OptionRow<'a> {
+    element: ElementRef<'a>,
+    key: String,
+    label: String,
+    body: ElementRef<'a>,
+    /// `ul.mark_letter > li`：字母在行首文本里，正文要按 `A. ` 切开。
+    lettered: bool,
+}
+
+/// 选项两套布局。返回行元素：它们既产出选项，也决定「哪些媒体已经被正文收下」。
+///
+/// 字母节点的类名有两套：单选/判断是 `num_option`，多选是 `num_option_dx`
+/// （`biz-dowork.html:1687`），两套都要认。
+fn option_rows<'a>(node: ElementRef<'a>, composite: bool) -> Vec<OptionRow<'a>> {
     if let Some(ul) = node
         .select(&selector("ul.mark_letter"))
         .find(|ul| !(composite && inside_child(*ul, node)))
     {
-        let rows: Vec<ElementRef<'a>> = ul.select(&selector("li")).collect();
-        let items = rows
-            .iter()
-            .map(|li| lettered_option(*li, owner, media))
+        return ul
+            .select(&selector("li"))
+            .map(|li| {
+                let label = split_option_letter(&text(li))
+                    .0
+                    .map(|letter| letter.to_string())
+                    .unwrap_or_default();
+                OptionRow {
+                    element: li,
+                    key: label.clone(),
+                    label,
+                    body: li,
+                    lettered: true,
+                }
+            })
             .collect();
-        return (items, rows);
     }
 
     let scoped = |css: &'static str| -> Vec<ElementRef<'a>> {
@@ -317,45 +350,54 @@ fn options<'a>(
     if rows.is_empty() {
         rows = scoped("div.answer");
     }
-    // 只有带 `span.num_option` 的行才是选项：组合题的容器 div 也叫 answer。
-    rows.retain(|row| row.select(&selector("span.num_option")).next().is_some());
-    let items = rows
-        .iter()
-        .map(|row| row_option(*row, owner, media))
-        .collect();
-    (items, rows)
+    let mut found = Vec::new();
+    for row in rows {
+        // 只有带字母节点的行才是选项：组合题的容器 div 也叫 answer。
+        let Some(span) = letter_span(row) else {
+            continue;
+        };
+        let label = option_letter(&text(span));
+        let key = span
+            .value()
+            .attr("data")
+            .map(str::trim)
+            .filter(|data| !data.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| label.clone());
+        let body = row.select(&selector("div.answer_p")).next().unwrap_or(row);
+        found.push(OptionRow {
+            element: row,
+            key,
+            label,
+            body,
+            lettered: false,
+        });
+    }
+    found
 }
 
-/// 当前作答页的一行：`span.num_option`（`data` 是 key，文本是 label）+
-/// `div.answer_p`（正文）。
-fn row_option(row: ElementRef<'_>, owner: Owner<'_>, media: &mut Media) -> OptionItem {
-    let number_span = row.select(&selector("span.num_option")).next();
-    let label = number_span
-        .map(|span| option_letter(&text(span)))
-        .unwrap_or_default();
-    let key = number_span
-        .and_then(|span| span.value().attr("data"))
-        .map(str::trim)
-        .filter(|data| !data.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| label.clone());
-    let body = row.select(&selector("div.answer_p")).next().unwrap_or(row);
-    let (text, _) = normalized(body, owner, Scope::Option(&key), media);
-    OptionItem { key, label, text }
+fn letter_span(row: ElementRef<'_>) -> Option<ElementRef<'_>> {
+    row.select(&selector("span.num_option, span.num_option_dx"))
+        .next()
 }
 
-/// `ul.mark_letter > li` 的一行：`A. 正文`。这一套没有 `data` 属性，key 就是字母。
-fn lettered_option(li: ElementRef<'_>, owner: Owner<'_>, media: &mut Media) -> OptionItem {
-    let label = split_option_letter(&text(li))
-        .0
-        .map(|letter| letter.to_string())
-        .unwrap_or_default();
-    let (body, _) = normalized(li, owner, Scope::Option(&label), media);
-    let (_, text) = split_option_letter(&body);
+/// 一行选项的正文：`span` 里的字母不进正文（`label` 已经单独给了）。
+fn row_option(
+    row: &OptionRow<'_>,
+    plan: &MediaPlan<'_>,
+    owner: Owner<'_>,
+    media: &mut Media,
+) -> OptionItem {
+    let (body, _) = normalized(row.body, plan, owner, Scope::Option(&row.key), media);
+    let text = if row.lettered {
+        split_option_letter(&body).1.to_owned()
+    } else {
+        body
+    };
     OptionItem {
-        key: label.clone(),
-        label,
-        text: text.to_owned(),
+        key: row.key.clone(),
+        label: row.label.clone(),
+        text,
     }
 }
 
@@ -367,58 +409,154 @@ fn option_letter(raw: &str) -> String {
         .to_owned()
 }
 
-/// 题干与选项之外的媒体在题块里的位置判定：在题干里、在选项行里，都不算块级。
-fn block_assets(
-    node: ElementRef<'_>,
-    stem: Option<ElementRef<'_>>,
-    option_rows: &[ElementRef<'_>],
+/// 本题媒体占位表：按文档序编号，正文渲染时按元素取回占位字符串。
+///
+/// 编号跟页面顺序走，不跟「先题干、再选项、最后尾巴」的渲染顺序走；
+/// 这样 `assets[]` 的 `aN` 就是页面里从上往下数的第 N 处媒体。
+struct MediaPlan<'a> {
+    items: Vec<(ElementRef<'a>, String)>,
+}
+
+impl<'a> MediaPlan<'a> {
+    fn placeholder(&self, element: ElementRef<'a>) -> Option<&str> {
+        self.items
+            .iter()
+            .find(|(planned, _)| std::ptr::eq(planned.value(), element.value()))
+            .map(|(_, placeholder)| placeholder.as_str())
+    }
+}
+
+fn plan_media<'a>(
+    node: ElementRef<'a>,
+    rows: &[OptionRow<'a>],
     composite: bool,
     owner: Owner<'_>,
     media: &mut Media,
-) -> String {
-    let mut tail = String::new();
+) -> MediaPlan<'a> {
+    let mut items = Vec::new();
     for element in node.descendent_elements() {
-        let Some((kind, source)) = media_source(&element) else {
-            continue;
-        };
         if composite && inside_child(element, node) {
             continue;
         }
-        if let Some(stem) = stem {
-            if within(element, node, |ancestor| ancestor == stem) {
-                continue;
-            }
-        }
-        if option_rows
+        let Some((kind, source, filename)) = media_source(&element) else {
+            continue;
+        };
+        let scope = match rows
             .iter()
-            .any(|row| within(element, node, |ancestor| ancestor == *row))
+            .find(|row| within(element, node, |ancestor| ancestor == row.element))
         {
+            Some(row) => Scope::Option(&row.key),
+            None => Scope::Stem,
+        };
+        let placeholder = media.push(owner, scope, kind, source, filename);
+        items.push((element, placeholder));
+    }
+    MediaPlan { items }
+}
+
+/// 题干与选项之外的媒体（朗读音频、附件入口）接在题干末尾。
+fn tail_placeholders(
+    plan: &MediaPlan<'_>,
+    node: ElementRef<'_>,
+    stem: Option<ElementRef<'_>>,
+    rows: &[OptionRow<'_>],
+) -> String {
+    let mut tail = String::new();
+    for (element, placeholder) in &plan.items {
+        let in_stem = stem.is_some_and(|stem| within(*element, node, |ancestor| ancestor == stem));
+        let in_row = rows
+            .iter()
+            .any(|row| within(*element, node, |ancestor| ancestor == row.element));
+        if in_stem || in_row {
             continue;
         }
         if !tail.is_empty() {
-            tail.push(' ');
+            tail.push('\n');
         }
-        tail.push_str(&media.push(owner, Scope::Stem, kind, source));
+        tail.push_str(placeholder);
     }
     tail
 }
 
-/// 正文规范化：文本节点原样收，块级标签补空格，空白最后折成一个；
+/// 题型名：页面 `typeName` 属性优先，其次题干里的 `span.colorShallow`，
+/// 最后从题型码反查。组合题子题只带 `qtype`，没有 `typeName`。
+fn kind_label(node: ElementRef<'_>, answer_type: &str) -> String {
+    node.value()
+        .attr("typename")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            first_text(node, "span.colorShallow")
+                .map(|text| text.trim_matches(['(', ')', '（', '）']).trim().to_owned())
+                .filter(|text| !text.is_empty())
+        })
+        .or_else(|| kind_name(answer_type).map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// 选择题一个选项都没解析到，说明模板变了。宁可报 drift，也不给调用方
+/// 一道 `response=choice` 但 `options=[]` 的题。
+fn require_options(
+    response: &Response,
+    options: &[OptionItem],
+    qid: &str,
+) -> Result<(), ProtoError> {
+    let needs_options = matches!(
+        response,
+        Response::Choice | Response::MultiChoice | Response::Judge
+    );
+    if needs_options && options.is_empty() {
+        return Err(ProtoError::drift(
+            endpoints::DOWORK.id,
+            format!("题目 {qid} 是选择题型但没有解析到选项"),
+        ));
+    }
+    Ok(())
+}
+
+/// 正文缓冲里的块边界。文本节点自带的换行是行内空白（要压成空格），
+/// 与块级换行不是一回事；NUL 不会出现在文本里（html5ever 会把它换成 U+FFFD），
+/// 所以用它做分隔符，最后再统一换成 `\n`。
+const BLOCK_BREAK: char = '\u{0}';
+
+/// 正文规范化（架构 §5.5）：行内空白压成一个空格，块级换行保留，连续空行最多一个。
+fn normalize_blocks(raw: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for line in raw.split(BLOCK_BREAK) {
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            if lines.last().is_some_and(|prev| !prev.is_empty()) {
+                lines.push(String::new());
+            }
+            continue;
+        }
+        lines.push(line);
+    }
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// 正文规范化：文本节点原样收，块级标签前后补换行（`<br>` 单个换行），
 /// `img`/`iframe` 换成 `[asset:aN]`，非隐藏 `input` 换成 `【n】`。
-fn normalized(
-    node: ElementRef<'_>,
+fn normalized<'a>(
+    node: ElementRef<'a>,
+    plan: &MediaPlan<'a>,
     owner: Owner<'_>,
     scope: Scope<'_>,
     media: &mut Media,
 ) -> (String, u32) {
     let mut out = String::new();
     let mut blanks = 0;
-    walk(node, owner, scope, media, &mut out, &mut blanks);
-    (collapse(out), blanks)
+    walk(node, plan, owner, scope, media, &mut out, &mut blanks);
+    (normalize_blocks(&out), blanks)
 }
 
-fn walk(
-    node: ElementRef<'_>,
+fn walk<'a>(
+    node: ElementRef<'a>,
+    plan: &MediaPlan<'a>,
     owner: Owner<'_>,
     scope: Scope<'_>,
     media: &mut Media,
@@ -433,8 +571,11 @@ fn walk(
             continue;
         };
         let name = element.value().name();
-        // 字母单独存在：正文里不要它，label 已经单独给了。
-        if name == "span" && has_class(&element, "num_option") {
+        // 字母单独存在：正文里不要它，label 已经单独给了。单选是 `num_option`，
+        // 多选是 `num_option_dx`。
+        if name == "span"
+            && (has_class(&element, "num_option") || has_class(&element, "num_option_dx"))
+        {
             continue;
         }
         if name == "input" {
@@ -446,41 +587,65 @@ fn walk(
             out.push_str(&format!("【{slot}】"));
             continue;
         }
-        if let Some((kind, source)) = media_source(&element) {
-            let placeholder = media.push(owner, scope, kind, source);
+        if let Some((kind, source, filename)) = media_source(&element) {
+            let placeholder = plan
+                .placeholder(element)
+                .map(str::to_owned)
+                .unwrap_or_else(|| media.push(owner, scope, kind, source, filename));
             out.push_str(&placeholder);
             continue;
         }
-        let block = is_block(name);
-        if block {
-            out.push(' ');
+        // `<br>` 是一个换行，块级标签前后各一个换行（段落之间因此是 `\n\n`）。
+        if name == "br" {
+            out.push(BLOCK_BREAK);
+            continue;
         }
-        walk(element, owner, scope, media, out, blanks);
-        if block && !out.ends_with(' ') {
-            out.push(' ');
+        if is_block(name) {
+            out.push(BLOCK_BREAK);
+            walk(element, plan, owner, scope, media, out, blanks);
+            out.push(BLOCK_BREAK);
+            continue;
         }
+        walk(element, plan, owner, scope, media, out, blanks);
     }
 }
 
-fn media_source(element: &ElementRef<'_>) -> Option<(AssetKind, AssetSource)> {
+/// 元素是不是题目内容媒体：`img`、`iframe.attach-iframe`、`iframe.ans-insertaudio-module`。
+/// 文件名取页面写的名字：图片在 `title`/`alt`，iframe 在 `filename`。
+fn media_source(element: &ElementRef<'_>) -> Option<(AssetKind, AssetSource, Option<String>)> {
     let attr = element.value();
     match attr.name() {
         "img" => {
             let src = attr.attr("src")?;
-            Some((AssetKind::Image, source_of(src)?))
+            let filename = filename_of(attr.attr("title").or_else(|| attr.attr("alt")));
+            Some((AssetKind::Image, source_of(src)?, filename))
         }
         "iframe" => {
             if has_class(element, "attach-iframe") {
                 let objectid = attr.attr("objectid").or_else(|| attr.attr("data"))?;
-                Some((AssetKind::Attachment, source_of(objectid)?))
+                Some((
+                    AssetKind::Attachment,
+                    source_of(objectid)?,
+                    filename_of(attr.attr("filename")),
+                ))
             } else if has_class(element, "ans-insertaudio-module") {
-                Some((AssetKind::Audio, source_of(attr.attr("data")?)?))
+                Some((
+                    AssetKind::Audio,
+                    source_of(attr.attr("data")?)?,
+                    filename_of(attr.attr("filename")),
+                ))
             } else {
                 None
             }
         }
         _ => None,
     }
+}
+
+fn filename_of(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 /// 属性里的出处：32 位十六进制是对象 id，`http(s)://` 或协议相对地址是直链。
@@ -531,7 +696,6 @@ fn is_block(name: &str) -> bool {
     matches!(
         name,
         "p" | "div"
-            | "br"
             | "li"
             | "ul"
             | "ol"
@@ -550,22 +714,19 @@ fn is_block(name: &str) -> bool {
 }
 
 fn attachment(node: ElementRef<'_>, composite: bool) -> Option<Attachment> {
-    let iframe = node
-        .select(&selector("iframe.attach-iframe"))
-        .find(|iframe| !(composite && inside_child(*iframe, node)))?;
-    let attr = iframe.value();
-    let objectid = attr
-        .attr("objectid")
-        .or_else(|| attr.attr("data"))?
-        .trim()
-        .to_owned();
-    if objectid.is_empty() {
-        return None;
-    }
-    Some(Attachment {
-        objectid,
-        filename: attr.attr("filename").unwrap_or_default().trim().to_owned(),
-    })
+    node.select(&selector("iframe.attach-iframe"))
+        .filter(|iframe| !(composite && inside_child(*iframe, node)))
+        .find_map(|iframe| {
+            let attr = iframe.value();
+            let objectid = attr.attr("objectid").or_else(|| attr.attr("data"))?.trim();
+            if objectid.is_empty() {
+                return None;
+            }
+            Some(Attachment {
+                objectid: objectid.to_owned(),
+                filename: attr.attr("filename").unwrap_or_default().trim().to_owned(),
+            })
+        })
 }
 
 fn info_numbers(doc: &Html) -> (Option<u32>, Option<u32>) {

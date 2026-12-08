@@ -118,6 +118,7 @@ fn dowork_digest(page: &DoworkPage) -> Value {
             "role": asset.role,
             "option_key": asset.option_key,
             "source": asset.source,
+            "filename": asset.filename,
         })).collect::<Vec<_>>(),
     })
 }
@@ -282,20 +283,22 @@ fn composite_question_has_children() {
     let first = &parent.children[0];
     assert_eq!(first.answer_type, "0");
     assert_eq!(first.response, Response::Choice);
+    assert_eq!(first.kind, "单选题");
     assert_eq!(
         first
             .options
             .iter()
             .map(|option| (option.key.as_str(), option.text.as_str()))
             .collect::<Vec<_>>(),
-        [("A", "alpha next line"), ("B", "beta")]
+        [("A", "alpha\n\nnext line"), ("B", "beta")]
     );
-    assert!(first.stem.contains("Nested title line"));
+    assert_eq!(first.stem, "First & question?\n\nNested title line");
     assert!(!first.stem.contains("[asset:"));
 
     let second = &parent.children[1];
     assert_eq!(second.answer_type, "1");
     assert_eq!(second.response, Response::MultiChoice);
+    assert_eq!(second.kind, "多选题");
     assert_eq!(
         second
             .options
@@ -307,11 +310,15 @@ fn composite_question_has_children() {
 
     // 父题自己不收子题的选项；朗读音频挂在父题上。
     assert!(parent.options.is_empty());
-    assert!(parent.stem.contains("[asset:a1]"));
+    assert_eq!(
+        parent.stem,
+        "Listen to the recording, then answer the two questions below.\n[asset:a1]"
+    );
     assert_eq!(parsed.assets.len(), 1);
     assert_eq!(parsed.assets[0].role, AssetRole::Audio);
     assert_eq!(parsed.assets[0].qid, parent.qid);
     assert_eq!(parsed.assets[0].child_id, None);
+    assert_eq!(parsed.assets[0].filename.as_deref(), Some("../sample.mp3"));
 }
 
 /// 非组合题的 children 必须是空数组，不是 null 也不是塞了一层的自己。
@@ -433,7 +440,7 @@ fn media_roles_and_sources() {
 <input type="hidden" id="answertype601" value="0" />
 <h2 class="mark_title">合成页：媒体占位</h2>
 <div class="questionLi" id="question601" typeName="单选题">
-<h3 class="mark_name">看图 <img src="https://p.ananas.chaoxing.com/star3/origin/bb579f578445378a3d000df5dedcc551.png" /></h3>
+<h3 class="mark_name">看图 <img src="https://p.ananas.chaoxing.com/star3/origin/bb579f578445378a3d000df5dedcc551.png" title="图片2.png" /></h3>
 <iframe class="ans-insertaudio-module audio" data="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" filename="../sample.mp3"></iframe>
 <div class="answerBg"><span data="C" class="num_option">A</span>
 <div class="answer_p"><p>选项图 <img src="https://example.com/opt.png" /></p></div></div>
@@ -442,8 +449,10 @@ fn media_roles_and_sources() {
 </div>
 </form></body></html>"#;
     let parsed = dowork::parse_dowork(html).expect("合成页应能解析");
+    // 编号按文档序：题干图 → 音频 → 选项图。
     assert_eq!(parsed.assets.len(), 3);
     assert_eq!(parsed.assets[0].role, AssetRole::StemImage);
+    assert_eq!(parsed.assets[0].filename.as_deref(), Some("图片2.png"));
     assert_eq!(
         parsed.assets[0].source,
         AssetSource::DirectUrl {
@@ -451,20 +460,91 @@ fn media_roles_and_sources() {
                 .to_owned()
         }
     );
-    assert_eq!(parsed.assets[1].role, AssetRole::OptionImage);
-    assert_eq!(parsed.assets[1].option_key.as_deref(), Some("C"));
-    assert_eq!(parsed.assets[2].role, AssetRole::Audio);
+    assert_eq!(parsed.assets[1].role, AssetRole::Audio);
+    assert_eq!(parsed.assets[1].filename.as_deref(), Some("../sample.mp3"));
     assert_eq!(
-        parsed.assets[2].source,
+        parsed.assets[1].source,
         AssetSource::ObjectId {
             objectid: "a".repeat(32)
         }
     );
+    assert_eq!(parsed.assets[2].role, AssetRole::OptionImage);
+    assert_eq!(parsed.assets[2].option_key.as_deref(), Some("C"));
     let question = &parsed.questions[0];
     assert_eq!(question.options[0].key, "C");
     assert_eq!(question.options[0].label, "A");
-    assert_eq!(question.options[0].text, "选项图 [asset:a2]");
-    assert_eq!(question.stem, "看图 [asset:a1] [asset:a3]");
+    assert_eq!(question.options[0].text, "选项图 [asset:a3]");
+    assert_eq!(question.stem, "看图 [asset:a1]\n[asset:a2]");
+}
+
+/// 多选模板的字母节点是 `span.num_option_dx`（`biz-dowork.html:1687`）；
+/// 只认 `num_option` 会把整道题解析成 0 个选项。
+#[test]
+fn multi_choice_reads_num_option_dx_letters() {
+    let html = r#"<html><body>
+<form id="submitForm" action="/mooc-ans/work/addStudentWorkNewWeb">
+<input type="hidden" id="answertype602" value="1" />
+<h2 class="mark_title">合成页：多选</h2>
+<div class="questionLi" id="question602" typeName="多选题">
+<h3 class="mark_name">下列哪些是水果？</h3>
+<div class="answerBg"><span data="B" class="num_option_dx check_answer_dx">A</span>
+<div class="answer_p"><p>苹果</p></div></div>
+<div class="answerBg"><span data="A" class="num_option_dx">B</span>
+<div class="answer_p"><p>萝卜</p></div></div>
+</div>
+</form></body></html>"#;
+    let parsed = dowork::parse_dowork(html).expect("合成页应能解析");
+    let question = &parsed.questions[0];
+    assert_eq!(question.response, Response::MultiChoice);
+    assert_eq!(
+        question
+            .options
+            .iter()
+            .map(|option| (
+                option.key.as_str(),
+                option.label.as_str(),
+                option.text.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        [("B", "A", "苹果"), ("A", "B", "萝卜")]
+    );
+}
+
+/// 选择题一个选项都没解析到：报 ParseDrift，不能静默成 `options=[]`。
+#[test]
+fn choice_question_without_options_is_drift() {
+    let html = r#"<html><body>
+<form id="submitForm" action="/mooc-ans/work/addStudentWorkNewWeb">
+<input type="hidden" id="answertype603" value="0" />
+<h2 class="mark_title">合成页：选项行改版</h2>
+<div class="questionLi" id="question603" typeName="单选题">
+<h3 class="mark_name">改了模板的单选题</h3>
+<div class="answerBg"><div class="answer_p"><p>没有字母节点</p></div></div>
+</div>
+</form></body></html>"#;
+    let err = dowork::parse_dowork(html).expect_err("没有选项的单选题应当报 drift");
+    let message = err.to_string();
+    assert!(message.contains("603"), "错误信息里没有 qid：{message}");
+    assert!(message.contains("选项"), "错误信息里没有选项：{message}");
+}
+
+/// 缺 `answertype{qid}` 隐藏域：报 drift，不静默成 `unsupported{raw_type:""}`。
+#[test]
+fn question_without_answer_type_is_drift() {
+    let html = r#"<html><body>
+<form id="submitForm" action="/mooc-ans/work/addStudentWorkNewWeb">
+<h2 class="mark_title">合成页：缺题型码</h2>
+<div class="questionLi" id="question604" typeName="单选题">
+<h3 class="mark_name">没有 answertype 隐藏域</h3>
+</div>
+</form></body></html>"#;
+    let err = dowork::parse_dowork(html).expect_err("缺题型码应当报 drift");
+    let message = err.to_string();
+    assert!(message.contains("604"), "错误信息里没有 qid：{message}");
+    assert!(
+        message.contains("answertype"),
+        "错误信息里没有 answertype：{message}"
+    );
 }
 
 /// 真实附件：`hw_detail.html:711-713` 的 `iframe.attach-iframe`。
@@ -482,6 +562,7 @@ fn attachment_iframe_becomes_an_asset() {
         .find(|asset| asset.role == AssetRole::Attachment)
         .expect("附件应进 assets");
     assert_eq!(asset.qid, question.qid);
+    assert_eq!(asset.filename.as_deref(), Some("数字绘画大作业.docx"));
     assert_eq!(
         asset.source,
         AssetSource::ObjectId {
@@ -496,19 +577,33 @@ fn attachment_iframe_becomes_an_asset() {
     );
 }
 
-/// 正文规范化：标签剥掉、空白压成一个、填空位置写成 `【n】`。
+/// 正文规范化：行内空白压成一个空格，段落之间留空行，`<br>` 变单个换行，
+/// 填空位置写成 `【n】`（架构 §5.5）。
 #[test]
-fn stem_normalization_collapses_whitespace_and_numbers_blanks() {
+fn stem_normalization_keeps_paragraph_breaks_and_numbers_blanks() {
     let html = r#"<html><body>
 <form id="submitForm" action="/mooc-ans/work/addStudentWorkNewWeb">
 <input type="hidden" id="answertype501" value="4" />
 <input type="hidden" id="answertype502" value="2" />
+<input type="hidden" id="answertype503" value="4" />
+<input type="hidden" id="answertype504" value="4" />
+<input type="hidden" id="answertype505" value="4" />
 <h2 class="mark_title">合成页：正文规范化</h2>
 <div class="questionLi" id="question501" typeName="简答题">
 <h3 class="mark_name">1. (简答题)<p>甲&nbsp;&nbsp;乙</p></h3>
 </div>
 <div class="questionLi" id="question502" typeName="填空题">
 <h3 class="mark_name">2. (填空题)<p>甲<input type="text" name="answerEditor5021" />乙<input type="text" name="answerEditor5022" />丙<input type="text" name="answerEditor5023" />丁</p></h3>
+</div>
+<div class="questionLi" id="question503" typeName="简答题">
+<h3 class="mark_name">3. (简答题)<p>Question 18: what does the speaker suggest<br>about the schedule?</p></h3>
+</div>
+<div class="questionLi" id="question504" typeName="简答题">
+<h3 class="mark_name">4. (简答题)<p>Question 23: 第一段</p><p>第二段</p></h3>
+</div>
+<div class="questionLi" id="question505" typeName="简答题">
+<h3 class="mark_name">5. (简答题)<p>行内换行
+      不该保留</p></h3>
 </div>
 </form></body></html>"#;
     let parsed = dowork::parse_dowork(html).expect("合成页应能解析");
@@ -517,6 +612,31 @@ fn stem_normalization_collapses_whitespace_and_numbers_blanks() {
     assert_eq!(
         parsed.questions[1].response,
         Response::FillBlank { blanks: Some(3) }
+    );
+    // 同一段里的 `<br>` 是单个换行，不能合成一行。
+    assert_eq!(
+        parsed.questions[2].stem,
+        "Question 18: what does the speaker suggest\nabout the schedule?"
+    );
+    // 两个 `<p>` 之间是空行，不是空格也不是三个换行。
+    assert_eq!(parsed.questions[3].stem, "Question 23: 第一段\n\n第二段");
+    // 文本节点自带的换行是行内空白，不能变成硬换行。
+    assert_eq!(parsed.questions[4].stem, "行内换行 不该保留");
+}
+
+/// 真实页（`oo-exp9.html:811-813`）的题干是三段编号要求，快照之外再硬断言
+/// 段落结构没有被折成一行。
+#[test]
+fn real_page_stem_keeps_paragraph_breaks() {
+    let parsed = dowork::parse_dowork(page("oo-exp9.html")).expect("oo-exp9 应能解析成作答页");
+    let question = parsed
+        .questions
+        .iter()
+        .find(|question| question.qid == "406450638")
+        .expect("应有 qid 406450638");
+    assert_eq!(
+        question.stem,
+        "[asset:a2]\n\n// 提交两张清晰可见的照片\n\n1. `PlayerInputActions` 中 `Move`、`StepUp` 的绑定配置完的界面照片\n\n2. 实验2的代码屏幕照片"
     );
 }
 

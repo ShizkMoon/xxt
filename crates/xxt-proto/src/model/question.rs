@@ -65,6 +65,22 @@ impl Response {
     }
 }
 
+/// 题型码 → 页面题型名。组合题子题只有 `qtype` 属性，不带 `typeName`，题型名只能
+/// 从码反查（`C:/Repos/xuexitong-submit/xuexitong_submit/pages.py:26-29`）。
+pub fn kind_name(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "0" => Some("单选题"),
+        "1" => Some("多选题"),
+        "2" => Some("填空题"),
+        "3" => Some("判断题"),
+        "4" => Some("简答题"),
+        "6" => Some("论述题"),
+        "8" => Some("其它题"),
+        "9" => Some("编程题"),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Attachment {
     pub objectid: String,

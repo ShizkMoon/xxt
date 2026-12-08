@@ -7,6 +7,7 @@ expression: dowork_digest(&parsed)
   "assets": [
     {
       "child_id": null,
+      "filename": "数字绘画大作业.docx",
       "id": "a1",
       "option_key": null,
       "qid": "406282326",
