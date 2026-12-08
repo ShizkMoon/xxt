@@ -8,3 +8,5 @@ session_cookies*.json
 .env
 .DS_Store
 Thumbs.db
+.tmp_*/
+.tmp_*.sh
