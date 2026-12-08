@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::question_set::Target;
-use super::SchemaVersion;
+use super::{required_nullable, WritePreviewVersion, WriteResultVersion};
 
 /// 题目在写计划里的作答形态，取值与 question-set 的 `response.type` 一致。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,7 +30,7 @@ pub enum WriteMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WritePreview {
-    pub schema_version: SchemaVersion,
+    pub schema_version: WritePreviewVersion,
     pub target: Target,
     #[serde(rename = "mode")]
     pub preview_mode: PreviewMode,
@@ -88,7 +88,8 @@ pub struct Validation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Issue {
-    /// 全局问题（例如 target 不匹配）没有 qid。
+    /// 全局问题（例如 target 不匹配）没有 qid。键必填，值可为 null。
+    #[serde(deserialize_with = "required_nullable")]
     pub qid: Option<String>,
     pub field: String,
     pub message: String,
@@ -106,14 +107,15 @@ pub struct WillWrite {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WriteResult {
-    pub schema_version: SchemaVersion,
+    pub schema_version: WriteResultVersion,
     pub target: Target,
     pub mode: WriteMode,
     pub uploads: Vec<Upload>,
     pub request: RequestSummary,
     pub verification: Verification,
     pub warnings: Vec<String>,
-    /// 进 pending 恢复时给 `pending_writes.id`。
+    /// 进 pending 恢复时给 `pending_writes.id`。键必填，值可为 null。
+    #[serde(deserialize_with = "required_nullable")]
     pub pending_id: Option<i64>,
     /// unix 秒。schema 里唯一的易变字段，它陈述的是业务事实。
     pub submitted_at: i64,

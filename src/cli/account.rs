@@ -9,7 +9,7 @@ use crate::app::{account as account_app, App};
 use crate::cli::output::emit;
 use crate::cli::Cli;
 use crate::config::Paths;
-use crate::contract::{OperationData, OperationResult, SchemaVersion};
+use crate::contract::{OperationData, OperationResult, OperationResultVersion};
 use crate::doctor;
 use xxt_proto::session::Profile;
 
@@ -60,7 +60,7 @@ pub fn whoami_result(profile: &Profile) -> OperationResult {
         .with("school", nullable(&profile.school))
         .with("uid", serde_json::Value::String(profile.uid.clone()));
     OperationResult {
-        schema_version: SchemaVersion::OperationResult,
+        schema_version: OperationResultVersion,
         ok: true,
         action: "account.whoami".to_owned(),
         data: Some(data),

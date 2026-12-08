@@ -245,12 +245,9 @@ fn an_unlogged_whoami_prints_one_auth_envelope_and_exits_three() {
 }
 
 #[test]
-fn a_usage_error_exits_two_and_keeps_stdout_empty() {
+fn a_usage_error_without_json_exits_two_and_keeps_stdout_empty() {
     let home = temp_home("usage");
-    for args in [
-        vec!["not-a-subcommand", "--json"],
-        vec!["login", "--json"], // 缺必填的 --phone
-    ] {
+    for args in [vec!["not-a-subcommand"], vec!["login"]] {
         let output = run(&args, &home);
         assert_eq!(output.status.code(), Some(2), "{args:?} 必须走 Usage 码");
         assert!(
@@ -261,4 +258,63 @@ fn a_usage_error_exits_two_and_keeps_stdout_empty() {
         assert!(!output.stderr.is_empty(), "{args:?} 的用法必须打到 stderr");
     }
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_json_usage_error_prints_one_usage_envelope_and_exits_two() {
+    let home = temp_home("usage-json");
+    for args in [
+        vec!["not-a-subcommand", "--json"],
+        vec!["login", "--json"], // 缺必填的 --phone
+    ] {
+        let output = run(&args, &home);
+        assert_eq!(output.status.code(), Some(2), "{args:?} 必须走 Usage 码");
+
+        let stdout = String::from_utf8(output.stdout).expect("stdout 是 UTF-8");
+        assert_eq!(
+            stdout.lines().count(),
+            1,
+            "{args:?} 的 stdout 恰好一行：{stdout:?}"
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(stdout.trim_end()).expect("stdout 是一个 JSON 对象");
+        assert_eq!(value["schema_version"], "xxt.error/v1", "{args:?}");
+        assert_eq!(value["ok"], false, "{args:?}");
+        assert_eq!(value["error"]["type"], "Usage", "{args:?}");
+        assert_eq!(value["error"]["code"], 2, "{args:?}");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty()),
+            "{args:?} 的 message 不能为空：{value}"
+        );
+
+        // 用法仍然给人看，走 stderr，不进 stdout。
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Usage:"),
+            "{args:?} 的用法必须在 stderr：{stderr:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn help_and_version_stay_human_and_exit_zero() {
+    let home = temp_home("help");
+    for args in [vec!["--help"], vec!["--version"]] {
+        let output = run(&args, &home);
+        assert_eq!(output.status.code(), Some(0), "{args:?} 不是错误");
+        assert!(!output.stdout.is_empty(), "{args:?} 的正文进 stdout");
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// `error.code` 的反序列化只认契约层的十二个码值，`cli::exit` 的码表必须与它同集。
+#[test]
+fn the_contract_code_table_matches_the_exit_code_table() {
+    let mut codes: Vec<u8> = ExitCode::ALL.iter().map(|exit| exit.code()).collect();
+    codes.sort_unstable();
+    codes.dedup();
+    assert_eq!(codes, xxt::contract::error::ERROR_CODES.to_vec());
 }

@@ -1,7 +1,9 @@
 //! 错误分类到退出码的唯一映射（architecture.md §11，D55）。
 //!
 //! 十二个码，十三个 `error.type`：`Usage` 与 `InputInvalid` 同为码 2。`ExitCode::spec` 是
-//! 唯一一张 (type, 码) 表，`code()` 与 `error_type()` 都从它取，新增一类只改一处。
+//! 唯一一张 (type, 码) 表，`code()` 与 `error_type()` 都从它取。文件级只有这一处，但新增一个
+//! `error.type` 要改六处：`contract::error` 的枚举、`ALL`、`as_str`，以及这里的 `ALL`、
+//! `spec`、`From`。`spec` 与 `From` 互为逆映射，改一处忘另一处 `tests/exit_codes.rs` 会红。
 //!
 //! `main` 只在边界调用一次 `of()`；任何函数自己 `exit()` 都算重复。
 
@@ -10,7 +12,7 @@ use xxt_proto::error::ProtoError;
 
 use crate::app::probe::ProbeHalt;
 use crate::contract::error::{ErrorBody, ErrorEnvelope, ErrorType};
-use crate::contract::{ContractError, SchemaVersion};
+use crate::contract::{ContractError, ErrorVersion};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitCode {
@@ -138,7 +140,7 @@ impl From<ErrorType> for ExitCode {
 pub fn envelope(error: &Error) -> ErrorEnvelope {
     let exit = ExitCode::of(error);
     ErrorEnvelope {
-        schema_version: SchemaVersion::Error,
+        schema_version: ErrorVersion,
         ok: false,
         error: ErrorBody {
             r#type: exit.error_type(),

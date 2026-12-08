@@ -5,10 +5,16 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::Parser;
 
-use xxt::cli::{account, brush, exit, read, Cli, Command};
+use xxt::cli::{account, brush, exit, output, read, Cli, Command};
+use xxt::contract::ContractError;
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    // `try_parse` 而不是 `parse`：参数错误也要走 `error.type = Usage` 的信封与码 2，
+    // 而 `parse` 会自己 `exit(2)`，stdout 什么都没有。
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => return argument_error(&error),
+    };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -85,11 +91,64 @@ async fn run(cli: &Cli) -> Result<()> {
 
 fn report(cli: &Cli, error: &anyhow::Error) {
     if cli.json {
-        match serde_json::to_string(&exit::envelope(error)) {
-            Ok(text) => println!("{text}"),
-            Err(err) => eprintln!("错误信封序列化失败：{err}；原始错误：{error:#}"),
+        if let Err(failure) = output::emit(&exit::envelope(error)) {
+            eprintln!("错误信封写 stdout 失败：{failure}；原始错误：{error:#}");
         }
     } else {
         eprintln!("{error:#}");
+    }
+}
+
+/// argv 解析失败：`--json` 时 stdout 给一个 `xxt.error/v1`（`error.type = Usage`），
+/// 其余情况保持 clap 的人读输出。两种都是退出码 2；`--help` / `--version` 是 0。
+fn argument_error(error: &clap::Error) -> ExitCode {
+    if error.exit_code() == 0 {
+        // `--help` 与 `--version` 的正文本来就该给人看，原样出去。
+        if let Err(failure) = error.print() {
+            eprintln!("写帮助失败：{failure}");
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    // 用法永远进 stderr；`--json` 的 stdout 只留给信封那一个对象。
+    if let Err(failure) = error.print() {
+        eprintln!("写用法失败：{failure}");
+    }
+    let usage = exit::ExitCode::Usage;
+    if json_requested() {
+        let failure = anyhow::Error::new(ContractError::usage(clap_message(error)));
+        if let Err(failure) = output::emit(&exit::envelope(&failure)) {
+            eprintln!("错误信封写 stdout 失败：{failure}");
+        }
+    }
+    ExitCode::from(usage.code())
+}
+
+/// 解析已经失败，`--json` 只能从原始 argv 里找：它在 `Cli` 里，但 `Cli` 没构造出来。
+fn json_requested() -> bool {
+    std::env::args_os()
+        .skip(1)
+        .any(|arg| arg.to_str() == Some("--json"))
+}
+
+/// clap 的一行消息：去掉 `error:` 前缀与 Usage/help 尾巴，信封的 `error.message` 只放这一句。
+fn clap_message(error: &clap::Error) -> String {
+    let rendered = error.to_string();
+    let mut message = String::new();
+    for line in rendered.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("Usage:") || line.starts_with("For more information")
+        {
+            break;
+        }
+        if !message.is_empty() {
+            message.push(' ');
+        }
+        message.push_str(line.strip_prefix("error: ").unwrap_or(line));
+    }
+    if message.is_empty() {
+        "参数错误".to_owned()
+    } else {
+        message
     }
 }

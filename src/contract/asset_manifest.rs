@@ -3,12 +3,12 @@
 use serde::{Deserialize, Serialize};
 
 use super::question_set::{AssetRole, AssetSource, Target};
-use super::SchemaVersion;
+use super::{required_nullable, AssetManifestVersion};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssetManifest {
-    pub schema_version: SchemaVersion,
+    pub schema_version: AssetManifestVersion,
     pub target: Target,
     /// 顺序与 question-set 的 `assets` 一致。
     pub assets: Vec<ManifestAsset>,
@@ -28,18 +28,26 @@ pub enum AssetStatus {
 pub struct ManifestAsset {
     pub id: String,
     pub qid: String,
+    #[serde(deserialize_with = "required_nullable")]
     pub child_id: Option<String>,
     pub role: AssetRole,
+    #[serde(deserialize_with = "required_nullable")]
     pub option_key: Option<String>,
     pub source: AssetSource,
     pub status: AssetStatus,
-    /// 绝对路径，必须位于临时根下；`failed` 时为 null。
+    /// 绝对路径，必须位于临时根下；`failed` 时为 null。键必填，值可为 null。
+    #[serde(deserialize_with = "required_nullable")]
     pub path: Option<String>,
+    #[serde(deserialize_with = "required_nullable")]
     pub filename: Option<String>,
+    #[serde(deserialize_with = "required_nullable")]
     pub mime: Option<String>,
+    #[serde(deserialize_with = "required_nullable")]
     pub bytes: Option<u64>,
+    #[serde(deserialize_with = "required_nullable")]
     pub sha256: Option<String>,
-    /// `failed` 时的原因，`materialized` 时为 null。
+    /// `failed` 时的原因，`materialized` 时为 null。键必填，值可为 null。
+    #[serde(deserialize_with = "required_nullable")]
     pub error: Option<String>,
 }
 

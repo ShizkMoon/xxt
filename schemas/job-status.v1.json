@@ -56,7 +56,19 @@
       "properties": {
         "jobid": { "type": "string", "minLength": 1 },
         "kind": { "type": "string" },
-        "state": { "enum": ["queued", "running", "paused", "done", "failed", "skipped"] },
+        "state": {
+          "enum": [
+            "queued",
+            "running",
+            "paused",
+            "unconfirmed",
+            "done",
+            "failed",
+            "dead",
+            "skipped"
+          ],
+          "description": "八态沿用（architecture.md §9.3, D7）。"
+        },
         "paused_reason": { "type": ["string", "null"] },
         "checkpoint_secs": { "type": ["integer", "null"], "minimum": 0 },
         "attempts": { "type": "integer", "minimum": 0 },
