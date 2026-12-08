@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value};
 use sha2::{Digest, Sha256};
 
-use super::question_set::{ChildResponse, Question, QuestionSet, Response, Target};
+use super::question_set::{ChildResponse, Question, QuestionOption, QuestionSet, Response, Target};
 use super::{nonzero_u32, required_nullable, AnswerSetVersion, ContractError, ErrorType};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -647,6 +647,16 @@ fn check_compatible(
         ));
     }
     match answer {
+        // 成员校验与题型兼容无关：同一题的 options 就是它唯一的 key 全集。
+        Answer::Choice { choices, .. } | Answer::MultiChoice { choices, .. } => {
+            check_choice_keys(
+                choices,
+                &question.options,
+                path,
+                &format!("第 {} 题", question.number),
+                errors,
+            );
+        }
         Answer::FillBlank { blanks, .. } if expected == AnswerKind::FillBlank => {
             check_blank_bounds(blanks, &question.response, path, errors);
         }
@@ -654,6 +664,40 @@ fn check_compatible(
             check_child_answers(children, question, path, errors);
         }
         _ => {}
+    }
+}
+
+/// `choices` 里的每个 key 必须是该题 `options[].key`（architecture.md:783）。
+///
+/// 平台提交只认 key：认不出的 key 会被原样写进表单或直接被丢掉，两种结果都是「答案看着交了、
+/// 分没拿到」，所以在校验阶段拒收。`label` 是页面显示字母，`randomOptions` 下与 key 错位，
+/// 拿 label 当 key 在这里同样拒收。
+fn check_choice_keys(
+    choices: &[String],
+    options: &[QuestionOption],
+    base: &str,
+    label: &str,
+    errors: &mut Vec<FieldError>,
+) {
+    let keys: HashSet<&str> = options.iter().map(|option| option.key.as_str()).collect();
+    let hint = if options.is_empty() {
+        format!("{label}在 question-set 里没有 options，无法确认 key；先查读侧解析")
+    } else {
+        let listed: Vec<&str> = options.iter().map(|option| option.key.as_str()).collect();
+        format!("可用 key：{}", listed.join("、"))
+    };
+    for (index, choice) in choices.iter().enumerate() {
+        // 空串由 `check_choices` 单独报，避免同一路径两条错误。
+        if choice.is_empty() || keys.contains(choice.as_str()) {
+            continue;
+        }
+        errors.push(
+            FieldError::new(
+                format!("{base}.choices[{index}]"),
+                format!("选项 key \"{choice}\" 不在{label}的选项里"),
+            )
+            .with_hint(hint.clone()),
+        );
     }
 }
 
@@ -702,6 +746,17 @@ fn check_child_answers(
             );
             continue;
         };
+        if let ChildAnswer::Choice { choices, .. } | ChildAnswer::MultiChoice { choices, .. } =
+            child
+        {
+            check_choice_keys(
+                choices,
+                &expected_question.options,
+                &child_path,
+                &format!("子题 {}", expected_question.number),
+                errors,
+            );
+        }
         let Some(expected) = kind_of_child_answer_type(expected_question.answer_type) else {
             errors.push(FieldError::new(
                 format!("{child_path}.type"),

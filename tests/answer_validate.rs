@@ -12,8 +12,8 @@ use xxt::contract::answer_set::{
     MAX_ARTIFACT_BYTES,
 };
 use xxt::contract::question_set::{
-    ChildQuestion, ChildResponse, ContentFormat, Question, QuestionSet, Response, Target,
-    TargetKind,
+    ChildQuestion, ChildResponse, ContentFormat, Question, QuestionOption, QuestionSet, Response,
+    Target, TargetKind,
 };
 use xxt::contract::write::AnswerType;
 use xxt::contract::{AnswerSetVersion, QuestionSetVersion};
@@ -96,6 +96,25 @@ fn answer_set(answers: Vec<Answer>) -> AnswerSet {
     }
 }
 
+fn option(key: &str, label: &str) -> QuestionOption {
+    QuestionOption {
+        key: key.to_owned(),
+        label: label.to_owned(),
+        text: format!("选项 {label}"),
+    }
+}
+
+/// 默认四个选项，key 与 label 同为 A-D。
+///
+/// choice 类答案要对 options 做成员校验，所以题目必须带选项；需要特殊选项集（key 与 label 错位、
+/// 空 options）的用例显式构造 `Question`。
+fn default_options() -> Vec<QuestionOption> {
+    ["A", "B", "C", "D"]
+        .into_iter()
+        .map(|key| option(key, key))
+        .collect()
+}
+
 fn question(qid: &str, number: u32, answer_type: i64, response: Response) -> Question {
     Question {
         qid: qid.to_owned(),
@@ -103,7 +122,7 @@ fn question(qid: &str, number: u32, answer_type: i64, response: Response) -> Que
         kind: "单选题".to_owned(),
         answer_type,
         stem: String::new(),
-        options: Vec::new(),
+        options: default_options(),
         response,
         children: Vec::new(),
     }
@@ -121,7 +140,7 @@ fn child_question(
         kind: "子题".to_owned(),
         answer_type,
         stem: String::new(),
-        options: Vec::new(),
+        options: default_options(),
         response,
     }
 }
@@ -351,6 +370,173 @@ fn choice_and_multi_choice_arity_is_rejected() {
         has_path(&duplicate_key_errors, "answers[0].choices[1]"),
         "{duplicate_key_errors:?}"
     );
+}
+
+/// B3 P1：单选 key 必须落在该题 `options[].key` 里，否则拒收。
+///
+/// 反例就是评审报告里那把 `Z`：数量、题型都对，提交时却被静默丢掉。
+#[test]
+fn choice_key_outside_options_is_rejected() {
+    let set = answer_set(vec![choice("q1", &["Z"])]);
+    let qs = question_set(vec![question("q1", 1, 0, Response::Choice {})]);
+
+    let errors = errors(answer_set::validate_against(&set, &qs, false));
+    assert_eq!(
+        errors.len(),
+        1,
+        "只有一条错，数量与题型规则不受影响：{errors:?}"
+    );
+    assert_eq!(errors[0].path, "answers[0].choices[0]");
+    assert!(errors[0].message.contains("\"Z\""), "{}", errors[0].message);
+    assert_eq!(
+        errors[0].hint.as_deref(),
+        Some("可用 key：A、B、C、D"),
+        "hint 应列出该题真实的 key 集"
+    );
+}
+
+/// 多选只报越界那一个下标，合法 key 不受影响。
+#[test]
+fn multi_choice_key_outside_options_is_rejected() {
+    let set = answer_set(vec![Answer::MultiChoice {
+        qid: "q1".to_owned(),
+        choices: vec!["A".to_owned(), "Z".to_owned(), "D".to_owned()],
+    }]);
+    let qs = question_set(vec![question("q1", 1, 1, Response::MultiChoice {})]);
+
+    let errors = errors(answer_set::validate_against(&set, &qs, false));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].path, "answers[0].choices[1]");
+}
+
+/// `randomOptions` 下 key 与 label 是两套字符串：拿显示字母当 key 会被拒。
+#[test]
+fn choice_label_is_not_a_key() {
+    let mut q = question("q1", 1, 0, Response::Choice {});
+    q.options = vec![option("k1", "A"), option("k2", "B")];
+
+    let by_label = answer_set(vec![choice("q1", &["A"])]);
+    let label_errors = errors(answer_set::validate_against(
+        &by_label,
+        &question_set(vec![q.clone()]),
+        false,
+    ));
+    assert_eq!(label_errors.len(), 1, "{label_errors:?}");
+    assert_eq!(label_errors[0].path, "answers[0].choices[0]");
+    assert_eq!(label_errors[0].hint.as_deref(), Some("可用 key：k1、k2"));
+
+    let by_key = answer_set(vec![choice("q1", &["k2"])]);
+    answer_set::validate_against(&by_key, &question_set(vec![q]), false)
+        .expect("data key 属于选项集");
+}
+
+/// 题目在 question-set 里没有 options 时，任何 key 都无从确认，宁可拒收。
+#[test]
+fn choice_against_question_without_options_is_rejected() {
+    let mut q = question("q1", 1, 0, Response::Choice {});
+    q.options = Vec::new();
+    let set = answer_set(vec![choice("q1", &["A"])]);
+
+    let errors = errors(answer_set::validate_against(
+        &set,
+        &question_set(vec![q]),
+        false,
+    ));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(has_path(&errors, "answers[0].choices[0]"), "{errors:?}");
+    assert!(
+        errors[0]
+            .hint
+            .as_deref()
+            .unwrap_or_default()
+            .contains("没有 options"),
+        "hint 要指出是读侧没给选项：{:?}",
+        errors[0].hint
+    );
+}
+
+/// 组合题子选的 key 走子题自己的 options，错误路径指明是哪个子题。
+#[test]
+fn composite_child_choice_key_outside_options_is_rejected() {
+    let mut first = child_question("c1", 1, 0, ChildResponse::Choice {});
+    first.options = vec![option("A", "A"), option("B", "B")];
+    let qs = question_set(vec![Question {
+        qid: "q3".to_owned(),
+        number: 3,
+        kind: "组合题".to_owned(),
+        answer_type: 19,
+        stem: String::new(),
+        options: Vec::new(),
+        response: Response::Composite {},
+        children: vec![first, child_question("c2", 2, 3, ChildResponse::Judge {})],
+    }]);
+    let set = answer_set(vec![Answer::Composite {
+        qid: "q3".to_owned(),
+        children: vec![
+            ChildAnswer::Choice {
+                id: "c1".to_owned(),
+                choices: vec!["E".to_owned()],
+            },
+            ChildAnswer::Judge {
+                id: "c2".to_owned(),
+                value: true,
+            },
+        ],
+    }]);
+
+    let errors = errors(answer_set::validate_against(&set, &qs, false));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].path, "answers[0].children[0].choices[0]");
+    assert!(
+        errors[0].message.contains("子题 1"),
+        "{}",
+        errors[0].message
+    );
+    assert_eq!(errors[0].hint.as_deref(), Some("可用 key：A、B"));
+}
+
+/// 正例：父题单选、父题多选、组合题子选的 key 都在各自的选项集内。
+#[test]
+fn choice_keys_inside_options_pass() {
+    let qs = question_set(vec![
+        question("q1", 1, 0, Response::Choice {}),
+        question("q2", 2, 1, Response::MultiChoice {}),
+        Question {
+            qid: "q3".to_owned(),
+            number: 3,
+            kind: "组合题".to_owned(),
+            answer_type: 19,
+            stem: String::new(),
+            options: Vec::new(),
+            response: Response::Composite {},
+            children: vec![
+                child_question("c1", 1, 0, ChildResponse::Choice {}),
+                child_question("c2", 2, 1, ChildResponse::MultiChoice {}),
+            ],
+        },
+    ]);
+    let set = answer_set(vec![
+        choice("q1", &["C"]),
+        Answer::MultiChoice {
+            qid: "q2".to_owned(),
+            choices: vec!["A".to_owned(), "D".to_owned()],
+        },
+        Answer::Composite {
+            qid: "q3".to_owned(),
+            children: vec![
+                ChildAnswer::Choice {
+                    id: "c1".to_owned(),
+                    choices: vec!["B".to_owned()],
+                },
+                ChildAnswer::MultiChoice {
+                    id: "c2".to_owned(),
+                    choices: vec!["A".to_owned(), "C".to_owned()],
+                },
+            ],
+        },
+    ]);
+
+    answer_set::validate_against(&set, &qs, false).expect("key 都在选项集内");
 }
 
 fn single_artifact(kind: ArtifactKind, path: &std::path::Path) -> AnswerSet {
