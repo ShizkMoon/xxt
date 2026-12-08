@@ -1,6 +1,7 @@
 //! 用例层：CLI 与 TUI 共用（D2）。命令只管参数与输出格式，流程都在这里。
 
 pub mod account;
+pub mod answers;
 pub mod probe;
 pub mod read;
 
