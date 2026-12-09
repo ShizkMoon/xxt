@@ -91,4 +91,4 @@ A1（三份 captcha schema 与 challenge 类型）、A2（临时根下的 `captc
 
 ## Status
 
-blocked
+ready-for-agent（A1/A2/A3/A5 已完成）

@@ -83,4 +83,4 @@ A1（`QuestionSet` 类型与 schema）、A4（作答页解析）
 
 ## Status
 
-blocked
+ready-for-agent（A1/A3/A4 已完成）

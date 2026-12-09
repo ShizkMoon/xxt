@@ -74,4 +74,4 @@ A1（manifest 类型）、A2（临时根与内容寻址）、A3（闸门，物�
 
 ## Status
 
-blocked
+ready-for-agent（A1/A2/A3/A4 已完成）

@@ -95,4 +95,4 @@ A4（共享作答页模型；A4 先合，本票才动端点注册表）、A3（`
 
 ## Status
 
-ready-for-agent（A4 已完成）
+completed（Wave2：c161f19；加固：866e2fc）

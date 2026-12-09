@@ -76,4 +76,4 @@ A1（契约类型与 schema）、A4（question-set 与 `answer_type` 语义）
 
 ## Status
 
-ready-for-agent（A1/A4 已完成）
+completed（Wave2：4e88194；加固：7386d06）

@@ -86,4 +86,4 @@ A2（临时根与 staging 目录）、A5（`UploadContext` 与作答页模型）
 
 ## Status
 
-blocked
+ready-for-agent（A2/A5 已完成）

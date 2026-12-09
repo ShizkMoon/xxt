@@ -32,7 +32,7 @@ B1（question-set 与 target 解析）、B3（静态与语义校验）、B4（ar
 
 - `src/app/write.rs`（新）
 - `src/cli/homework/submit.rs`（新）；`src/cli/homework/mod.rs` 只加一行枚举变体与一条分派臂
-- `src/store/pending.rs`（新，若 A3 未建；A3 只迁 schema，不建仓储）
+- `src/store/pending.rs`（新，仓储 API；`pending_writes` 的 DDL 已由 A3 冻结，本票不建表不改列）
 - `src/app/mod.rs`、`src/store/mod.rs` 各加一行 `pub mod`
 - `tests/submit_dry_run.rs`、`tests/submit_commit.rs`（新）
 
