@@ -1,74 +1,81 @@
-# xxt AI 核心架构方案（定稿）
+# xxt 架构方案 v2：AI 核心、服务化与多端
 
-- 日期：2026-12-19。状态：方案定稿。四项取舍按 §12 定案；未回写 `architecture.md`，正本按本文重写时生效，被取代的 D 条目记进 `decisions.md`。
-- 基线：`main` 309808f，工作树干净；`cargo test --workspace` 27 个 suite、269 个测试全过。代码 19,662 行（含测试），3 个 package、2 个 bin。
-- 材料：`architecture.md`（1,565 行）、`roadmap-prd.md`（942 行）、`implementation-plan.md`（426 行）、`decisions.md`（594 行）、`implementation-status.md`；代码与 fixture 审计；参考实现 `C:\Repos\xuexitong-submit`；2025–2026 外部实践调研（§9）。
+- 日期：2026-12-21。状态：方案定稿 v2，取代本文件 2026-12-19 的 v1；未回写 `architecture.md`。采纳后按本文重写正本，被取代的 D 条目记进 `decisions.md`。
+- 基线：代码 `main` 309808f（审计时 27 suites / 269 tests 全过）；v1 提案提交 182e3b4；工作树干净。
+- 材料：`architecture.md`（1,565 行）、`roadmap-prd.md`、`implementation-plan.md`、`decisions.md`、`implementation-status.md`；代码与 fixture 审计；参考实现 `C:\Repos\xuexitong-submit`；外部调研（§9）。
 
 ## 1 结论
 
-把 xxt 收成 AI 的操作基质：agent 负责看、听、理解、出答案；xxt 负责会话、协议、取文件、节奏风控、状态与证据。骨架收到下面这一组东西：
+xxt 是 AI 的学习通操作基质：agent 负责看、听、理解、出答案；xxt 负责会话、协议、文件、节奏风控、挑战、状态、证据与送达。v2 在 v1 的 AI 核心之上加入三面：**过验证码与风控、常驻服务与远程接入、Webhook 通知**，并为手机/平板与签到预留位置。
 
-| 维度 | 当前 R3（文档 / 实现） | 提案 |
-|---|---|---|
-| 形态 | 3 个 package、2 个 bin（xxt、xxtd） | 2 个 package：纯 `xxt-core` + 运行时 `xxt`；1 个 bin `xxt`（隐藏 worker 同 bin） |
-| 执行核心 | 读、写、物化、刷课、探针各一条路径；AccountGate 无调用方；engine 只接了 `hop_wait` / `Clock` | 一个出网通道（Gate → Permit → Transport）；durable run 只有 study / submit / materialize 三种，状态只存在 `runs` |
-| 持久化 | 7 张表（`src/store/schema.rs:25`） | 5 张表：`profiles` / `runs` / `gates` / `captchas` / `write_intents`；资产在磁盘 CAS |
-| 契约 | Rust 类型、11 份手写 `schemas/*.json`、golden 三处同步 | Rust 类型是唯一源，JSON Schema 由类型派生；`xxt manifest` + `xxt schema`；`schemas/` 是生成物 |
-| 命令面 | 设计 39 条 + 旧名 alias，`--json` 可选，默认人读 | 25 条核心命令 + 1 条隐藏 worker；stdout 只有 JSON；无 alias |
-| AI 适配 | 契约、拒收、退出码齐全；无自描述、无 next 动作、无 brief/full / 游标 | manifest 自描述、错误带结构化 next、brief/full + 游标、可选 MCP 投影 |
-| 资产 / 音频 | 能解析 `role=audio`；Rust 无 objectid 下载路径；无真实听力 fixture；mime 只认 `audio/mpeg` | 一个 Resolver + CAS；音频 objectid 路径移植参考实现；真实 fixture 是硬门槛；考试听力同原语取证 |
-| 刷课 | engine 8 态完整但未接线；study 命令未实现；xxtd 空壳 | 5 类任务点作为 study run 接入同一内核；同 bin worker + 租约；quiz / captcha / window 暂停后可恢复 |
-| 范围 | 课表、通知、云盘、资料、考试 assist 都在正本里 | 核心只保“看、取、做”；人类面删除；外围后置为同契约只读包；exam assist 永久删除 |
+| 维度 | 定案 |
+|---|---|
+| 形态 | 2 个 package：纯库 `xxt-core` + 运行时 `xxt`；1 个 bin `xxt`；两种运行模式：本机 CLI 与 `xxt serve` 常驻服务，共用同一 dispatcher |
+| 内核 | driver / Ctx、Gate / Permit、runs + lease、write_intents、challenge、CAS、events / outbox、API key 鉴权都在同一内核；5 个能力包 + 1 个未来 `checkin` 位 |
+| 契约 | Rust 类型 → JSON Schema；`xxt manifest` / `xxt schema`；CLI、HTTP、MCP 共用同一 manifest 与同一 dispatcher；stdout 只有 JSON |
+| 存储 | 5 张核心表（profiles / runs / gates / captchas / write_intents）+ 3 张服务表（api_keys / events / outbox）；配置在 `config.toml`；无读快照缓存 |
+| 命令面 | 25 条 Agent 命令 + 隐藏 `__worker`；本机管理面 `serve` / `key` / `notify` 不进远程 manifest |
+| 验证码与风控 | 统一 challenge 生命周期 + Solver 链：`agent`（默认）、`http`、`command`，未来 `builtin`；登录二次校验共用；登录态过期进 `waiting(auth)` |
+| 登录 | `xxt login` 在 TTY 隐藏输入或从 stdin 读密码；Agent 经 CLI / HTTP 提交账号密码，只存加密 cookie，不存密码 |
+| 临时文件 | 全部在系统临时目录 `std::env::temp_dir()/xxt`（Windows `%TEMP%\xxt`）；不设应用级覆盖；资产、staging、挑战图都在此；数据目录只放持久状态 |
+| 通知 | 事务 outbox；v1 只做 Webhook（HMAC 签名、重试、死信），`events wait` 给 Agent 长轮询，事件表按 seq 回放 |
+| 服务化 | `xxt serve` 单进程：HTTP `/v1`（Bearer key、作用域、限流）、内嵌 worker、outbox 派发、GC、优雅停机；SQLite WAL 单节点；单二进制 + systemd / Docker 部署 |
+| 未来多端 | 手机/平板薄客户端走同一 API，一键刷课、作业获取；`checkin` 包 + scheduler + 推送通道后续加，不改内核 |
 
-保留不动的部分：不在 xxt 内置模型、转写、OCR（D52）；答案只来自外部且不落库（D62）；验证码只做交接（D63）；`schema_version`、拒收、退出码分类；FakeTransport + fixture + 仅 debug 的 replay；Gate 六类预算与端点级退避；内容寻址与大小上限；`--dry-run` / `--yes` 两段式。
+决策去留：
+
+- **D52 修订**：保留“不内置答题、转写、OCR 模型与答题链”；删除“外部 Agent 与 xxt 只有 CLI 一条通道”（`architecture.md:31`、`decisions.md:446`），改为 CLI / HTTP / 可选 MCP 共享一个 dispatcher 与一份 manifest。
+- **D63 修订**：验证码从“只交接、不识别”改为 challenge + Solver 链（交接仍是默认策略）；保留“写请求不盲目重放、按 write_intents 回查”；登录二次校验共用同一张表。
+- **D62 修订**：保留“答案只来自外部、不写库”；废止“`study answer` 不提交也不回查”（`decisions.md` D62）——当场认领、提交、回查，答案不落库。
+- **D53 修订**：schema 仍是一等交付物；十一份手写清单作废，改为类型派生 + 生成物，清单随 v2 命令 / challenge / HTTP / webhook 重定。**D56 修订**：保留系统 Temp、内容寻址、0700 / 0600 与唯一 `TempRoot`；删 `XXT_TMP` 覆盖与 `captcha/` 子目录，probe 只留 dev。
+- **D65 取代**：7 张表 → 8 张（5 核心 + 3 服务）；读快照缓存删除。**D67 修订**：命令面按 §6 重定。**D54 / D55 / D61** 保留。
 
 ## 2 现状审计
 
-### 2.1 六个事实
+基线 `309808f`，`cargo test --workspace` 27 suites / 269 tests 全过。R3 的契约语义有用，六处骨架问题都有代码证据：
 
-1. **Gate 与 engine 没进真实路径。** `src/run/gate.rs:63` 的 `AccountGate` 有完整语义，仓库里没有调用方；根对 engine 的调用只有 `src/app/probe.rs:365` 的 `hop_wait` 和 `src/run/clock.rs:10` 的 `Clock`；`crates/xxt-engine/src/state.rs` 的 8 态状态机没有生产调用方；`src/bin/xxtd.rs` 只做自检。设计里“写请求只从 `src/app/write.rs` 发出”“engine 与 IO 隔离”都还没成立。
-2. **边界不变量已被源码违反。** `crates/xxt-proto/src/transport.rs:253`、`:270` 直接 `std::fs::File::create` / `remove_file`，违反 architecture.md §1.2 第 1 条；`src/contract/answer_set.rs:5` 引入 `std::fs`，违反第 3 条；写侧代码在 `crates/xxt-proto/src/session/write.rs`，不在 `src/app/write.rs`，违反第 4 条。architecture.md §13.1 说当前代码是五张表，实际 `SCHEMA_VERSION = 5` 的库是七张（`src/store/schema.rs:17,25`）。
-3. **同一语义有三份副本，已经漂移。** `AssetRole` 在 `crates/xxt-proto/src/model/asset.rs:26` 有 4 个值，在 `src/contract/question_set.rs:137` 有 8 个值；proto 的 `Question` 有 `attachment`（`crates/xxt-proto/src/model/question.rs:24`），contract 对应类型没收；11 份 JSON schema 手写在 `schemas/`，类型在 `src/contract/`，golden 在测试里，三处靠人同步。现有 fixture 覆盖不到这些分支，测试因此是绿的。
-4. **音频主线没有实现证据。** 解析能产出 `role=audio`，但 Rust 侧没有 objectid → 文件的解析、下载、物化路径；`fixtures/pages` 没有真实听力页（`architecture.md:493` 自述样本为零）；临时层只列了 `audio/mpeg` 一种音频 mime；golden 无 audio 样本。参考实现里有完整协议路径：`xuexitong_submit/audio.py:92-159`（校验 32 位 hex objectid → `GET /ananas/status/<objectid>` → 取 `http` → 每一跳校验官方域名 → 流式落盘，拒绝 text/html），测试样本在 `tests/test_listening.py:29`（`iframe.ans-insertaudio-module`，objectid 在 `data` 属性）。这部分工作可以移植；新仓尚无真实账号证据。
-5. **AI 适配停在 `--json` 开关。** 默认输出人读文本，加 `--json` 才出契约对象；`src/cli/mod.rs:52` 的 `Command` 有 24 个分支、是旧名字（`courses` / `progress` / `hw` / `brush` …）；设计命令表 39 条（`architecture.md:1408-1454`）还带 alias 迁移期。没有命令自描述、没有 schema 查询、错误没有 next、列表没有 brief/full 与游标。Agent 要调用它，得先读 1,565 行 architecture.md。
-6. **文档与实现双轨。** 架构 1,565 行、PRD 942 行、计划 426 行、决策 594 行，合计 3.5k 行；不变量靠三行 `grep` 口头执行。Wave3 四路（B1/B2/B4/B6）实现完停在分支上未合入（`implementation-status.md:5`）。文档本身没有错，但靠更多文档条款维持一致，和“精简”背道而驰。
-
-### 2.2 可复用的资产
-
-不是推倒重写。可以直接搬进新骨架的有：
-
-- 契约语义：`schema_version`、字段只增不改、拒收规则、`xxt.error/v1`、12 个非零退出码与 13 个 `error.type` 的映射（`src/cli/exit.rs:18`）。
-- 传输与证据体系：`Transport` trait、`FakeTransport`、29 份采集 fixture（26 HTML + 3 JSON）、insta 快照、仅 debug 的 `--replay`；M1 探针的实测记录（`m1-spike.md`）。
-- 风控实现：六类预算、`rate_state` 原子预占、端点退避与 strikes（`src/store/rate.rs`、`src/run/gate.rs`）。
-- 状态机与并发：`crates/xxt-engine` 的 8 态、pool、orphan 认领、时钟注入及 52 个测试。
-- 契约类型：question-set / asset-manifest / answer-set / write-preview / write-result / captcha / job-status 的字段定义与校验逻辑。
-- 物化规则：内容寻址路径、200 MiB 单文件 / 2 GiB 总量上限、`temp clean`。
-- Wave3 分支 B1/B2/B4/B6 的题目、资产、上传、验证码实现与测试。
+1. **执行路径分散**：读、写、刷课、探针各一条线；`AccountGate`（`src/run/gate.rs:63`）无调用方；根对 engine 只接 `hop_wait`（`src/app/probe.rs:365`）与 `Clock`（`src/run/clock.rs:10`）；`crates/xxt-engine/src/state.rs` 的 8 态无生产调用方；`src/bin/xxtd.rs` 只做自检。
+2. **边界已失守**：`crates/xxt-proto/src/transport.rs:253,270` 直接 `std::fs` 写删文件（违反 §1.2 #1）；`src/contract/answer_set.rs:5` 引 `std::fs`（违反 #3）；写侧代码在 `crates/xxt-proto/src/session/write.rs`（违反 #4）。文档 §13.1 说五张表，实际是七张（`src/store/schema.rs:17,25`）。
+3. **契约三份副本已漂移**：`AssetRole` proto 4 值（`crates/xxt-proto/src/model/asset.rs:26`）vs contract 8 值（`src/contract/question_set.rs:137`）；proto `Question` 有 `attachment`（`crates/xxt-proto/src/model/question.rs:24`），contract 没收；11 份 `schemas/*.json` 手写，golden 手写；fixture 覆盖不到这些分支。
+4. **音频主线缺实现证据**：能解析 `role=audio`，Rust 无 objectid 下载 / 物化路径；无真实听力页（`architecture.md:493`）；临时层只列 `audio/mpeg`；golden 无 audio。参考实现有完整路径：`xuexitong_submit/audio.py:92-159`（32 位 hex objectid → `GET /ananas/status/<objectid>` → `http` → 官方域名逐跳校验 → 流式落盘，拒 text/html），样本 `tests/test_listening.py:29`。
+5. **AI 适配停在 `--json`**：默认人读文本；`src/cli/mod.rs:52` 有 24 个旧名分支；设计表 39 条（`architecture.md:1408-1454`）带 alias；无 manifest / schema / next / brief / 游标。
+6. **终态设计没有服务面**：R3 写死“只有 CLI + JSON，没有 MCP、回环 HTTP、socket”（`architecture.md:31`、`decisions.md:446`）；`xxtd` 空壳；无鉴权 API、事件流、通知、部署物；D63 把验证码固定在人工交接（`decisions.md:545`），D49 已删 `CaptchaSolver`；新需求要 xxt 自身或 Agent 都能过挑战，要常驻服务与远程 Agent。
+7. **可复用**：契约语义与退出码（`src/cli/exit.rs:14`，12 个非零码 / 13 个 type）、FakeTransport + 20 份页面 fixture + insta 快照 + debug replay；六类预算与 `rate_state` 原子预占（`src/store/rate.rs`、`src/run/gate.rs`）；engine 的 8 态、pool、orphan、时钟注入与 19 个测试；临时根规则早已是 `<temp>/xxt/`（`architecture.md:647`、D56）；Wave3 四分支 B1/B2/B4/B6 的题目 / 资产 / 上传 / 验证码代码与测试未合入。
 
 ## 3 目标与边界
 
-### 3.1 分工
+### 3.1 六件事
+
+| 面 | 做什么 |
+|---|---|
+| 看 | 课程、章节、任务点、作业、question-set、资料列表；稳定 id |
+| 取 | 任何引用资产物化为 `path` + `sha256` + `bytes` + `mime` + `role`；音频优先；批量可 `--detach` |
+| 做 | answer-set 两段式提交；study 五类任务点跑到服务端 `isPassed`；可暂停恢复 |
+| 过 | 验证码 / 人机挑战 / 登录二次校验统一 challenge；Solver 链或 Agent 解；Gate 节奏、退避、风控、会话失效处理 |
+| 报 | 事件表 + 事务 outbox + Webhook；Agent 用 `events wait` 长轮询；可回放 |
+| 接 | `xxt serve` 常驻：HTTP `/v1` + Bearer 密钥 + 作用域；本机 CLI、远程 CLI、Agent、未来手机/平板都走同一 manifest |
+
+进核心的判据：服务“看、取、做”，或属于“过、报、接”的公共设施；其余不进核心。
+
+### 3.2 分工
 
 | 角色 | 负责 | 不负责 |
 |---|---|---|
-| Agent（任意外部模型 / ASR / 看图的模型） | 看题、听音频、理解、生成答案、决定优先级 | 平台协议、cookie、节奏、重试、落盘 |
-| xxt | 唯一的平台协议出口：会话、读、物化、写、节奏、风控、验证码交接、持久状态、证据 | 模型推理、转写、OCR、答题、判断题目对错 |
-| 操作者（人） | 首次登录提供密码；解验证码；运行 `temp clean` | 日常调用 |
+| Agent | 看题、听音频、理解、出答案、定优先级；可经 `captcha pending` / `answer` 解挑战 | 平台协议、cookie、节奏、重试、落盘、通知送达 |
+| xxt | 唯一平台出口：会话、读、物化、写、Gate 节奏、挑战编排、状态、证据、通知派发、HTTP API | 模型推理、转写、OCR、答题；不存密码、答案、验证码解 |
+| Solver（可选外部服务） | 按 Solver 契约解 challenge（HTTP / 命令）；由部署者配置 | 直接访问平台；答案不落库不写日志 |
+| 操作者（人） | 首次登录、部署、写配置、解验证码兜底、清临时文件 | 日常调用 |
+| 服务器 | 常驻承载 `serve`，对内嵌 worker、outbox、HTTP 负责 | SaaS 多租户 |
 
-### 3.2 AI 的三条动作
+### 3.3 非目标与大边界
 
-1. **看**：拿到课程、章节、任务点、作业题目（question-set）及其中引用的资产。
-2. **取**：把任何被引用的文件物化成本地路径：`path`、`sha256`、`bytes`、`mime`、`role`。音频排第一。
-3. **做**：交出 answer-set（preview → commit → 回查），或跑 study 把章节任务点做完：可暂停、可恢复、完成判据只有服务端 `isPassed`。
-
-进核心的判据：服务这三条动作，或属于资产获取（含考试听力的取证）。其余一律不进核心。
-
-### 3.3 非目标
-
-- 不在 xxt 内做模型调用、语音转写、OCR、答题；答案与理解永远由外部 agent 给出（延续 D52、D62）。
-- 不做人类界面：没有默认文本排版、没有 TUI、没有浏览器辅助（考试 assist 永久删除）、没有旧名 alias。
-- 不做常驻系统服务、不做多租户、不做通用学习通全功能客户端。
-- 课表、通知、云盘等只读功能及考试读写命令不进核心；需要时以同契约的独立只读包补，不改内核。考试听力页与音频下载与作业共用物化原语，列入取证。
+- 不在 xxt 内放模型权重、转写、OCR、答题；Solver 是外部可插拔适配器（HTTP / 命令），未配置时就是 `agent` 交接。
+- 不存账号密码；cookie 加密存库；答案与验证码答案只过内存。
+- 不提供公共多租户 SaaS / 代刷平台；服务器是个人或团队自托管，单节点 SQLite（schema 按 profile 隔离，留未来余地）。
+- v1 不做签到、手机 App、定时任务；`checkin` 包、scheduler、推送通道是后续包，不动内核。
+- 不做读快照缓存：限流时直接失败并给 Retry-After，不用旧数据冒充当前状态。
+- 课表、通知、云盘、考试命令不进核心；考试听力页与音频下载与作业共用物化原语，列入取证；考试 assist 永久删除。
+- 人类界面取消；`xxt login` 允许 TTY 隐藏提示密码（stderr），其余命令在非 TTY 下不交互。
 
 ## 4 目标架构
 
@@ -76,10 +83,15 @@
 
 ```mermaid
 flowchart TB
+  subgraph clients["入口"]
+    CLI["xxt CLI（本机 / --server）"]
+    HTTP["HTTP /v1（xxt serve）"]
+    MCPS["xxt mcp（可选）"]
+  end
   subgraph surface["surface/（xxt）"]
-    CLI["cli：clap，stdout 只有 JSON"]
-    MAN["manifest / schema"]
-    MCP["mcp：可选 feature"]
+    AUTH["auth：Bearer key → InvocationCtx"]
+    DISP["dispatcher：manifest → handler"]
+    RENDER["render：唯一 JSON / NDJSON 出口"]
   end
   subgraph packs["packs/（xxt）"]
     ACC["account"]
@@ -87,116 +99,148 @@ flowchart TB
     ANS["answer"]
     STU["study"]
     CAP["captcha"]
+    FUT["checkin（预留）"]
   end
   subgraph kernel["kernel/（xxt）"]
-    REG["registry：CommandSpec"]
-    RUN["runs：Store / Lease / WriteIntent"]
+    DRV["driver / Ctx"]
     GATE["Gate / Permit"]
-    BLOB["blobs：CAS"]
-    DRV["driver：按 kind 分派 + Ctx"]
-  end
-  subgraph adapter["chaoxing/（xxt）"]
-    EP["endpoints"]
-    PARSE["parsers / models"]
-    PLAT["Platform impl"]
+    RUNS["runs / lease / write_intents"]
+    CHAL["challenge + solver port"]
+    BLOB["CAS blobs"]
+    EVT["events / outbox"]
   end
   subgraph core["xxt-core（纯库，无 IO）"]
     CON["contract 类型 + JSON Schema"]
-    SM["run / step 状态与转移"]
-    ERR["错误分类 / 退出码 / manifest / 预算算术"]
+    SM["run / step / challenge 状态"]
+    ERR["错误 / 退出码 / manifest / 预算算术"]
+  end
+  subgraph adapter["chaoxing/（xxt）"]
+    API["endpoints / parsers / codecs"]
+    PLAT["Platform impl：transport + resolver"]
+  end
+  subgraph serve["serve/（xxt）"]
+    SUP["supervisor / workers / due scan"]
+    OUT["outbox dispatcher"]
+    OPS["GC / health / metrics"]
   end
   NET["学习通 HTTP"]
-  CLI --> packs
-  CLI --> RUN
-  MAN --> REG
-  MCP --> REG
+  CLI --> DISP
+  HTTP --> AUTH --> DISP
+  MCPS --> DISP
+  DISP --> packs
+  DISP --> RENDER
   packs --> DRV
-  packs --> PARSE
   packs --> CON
   DRV --> GATE
-  DRV --> RUN
+  DRV --> RUNS
+  DRV --> CHAL
   DRV --> BLOB
+  DRV --> EVT
   DRV --> PLAT
+  packs --> API
+  API --> PLAT
   PLAT --> NET
-  EP --> PLAT
-  REG --> CON
-  RUN --> SM
+  EVT --> OUT
+  SUP --> RUNS
+  RUNS --> SM
+  CHAL --> SM
 ```
 
-一个二进制 `xxt`。`xxt study start --detach` 或 `homework files --detach` 由同一可执行文件以隐藏子命令 `__worker <run-id>` 拉起后台进程，租约与心跳写 `runs`；不再有 `xxtd`。
-
-### 4.2 模块与依赖规则
+### 4.2 模块与方向规则
 
 | 单元 | 拥有 | 禁止 |
 |---|---|---|
-| `xxt-core`（库） | 契约类型与校验（纯内存，不读文件）、JSON Schema 派生、run / step 状态枚举与转移规则、预算与退避算术、错误分类与退出码映射、manifest 结构 | 任何 IO：tokio、reqwest、rusqlite、std::fs 写、std::net、clap |
-| `kernel/`（xxt） | CommandSpec 注册表、driver 与 Ctx、Gate / Permit、runs 仓储与租约、write_intents、blobs CAS、Platform trait | import packs / chaoxing / surface |
-| `chaoxing/`（xxt） | 全部端点 URL 与分类、HTML/JSON 解析、enc / 签名 / AES、`Platform` 实现（HTTP 与资产解析） | 业务编排、数据库、CLI 输出 |
-| `packs/`（xxt） | 5 个能力包的推进函数、命令定义、把 proto model 映射成契约类型 | 能力包互引；直接构造 HTTP；直接写库或文件；直接打印 |
-| `surface/`（xxt） | clap 参数树、唯一的 JSON 序列化出口、manifest / schema 输出、可选 MCP 适配 | 任何业务判断 |
-| `main.rs`（xxt） | 组装：配置 → 运行时 → 注册 5 个包 → CLI | 业务逻辑 |
+| `xxt-core`（纯库） | 契约类型与纯校验、JSON Schema 派生、run / step / challenge 状态与转移、Gate 预算算术、错误与退出码映射、manifest 结构 | tokio、reqwest、rusqlite、clap、`std::fs`、`std::net` |
+| `kernel`（xxt） | CommandSpec 注册表、dispatcher、driver / Ctx、Gate / Permit、runs + lease + write_intents、challenge 仓储与 Solver 端口、CAS blobs、events / outbox、API key 校验与作用域、TempRoot | import `packs` / `chaoxing` / `surface` / `serve` |
+| `chaoxing`（xxt） | 全部端点 URL 与分类、HTML / JSON 解析、enc / 签名 / AES、`Platform` 实现（平台 HTTP + 资产 resolver） | 业务编排、数据库、CLI 输出、通知 |
+| `packs`（xxt） | 5 个能力包的推进函数与命令定义；proto model → 契约类型；challenge 的 kind 校验 | 包互引；直接构造平台 HTTP；直接写库或文件；直接打印 |
+| `surface`（xxt） | clap 参数树、HTTP 路由（按 manifest 生成）、JSON / NDJSON 渲染、manifest / schema、可选 MCP | 业务判断 |
+| `serve`（xxt） | worker supervisor、到期扫描、outbox 派发、GC、health / metrics、优雅停机 | 第二套命令实现 |
+| `main.rs` | 组装依赖、启动 CLI 或 serve | 业务逻辑 |
 
-六条方向规则：
+方向规则（用一条扫 `src/` 依赖边的测试守）：
 
-1. `xxt-core` 不依赖本仓任何运行时模块；`kernel` 不依赖 `packs` / `chaoxing` / `surface`；它定义 `Platform` trait，`chaoxing` 去实现。
-2. `Platform::send(req, &Permit)` 必须带 `Permit`。`Permit` 不实现 `Clone`、字段私有，只能由 driver 内的 `Gate::reserve` 产生；driver 与 Gate 不对 packs 公开。
-3. `packs` 只通过 driver 给的 `Ctx` 工作：`ctx.read`（无状态）、`ctx.send`（仅 run 上下文，无 run 调用直接报错）、`ctx.materialize`（CAS，幂等）、`ctx.checkpoint`。包拿不到 `Platform`、`Gate`、`rusqlite`。
-4. `packs` 之间不互相 import。跨包共享的契约类型（`AssetRole`、`Question`、`AnswerSet` 等）只存在 `xxt-core`，全仓一份。
-5. `surface` 只调用注册表；所有 stdout 由 `surface::render` 一处写出；其他模块 grep 不到 `println!`。
-6. `main` 知道所有模块；运行时模块之间按依赖方向只朝内核。`cargo test` 里有一条扫 `src/` 的 `use` 边断言这六条。
+1. `xxt-core` 不依赖运行时；`kernel` 不依赖 `packs` / `chaoxing` / `surface` / `serve`；`Platform`、`Solver` 端口由 `kernel` 定义，运行时实现。
+2. `Platform::send(req, &Permit)` 必须带 `Permit`；`Permit` 字段私有、不可 Clone，只能由 driver 内的 `Gate::reserve` 产生，driver 与 Gate 不对 packs 公开。
+3. 整个进程只有三条出网路径：平台请求（driver → Gate / Permit → Platform）、Solver 请求（challenge → Solver 端口）、Webhook 送达（outbox dispatcher → 配置 URL）。packs 不拥有 HTTP client。
+4. `packs` 只经 `Ctx` 工作：`read`、`send`（仅 run 上下文）、`materialize`、`checkpoint`、`record_event`、`solve`；拿不到 Platform、Gate、rusqlite。
+5. `packs` 互不 import；跨包契约类型只在 `xxt-core` 定义一次（`AssetRole`、`Question`、`AnswerSet`、`Challenge` 等）。
+6. CLI、HTTP、MCP、worker 只调用同一个 `Dispatcher::invoke(id, args, InvocationCtx)`；HTTP 路由表由 manifest 生成，无第二条业务路由。
+7. `surface::render` 是唯一写 stdout 的地方；stderr 只放诊断；日志与错误不落密码、cookie、答案、验证码答案、API key。
+8. 临时文件只能经 `TempRoot`：根为 `std::env::temp_dir()/xxt`，无应用级覆盖；不得写 CWD、数据目录或自拼 temp 路径。
+9. 所有状态转换在单事务里改 `runs` 并写 `events`；匹配通道的 `outbox` 行同事务插入。没有“先改状态再补事件”。
+10. HTTP 唯一信任边界在 `surface::http`：校验 Bearer key、作用域、profile 绑定、profile 选择与限流后才构造 `InvocationCtx`；除 §5.2 的登录路径外，所有 kernel 仓储查询强制按 `InvocationCtx.profile_id` 过滤，blob 只在 profile 命名空间内解析。
 
-### 4.3 为什么是 2 个 package
+### 4.3 两个 package、一个 bin、两种模式
 
-- **xxt-core 保留为独立库**：契约与状态机需要编译期无 IO 的单元。现有 `AssetRole` 4 vs 8、`src/contract/answer_set.rs:5` 引 `std::fs` 正是没有纯核心的结果；库边界让这类漂移编译不过，状态机测试不需要数据库、网络和运行时。
-- **xxt-proto / xxt-engine 两个 crate 收回运行时**：它们只有一个内部消费者，独立 crate 换来的是从未兑现的 `CheckpointStore` / `EventSink` / `AnswerSource` 接口；engine 的 8 态与 pool 代码直接成为 `packs/study` 与 `kernel` 的模块。
-- 代价：多一个 `Cargo.toml` 与一层 core→runtime 的公开 API；换来契约/状态的纯度由编译器守住。
+- `xxt-core` 保留独立纯库：契约与状态机编译期无 IO，状态机测试不需要数据库和网络。没有这层，`AssetRole` 4 vs 8 与 contract 读文件这类漂移会复现。
+- `xxt-proto`、`xxt-engine` 收回运行时；`xxtd` 删除。常驻服务是同 bin 的 `xxt serve`，本机后台 worker 是同 bin 的隐藏 `__worker <run-id>`。
+- 代价：多一个 `Cargo.toml` 与一层 core → runtime 公开 API；换来契约 / 状态的纯度由编译器守住。
+
+| 模式 | 进程 | 调度 | 存储 | 入口 |
+|---|---|---|---|---|
+| 本机 CLI | 一次性 `xxt` | 前台执行；`--detach` 拉起 `__worker`；无自动唤醒，等下一次调用或 `run resume` | 本机数据目录 + 系统临时目录 | stdout JSON |
+| 常驻服务 | 单进程 `xxt serve` | 内嵌 supervisor：到期扫描、worker 池、outbox、GC | 同左；`serve.lock` 单实例 | HTTP `/v1` + 本机 CLI |
+| 远程 CLI | 客户端 `xxt --server` | 本地只做请求与 blob 下载 | 客户端本地临时目录 | HTTP `/v1` |
 
 ## 5 内核
 
-### 5.1 操作与步骤
+### 5.1 操作、步骤与唤醒
 
-删除按操作种类分叉的路径，所有平台交互走同一模型：
+- **durable run 三种**：`study`、`submit`、`materialize`（批量物化）。各有持久状态结构（`StudyState` / `SubmitState` / `MaterializeState`）和普通推进函数；driver 按 kind match 分派，不做通用 recipe trait。
+- **无状态读**：读命令一步完成，不落 `runs`，只消耗 Gate 预占。
+- **run 状态**：`running | waiting | done | failed | dead | cancelled`；`waiting_reason ∈ {answer, captcha, rate, window, manual, auth}`。`waiting(rate|window)` 写 `not_before`；`manual|auth` 等人工 / 新凭据，`answer|captcha` 等对应命令或 Solver。
+- **租约**：worker 认领写 `lease_owner` / `lease_until`（TTL 15 s，心跳 5 s）；`serve` 启动与周期扫描回收过期租约；本机进程死后等下一次调用接管。`runs_active` 部分唯一索引（profile_id, kind, input_digest，限 running / waiting）让重复 start 返回已有 run。
+- **步骤级写安全**：写步骤发送前把 intent（步骤名、请求摘要、业务键）写进 checkpoint 与 `write_intents`；返回后写 done。崩在两者之间是 `unknown`：先按该 kind 的回查逻辑读回服务端状态，再决定是否重发；非幂等写不自动重放。`write_intents` 以 `(profile_id, business_key)` 为主键，跨 run 挡重复提交；`business_key` 例如 `homework:<course>:<n>:<sha256(answer-set)>`。
+- **答案不落库**：`--input answers.json` 只在进程内存；`study answer` 认领租约后在同一调用里提交 quiz 并回查，不写 checkpoint / DB；没有 `--detach`。`--detach` 只给不带答案的 start / files / download；后台 worker 遇 quiz 只停 `waiting(answer)`。进程死在 quiz 写入中途时答案丢失，run 回 `waiting(answer)`，已发写由 `write_intents` 回查。
+- **唤醒**：`serve` 的 supervisor 每 ≤1 s 扫 `waiting(rate|window)` 中 `not_before<=now` 的行与过期租约，Notify 唤醒；本机 CLI 无守护，到点的 `rate|window` 及已解除挑战的 `waiting(captcha)` 由 `run resume` 或下一次 study 写调用扫起。`manual|auth` 只由 `run resume`（auth 需先 `login`）解除；`answer` 由 `study answer` 推进；`captcha` 在 challenge 消费或过期到退避点、`not_before` 为空或 ≤ now 时由 supervisor / `run resume` / 下一次 study 写调用认领重规划（首登校验不绑 run）。
+- **答案与状态同事务**：run 状态、checkpoint、event、outbox 行在一个 SQLite 事务里写。
 
-- **durable run 只有三种**：`study`（章节任务点）、`submit`（作业提交）、`materialize`（批量资产物化）。每种一个持久状态结构（`StudyState` / `SubmitState` / `MaterializeState`）和一个普通推进函数；driver 是 `match kind` 分派加循环，不做通用 recipe trait。第四种 durable 用例出现再抽象。
-- **无状态读**：读命令一个 step 完成，不落 `runs`，只消耗 Gate 的预占与时间。
-- **run 状态**：`running | waiting | done | failed | dead | cancelled`，`waiting_reason ∈ {answer, captcha, rate, window, manual}`。study 的 8 态映射进来：`queued` 是 `running` 未认领，`paused` 是 `waiting`，`skipped` 记在任务点层；`unconfirmed` 下沉为写步骤的 `unknown`。
-- **步骤级副作用安全**：写步骤发送前把 `intent`（步骤名、请求摘要、业务键）写进 run 的 checkpoint 与 `write_intents` 表，再发；返回后写 `done`。进程在两者之间死掉，重启后该步骤是 `unknown`，先跑该 kind 声明的回查，再决定是否重发。非幂等写不自动重放。`write_intents` 以 `(profile, business_key)` 为主键，跨 run 挡住重复提交（例如两次 `homework submit` 带同一份 answer-set）。
-- **租约**：worker 认领 run 写 `lease_owner` / `lease_until` 并周期续租；进程死掉后租约过期，下一次 study / run 调用可接管。`runs_active` 部分唯一索引（profile、kind、input_digest，限 running / waiting）让重复的 `study start` / 重复的 `homework files` 返回已有 run。
-- **答案不落库**：`--input answers.json` 的答案只在当次进程内存里；`study answer` 认领租约后在同一次调用里完成 quiz 的写入与回查，不把答案写进 checkpoint 或数据库。`--detach` 不允许携带答案；后台 worker 遇 quiz 只能停 `waiting(answer)`，等 `study answer` 现场提交。进程若死在 quiz 写入中途，答案丢失，run 回到 `waiting(answer)`，已发出的写由 `write_intents` 回查。
-- **等待与唤醒**：`waiting(answer)` 由 `study answer --input` 恢复；`waiting(captcha)` 由 `captcha answer` 消费挑战后在同一调用推进绑定的 run；worker 遇 `rate` 在进程内睡眠重试；`window` 或长时间等待写 `waiting_reason=window` 与 `not_before`，释放租约退出，之后由 `run resume` 或下一次 `study start` 扫到期 run 重新认领。没有常驻进程，也没有“到点自动”的隐含承诺。
+### 5.2 验证码、登录校验与风控
 
-### 5.2 Gate 与 Permit
+- **统一 challenge**：平台 9010 / 挑战页 / 登录二次校验（图形、滑块、点选、短信、邮件、未知）都生成 `captchas` 行：`id`（128 位随机）、`profile_id`（登录成功前可为 NULL）、`run_id`、`purpose`（platform / login）、`kind`、`scope`（端点）、`state`（`pending | solving | consumed | failed | expired`）、`payload`（JSON：prompt、上下文、资产 sha / mime / bytes；不含答案）、`context_enc`（仅登录：加密续跑上下文）、`solver`、`attempts`、`expires_at`、`lease_until`、`consumed_at`。挑战资产写进 CAS。
+- **触发**：`Platform` 把响应归成 `Signal::Captcha`。run 绑定 challenge（`run_id`）→ 发 `challenge.pending` 事件、run 进 `waiting(captcha)` 并释放租约。无状态读在命令内处理（见下）。登录校验 challenge 不发事件：Solver 链在该次 login 调用内解掉就当场完成登录，否则随 `account login` 响应返回 challenge 对象（purpose=login，新手机号时无 profile）。`expires_at` 到期置 `expired`，绑定 run 的 `not_before` 置为端点退避点；platform 挑战发 `challenge.expired`，到点后可重新请求生成新 challenge（受 Gate 限速）。
+- **Solver 链**：配置按 profile（或全局）给有序策略，例如 `["http:vision", "command:local", "agent"]`；未配置时默认 `agent`。
+  - `agent`：不自动解；purpose=platform 的 challenge 有 `challenge.pending` 事件与 Webhook 通知；Agent / 人用 `captcha pending` 取 challenge 与资产 blob 引用，`captcha answer <id> --input answer.json` 提交。
+  - `http:<name>`：POST `xxt.solver-request/v1`（challenge 元数据、kind、prompt、资产 mime + base64 data、过期时间；单次资产总量 ≤ 1 MiB，不带 URL）到配置 URL；`Authorization: Bearer <solver secret>`，非回环必须 HTTPS，超时 ≤ 20 s；读 `xxt.solver-answer/v1`。
+  - `command:<name>`：无 shell 执行配置的本地程序，stdin JSON、stdout JSON，超时与输出上限受控；资产给本机 CAS 路径与 sha。
+  - `builtin:<name>`：预留口，v1 不内置模型或算法。
+  - 每次尝试写 `captchas.attempts`；答案校验失败进下一策略；链路走尽停 `agent`。答案只过内存，不写库、不写日志。
+- **一次性消费**：Solver 与 `captcha answer` 同路：条件更新 `pending`，或 `solving` 且 `lease_until<now`，置 `solving` 并取 30 s 尝试租约；校验平台响应成功后置 `consumed`；错答 `attempts++` 回 `pending`，达上限 `failed`；过期置 `expired`。并发提交只有一个成功。崩在 `solving` 的行由 serve 扫描或下一次访问在租约过期后回收为 `pending`（过期则 `expired`）。
+- **读请求遇挑战**：Solver 链在调用内解掉则同一调用重试读并返回结果；交给 `agent` 时命令返回 `xxt.challenge/v1`（id、kind、payload、next），调用方 `captcha answer` 后重跑原读命令。读不落 runs，进程内不保留请求上下文。
+- **写步骤遇挑战**：不重放旧请求。Solver 在调用内解掉且输入仍在内存时，从步骤规划处重来：重新拉页、重新校验、重新生成写计划，再按 `write_intents` 回查决定是否发写（挑战不证明此前写未发出）。交给 `agent` 时本次调用结束：study 的 quiz 写步骤因答案不落库回到 `waiting(answer)`，无输入依赖的步骤留 `waiting(captcha)`；`submit` 的 run 记 `failed`（可重试，next = 同一答案重跑 `homework submit`）。`write_intents` 以业务键挡住已发写。绑定 run 的唤醒：serve 的 supervisor、`run resume` 与下一次 study 写调用在 challenge 已消费或过期且 `not_before IS NULL OR not_before<=now` 时，认领 `waiting(captcha)` 的 run 并重新规划挂起步骤。
+- **登录校验**：`account login` 需要短信 / 邮件 / 图形校验时，创建 purpose=login 的 `captchas` 行（`profile_id` 可为 NULL），把登录续跑上下文（cookie / 表单状态，非密码）用 master key AEAD 加密进 `context_enc`，返回 challenge 对象。`captcha answer` 消费失败 / 过期即结束；成功后解密上下文、提交校验，完成登录并写加密 cookie（新手机号此时才建 profile）。consumed / expired 后清空 `context_enc`。profile_id 非空的登录 challenge 按 profile 隔离；无 profile 的首登 challenge 只接受本机 CLI 或管理员身份。
+- **风控不止验证码**：Gate 六类预算 + 端点退避；沿用 D47 不做账号级全局停摆（无 `class='account'` 行），默认值可按 profile 在 config 覆盖。会话失效（3xx 到登录页 / 401）→ `waiting(auth)` + `session.expired` 事件，下一步是 `login` 后 `run resume`；CDN 资产失败只允许在官方域名列表内换路；ParseDrift 不重试。任何自动重试都不越过写安全规则。
 
-保留六类预算（Auth、Page、List、Media、Binary、Write）与端点级退避，规则继续按 architecture.md §12 与 D47；改变的是它们挂在唯一通道上：
+### 5.3 Gate 与 Permit
 
 - `Gate::reserve(profile, scope, class) -> Permit` 在 SQLite 事务里读写 `gates`；`Transport::send` 必须接收 `&Permit`。
-- 读页面、取图、音频 / 资料下载、上传、提交、multimedia/log 上报全部先拿 Permit；没有按路径豁免的“只读快通道”。
-- 响应由适配层归成 `Signal`：`Ok` / `Captcha` / `AuthExpired` / `RateLimited` / `ProtocolDrift` / `Transport`，driver 统一更新 strikes、退避和 run 的 `waiting_reason`。9010 进验证码包；3xx 到登录页判为确定未写入；ParseDrift 不重试。
-- 并发池只在 worker 内部，多个 worker 共享同一张 `gates` 表；两个进程不会同时认为“可以发”。
+- 六类预算：Auth、Page、List、Media、Binary、Write；页面、图片、音频 / 资料下载、上传、提交、multimedia / log 上报全部先拿 Permit，无“只读快通道”。
+- 平台响应归一为 `Signal`：`Ok` / `Captcha` / `AuthExpired` / `RateLimited` / `ProtocolDrift` / `Transport`；driver 统一更新 strikes、退避、`waiting_reason`。9010 走 challenge；3xx 登录页判确定未写入；ParseDrift 不重试。
+- worker 池并发默认 4（服务）/ 2（本机），全局共享一张 `gates` 表；不看“本进程空闲”就发请求。
 
-### 5.3 资产物化与 CAS
+### 5.4 资产、临时目录与跨端文件
 
-一个原语 `ctx.materialize(AssetSource) -> AssetEntry`，三个入口（`homework files`、`study files`、`course download`）共用：
+- **TempRoot**：`std::env::temp_dir()/xxt`（Windows `%TEMP%\xxt`，Unix `/tmp/xxt` 或 `$TMPDIR/xxt`）；不设应用级覆盖。子目录 `assets/<scope>/`（CAS，含挑战图；`<scope>` 是 profile id；首登的登录校验资产放 `_login`，仅本机 CLI / 管理员身份可读）与 `staging/`（上传临时，按 profile 隔离）。Unix 目录 0700 / 文件 0600；Windows 用用户 Temp 的 ACL。数据目录只放 `xxt.db`、`config.toml`、`master.key`、`serve.lock`。
+- **数据目录默认**：`XXT_HOME`；未设时 `$XDG_DATA_HOME/xxt` 或 `~/.local/share/xxt`（Windows `%LOCALAPPDATA%\xxt`）。服务部署设 `XXT_HOME=/var/lib/xxt`（systemd `StateDirectory=xxt`），或 `--data-dir` / 配置 `data_dir` 覆盖。CLI 与 serve 指向同一 `XXT_HOME` 才共享数据库。
+- **CAS**：`assets/<scope>/<sha256>.<ext>`，边下边算 sha256 与前 512 字节，嗅探 mime，原子 rename；同字节在 profile 内复用路径。单文件 200 MiB、每 profile 2 GiB 配额；`_login` 中的资产在对应 challenge consumed / expired 后清理。`temp clean` 与 GC 的保护集：未消费且未过期 challenge 引用的 blob、非终态 run checkpoint 引用的 blob、活跃 `write_intents` 引用的 blob；其余 blob 按 TTL 清理。
+- **Resolver**：`direct_url`（图片 CDN）、`objectid`（音频 / 附件：`GET /ananas/status/<objectid>` → `http`）、`material_id`（资料区签名跳转）；objectid 必须 `^[0-9a-f]{32}$`；每跳只允许 `chaoxing.com` / `chaoxingcdn.com` 及子域；text/html、json、xml 判失败。移植自 `audio.py:92-159`。mime 以字节嗅探为准，音频覆盖 mp3 / m4a / aac / wav / ogg / flac 等；不做转写、转码、抽帧。
+- **manifest**：每行 `role`、`qid`、`child_id`、`source`、`sha256`、`bytes`、`mime`、`status`、`path`（本机物化时的绝对临时路径）、失败 `error`。`path` 只指向 TempRoot；HTTP 响应省略 `path`，调用方按 `sha256` 取 `/v1/blobs/<sha256>`（只在当前 profile 命名空间解析）。
+- **批量与远程**：`homework files` / `course download` 支持 `--detach`，结果是 `materialize` run，`runs.result` 存 manifest，`run status` 取回。HTTP 响应不暴露服务器路径：行内改为 blob 引用（`GET /v1/blobs/<sha256>`）；远程 CLI 或本地 Agent 下载到自己机器的 TempRoot 并把 manifest 的 `path` 本地化。远程 answer-set 的附件用 `blob:sha256` 引用（先 `PUT /v1/blobs/<sha256>`），服务端只在当前 profile 的 CAS 解析，不接收服务器路径。若 blob 已被 OS 清掉：可从来源重建的按 `sha256` / 来源重新物化（幂等）；PUT 上传、无来源可重建的返回 `InputMissing`，重新 PUT 后再提交。
+- **同机共用**：同机 CLI 与 serve 用同一用户与同一系统临时目录，systemd unit 不开 `PrivateTmp`；只用 API 的部署不读该目录。
 
-- **来源**：`direct_url`（图片 CDN）、`objectid`（音频 / 附件，先 `GET /ananas/status/<objectid>` 取 `http`）、`material_id`（资料区 data_id 的签名跳转）。
-- **安全**：objectid 必须匹配 `^[0-9a-f]{32}$`；每一跳 URL 校验官方域名（`chaoxing.com` / `chaoxingcdn.com` 及子域，端口只允许默认），禁止跟随到站外；响应是 text/html / json / xml 直接判失败。移植自 `xuexitong-submit/xuexitong_submit/audio.py:92-159`。
-- **落盘**：流式下载到临时文件 → 边下边算 sha256 与前 512 字节 → 嗅探 mime → 校验大小上限 → 原子 rename 到 `<temp>/xxt/assets/<sha256>.<ext>`。同一份字节重复物化直接复用已有路径。`mime` 以字节嗅探为准，不靠后缀；音频覆盖 mp3 / m4a / aac / wav / ogg / flac 等，未知按 `application/octet-stream` 并显式标失败状态。
-- **manifest**：`asset-manifest` 列每一行的 `role`、`qid`、`child_id`、`source`、`path`、`sha256`、`bytes`、`mime`、`status`；失败项保留并带 `error`，不静默丢。stdout 永不放字节。
-- **音频是一等角色**：解析、契约、物化、测试四层用同一个 `role=audio`；真实听力页（含 `iframe.ans-insertaudio-module`，objectid 在 `data` 属性）必须有 fixture，否则不能宣称支持。考试听力页与音频下载纳入同一取证。
-- **批量**：`homework files` / `course download` 默认同步；加 `--detach` 变成 `materialize` run，完成结果（asset-manifest）写入 `runs.result`，由 `run status` 取回，避免 agent 工具调用超时。
-- 不做转写、不做转码、不做视频抽帧。
+### 5.5 契约、manifest 与参数语法
 
-### 5.4 契约与自描述
+- **一份源**：所有输入输出类型定义在 `xxt-core::contract`（serde + JsonSchema derive）；`xxt schema <id>` 输出；`schemas/` 由生成器产出并做 CI 差分；不手写 JSON schema。
+- **manifest**：`xxt manifest` 输出 `xxt.manifest/v1`；每条命令列 `id`（`homework.files` 形式）、`cli`（`["homework","files"]`）、`summary`、`scope`（read / act / admin）、`args` / `output` schema 引用、`effect`（read / materialize / write）、`idempotent`、`durable`、`pauses`。命令 id 是 CLI 词点分连接；例外是 `login`：id `account.login`、`cli` `["login"]`。HTTP 的 `GET /v1/manifest` 按 key 作用域过滤同一份清单。
+- **profile 选择与隔离**：除 `account login` 与首登 `captcha answer`（尚无 profile，按 §5.2 能力规则）外，所有用户数据命令作用于一个 profile。CLI 全局 `--profile <name|id>`，HTTP 头 `X-XXT-Profile`；绑定 profile 的 key 固定该 profile，带其他值 403；未绑定 key 必须显式给（该 key 全程只看到一个 profile 时可省）。解析结果写入 `InvocationCtx.profile_id`，内核查询与 blob 解析强制按它过滤。只有本机 CLI 或管理员身份能为新手机号创建 profile；`act` key 的 `account.login` 只能重登所选或绑定的已有 profile，不得创建或接管新手机号。
+- **参数是同一种逻辑对象**：manifest 的 args schema 描述逻辑输入（如 `{course, index, detach}` 或 `{phone, password}`）；CLI 只是语法层：位置参数 / flag，`--input <file>` 把文件内容装入对应字段；HTTP 直接 POST JSON。标记 `sensitive: true` 的字段不写入日志、错误、事件。
+- **输出**：每条命令 stdout 恰好一个 JSON 对象，`schema_version` 标识类型；失败 `xxt.error/v1` + 非零退出码；`events wait` 输出一页事件（`xxt.events/v1`），HTTP `stream=1` 输出 NDJSON `xxt.event/v1`。stdout 不放字节，二进制走 `path` / blob。
+- **错误可操作**：错误对象带 `code`、`message`、`retryable`、`next`（`command` / `retry` / `fix`）；waiting payload 带解除命令。退出码沿用现有 12 个非零码；HTTP 状态码映射：400 用法 / 输入 / 缺 profile 选择、401 鉴权、403 作用域 / profile、404 未知命令 / 跨 profile run 或 blob、409 冲突 / 歧义、422 校验、429 限流 / 风控（Retry-After）、5xx 传输 / 内部。
+- **窗口**：列表默认 `--view brief`、默认上限 50、`next_cursor`；`--view full` / `--cursor` 取全量；对象先索引后明细；大列表分页。
+- **非交互**：密码在 TTY 从 stderr 提示、隐藏读入；非 TTY 读 stdin 首行；其余敏感输入 `--input` 文件；不弹提示。
 
-- **一份源**：所有输入输出类型定义在 `xxt-core` 的 contract（serde + JsonSchema derive）；`xxt schema <id>` 输出 JSON Schema；`schemas/` 由生成器产出并做差分检查，删掉手写 JSON 与三处同步。文件读取（如 `--input answers.json`）留在运行时，core 只校验内存对象。
-- **一份自描述**：`xxt manifest` 输出 `xxt.manifest/v1`，逐条列出命令的 `name`、`summary`、`args` schema 引用、`output` schema 引用、`effect`（`read` / `materialize` / `write`）、`idempotent`、`durable`、`requires_auth`、`pauses`。Agent 启动后只读 manifest，用到哪条再取哪份 schema（渐进披露）。
-- **输出规则**：每条命令 stdout 恰好一个 JSON 对象，`schema_version` 标识其类型；失败时是 `xxt.error/v1` 且退出码非零；`run watch` 输出 NDJSON（每行 `xxt.event/v1`，末行终态事件）。stderr 不承载契约，只放诊断。`--json` 保留为隐藏空操作，不进 manifest 与帮助。
-- **错误可操作**：`error` 增加结构化 `next`：`{kind:"command", command:"..."}` 或 `{kind:"retry", after_ms}` 或 `{kind:"fix", field}`。每个 waiting 状态同样在 payload 里给出解除命令。退出码沿用现有 12 个非零码。
-- **窗口与 token**：列表命令默认 `--view brief`，只回摘要字段、`items` 有默认上限（如 50）、携带 `next_cursor`；`--view full` 或 `--cursor` 取全量。数据对象先给索引再给明细；二进制只给路径与摘要。
-- **非交互**：密码只从 stdin 读；答案、验证码答案通过 `--input <file>`；任何命令在非 TTY 下都不提示、不等待输入。
-- **MCP**：`xxt mcp` 是可选 feature 的 stdio 适配层，把 manifest 命令投影成 MCP 工具（`inputSchema` / `outputSchema` 取自派生 schema，注解取自 `effect` / `idempotent`），不复制业务逻辑。不依赖实验性的 MCP Tasks；长任务就是返回 run 句柄，宿主用 `run status` / `run watch` 轮询。
-
-### 5.5 存储
+### 5.6 存储：5 张核心表 + 3 张服务表
 
 ```sql
 -- 1 身份
@@ -208,9 +252,10 @@ profiles(id INTEGER PRIMARY KEY, phone TEXT NOT NULL UNIQUE, name TEXT NOT NULL 
 runs(id TEXT PRIMARY KEY, profile_id INTEGER NOT NULL REFERENCES profiles(id),
      kind TEXT NOT NULL CHECK (kind IN ('study','submit','materialize')),
      state TEXT NOT NULL CHECK (state IN ('running','waiting','done','failed','dead','cancelled')),
-     waiting_reason TEXT CHECK (waiting_reason IN ('answer','captcha','rate','window','manual')),
-     checkpoint TEXT NOT NULL, result TEXT, input_digest TEXT NOT NULL,
-     attempts INTEGER NOT NULL DEFAULT 0, lease_owner TEXT, lease_until INTEGER,
+     waiting_reason TEXT CHECK (waiting_reason IN ('answer','captcha','rate','window','manual','auth')),
+     not_before INTEGER, checkpoint TEXT NOT NULL, result TEXT,
+     input_digest TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+     lease_owner TEXT, lease_until INTEGER,
      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE UNIQUE INDEX runs_active ON runs(profile_id, kind, input_digest)
   WHERE state IN ('running','waiting');
@@ -220,191 +265,338 @@ gates(profile_id INTEGER NOT NULL, scope TEXT NOT NULL, class TEXT NOT NULL,
       next_at INTEGER NOT NULL, backoff_until INTEGER, strikes INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (profile_id, scope, class));
 
--- 4 验证码挑战：一次性、可过期、绑定触发它的请求与 run
-captchas(id TEXT PRIMARY KEY, profile_id INTEGER NOT NULL, run_id TEXT,
-         scope TEXT NOT NULL, class TEXT NOT NULL,
-         image_path TEXT NOT NULL, image_sha256 TEXT NOT NULL,
-         created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
-         consumed_at INTEGER, result TEXT);
+-- 4 challenge：image / slider / click / sms / email / unknown
+-- profile_id NULL 仅首登；run_id NULL 表示无绑定 run（首登校验、无状态读命令）
+captchas(id TEXT PRIMARY KEY, profile_id INTEGER, run_id TEXT,
+         purpose TEXT NOT NULL CHECK (purpose IN ('platform','login')),
+         kind TEXT NOT NULL, scope TEXT NOT NULL,
+         state TEXT NOT NULL CHECK (state IN ('pending','solving','consumed','failed','expired')),
+         payload TEXT NOT NULL, context_enc BLOB, solver TEXT NOT NULL,
+         attempts INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL,
+         lease_until INTEGER, created_at INTEGER NOT NULL,
+         consumed_at INTEGER, failed_at INTEGER);
 
--- 5 跨 run 的写幂等账本：业务键唯一，答案内容不进库
+-- 5 跨 run 的写幂等账本；答案和验证码答案不进库
 write_intents(profile_id INTEGER NOT NULL, business_key TEXT NOT NULL,
               run_id TEXT NOT NULL, step_key TEXT NOT NULL,
               request_digest TEXT NOT NULL,
               state TEXT NOT NULL CHECK (state IN ('intent','confirmed','unknown','failed')),
               response_ref TEXT, created_at INTEGER NOT NULL, confirmed_at INTEGER,
               PRIMARY KEY (profile_id, business_key));
+
+-- 6 API 密钥：只存 sha256 与前缀；scope 是 read / act / admin；profile_id 可空
+api_keys(id TEXT PRIMARY KEY, label TEXT NOT NULL, key_prefix TEXT NOT NULL,
+         key_hash TEXT NOT NULL UNIQUE, profile_id INTEGER, scopes TEXT NOT NULL,
+         created_at INTEGER NOT NULL, last_used_at INTEGER, revoked_at INTEGER);
+
+-- 7 事件日志：seq 全局递增，按 profile 过滤；保留 7 天或 N 行
+events(seq INTEGER PRIMARY KEY AUTOINCREMENT, profile_id INTEGER NOT NULL, run_id TEXT,
+       type TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL);
+
+-- 8 事务 outbox：每个事件 × 匹配通道一行
+outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, profile_id INTEGER NOT NULL,
+       event_seq INTEGER NOT NULL, channel TEXT NOT NULL,
+       state TEXT NOT NULL CHECK (state IN ('pending','delivering','delivered','dead')),
+       attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL,
+       lease_until INTEGER, last_error TEXT, created_at INTEGER NOT NULL, delivered_at INTEGER,
+       UNIQUE (event_seq, channel));
+
+CREATE INDEX runs_due ON runs(state, not_before);
+CREATE INDEX runs_profile_state ON runs(profile_id, state);
+CREATE INDEX events_profile_seq ON events(profile_id, seq);
+CREATE INDEX events_run_seq ON events(run_id, seq);
+CREATE INDEX outbox_due ON outbox(state, next_at);
+CREATE INDEX captchas_state ON captchas(state, expires_at);
+CREATE INDEX captchas_profile_state ON captchas(profile_id, state);
 ```
 
-- 7 张表 → 5 张：`jobs` / `pending_writes` / `control` 并入 `runs`；`rate_state` 更名 `gates`；删 `cache_page` / `cache_negative`（不再有 stale 读：限流时读直接失败并给 retry after，不用旧数据冒充当前状态）；新增 `captchas` 与 `write_intents`。schema 版本继续用 `PRAGMA user_version`。
-- 资产字节不进库，只走 CAS 文件；答案不落库（D62）；不存转写、抽帧产物。
+- 核心 5 表加服务 3 表；`events` + `outbox` + run 状态同事务写。challenge 认领用条件 UPDATE（`pending`，或 `solving` 且租约过期），一次只有一个调用成功；答案只过内存。
+- 读快照缓存不建；限流时读直接失败并给 retry after；没有 `cache_page` / `cache_negative`。
+- 资产字节不进库；答案、验证码答案不写库；密码不写库。`PRAGMA journal_mode=WAL; synchronous=NORMAL; temp_store=MEMORY; busy_timeout=5000`。schema 版本用 `PRAGMA user_version`，迁移按版本段前向。
+- 配置（非表）：`config.toml` 放 listen、limits、gate 覆盖、solver 链、webhook 通道；不设临时目录覆盖；密钥文件 0600，支持环境变量注入。
+
+### 5.7 事件与通知
+
+- **事件类型**：`run.waiting`（reason）、`run.done`、`run.failed`、`run.dead`、`run.cancelled`、`challenge.pending`、`challenge.expired`、`session.expired`。payload 只放 id、状态与下一步命令，不放题干、cookie、答案。`job-status` 与 `write-result` 带 `events_cursor`（结果事务提交时该 profile 的 `MAX(seq)`）。`events wait [--after <cursor>] [--run <id>] [--timeout 30]`：给 `--after` 时从游标往后回放并续等；省略 `--after` 且带 `--run` 时从该 run 保留窗口内最早事件回放；两者都无则从当前时刻起等新事件。超时或无事件时返回 `xxt.events/v1` 与 `next_cursor`；HTTP `GET /v1/events?after=&run=&wait=` 同语义，`stream=1` 时输出 NDJSON。游标早于保留窗口（7 天或 N 行）时返回 `EventsTruncated` 与最新游标。
+- **Outbox**：事件入表时按通道订阅（`events` 过滤 + profile 过滤）写 `outbox`；dispatcher 租约认领（`state=delivering`，启动回收过期 delivering），POST 后 2xx 记 delivered；失败按退避从 1 s 起逐次放大（上限 1 h），最多 8 次（可配）；耗尽记 `dead` 并记录 error；至少一次送达，接收方按 `X-XXT-Delivery` 去重。
+- **Webhook 契约**：`POST` JSON body：`{"schema_version":"xxt.webhook/v1","type":"run.waiting","seq":<event seq>,"created_at":...,"profile":<profile_id 整数>,"run_id":"...","data":{...}}`（没有 `id` 字段）；头：`X-XXT-Event`（类型）、`X-XXT-Delivery`（outbox 投递 id；接收方按它去重 ≥ 24 h）、`X-XXT-Timestamp`（unix 秒）、`X-XXT-Signature: v1=<hex HMAC-SHA256(secret, timestamp头部值 + "." + delivery id + "." + raw_body)>`。secret 是配置引用的文件原始 UTF-8 字节（保留末尾换行）；签名用常量时间比较；接收端校验 `|now − X-XXT-Timestamp| ≤ 300 s`，超出拒绝。超时 10 s，不跟重定向。URL 只来自配置，不由命令参数提供。
+- **通道扩展**：v1 只有 `webhook`；`Channel` 端口留给后续邮件 / 移动推送（APNs / FCM）/ 聊天机器人；新通道只实现派发，不改事件与命令。`xxt notify test [<channel>]` 是本地管理命令，立刻发一条测试事件并打印投递结果。
+
+### 5.8 `xxt serve` 与部署
+
+- **进程内角色**：HTTP 监听（默认 `127.0.0.1:7777`）、dispatcher、worker supervisor（默认 4 并发）、outbox dispatcher、GC（临时目录与 events 保留）、`/healthz` `/readyz` `/metrics`（metrics 需 admin key 或仅本机）。单实例由数据目录 `serve.lock` 锁住；本机 CLI 可与 serve 并存（WAL + 事务 + 租约），`xxt serve` 自己不能双开。
+- **生命周期**：启动做迁移与自检（DB 可写、临时目录可写、master key）；收到 SIGINT / SIGTERM 停止接新请求，worker 在安全点 checkpoint 并释放租约，outbox 排空到超时，关闭 DB；崩溃后下一次启动回收过期租约并续跑到期 run。
+- **鉴权**：`Authorization: Bearer <key>`；key 形如 `xxt_<prefix>_<secret>`，只在创建时显示一次，库里存 SHA-256 与前缀；作用域 `read`（读命令、物化、run status、events）、`act`（login、submit、study / captcha answer）、`admin`（本机管理；HTTP 默认不开放）；key 可绑定 profile。profile 解析按 §5.5：绑定 key 忽略别的选择并校验一致，未绑定 key 必须显式给 `X-XXT-Profile`；`act` key 不能创建或接管新手机号。每 key 令牌桶限流（默认 120 req/min，config 覆盖），超限 429 + Retry-After。非回环监听必须 TLS（内置 rustls 或反代）；`--allow-insecure` 仅测试。管理命令 `xxt key create --label ... --scope read,act [--profile p]` / `key list` / `key revoke <id>` 只在本机跑。
+- **HTTP API**：
+
+| 方法与路径 | 鉴权 | 语义 |
+|---|---|---|
+| `GET /v1/manifest` | key | 按作用域过滤的 manifest |
+| `GET /v1/schema/{id}` | key | JSON Schema |
+| `POST /v1/commands/{id}` | key（scope 匹配） | 与 CLI 同一 args / output / error；profile 由 key / 头解析（登录路径例外，见 §5.5）；durable 命令按 `(profile, 命令, canonical args)` 的 `input_digest` 复用活跃 run；写幂等由 `write_intents` 保证 |
+| `GET /v1/events?after=&run=&wait=` | key | 当前 profile 的事件长轮询；`stream=1` 出 NDJSON |
+| `GET /v1/runs/{id}` | key | 与 `run status` 同 `job-status`；不属于当前 profile 时 404 |
+| `GET /v1/blobs/{sha256}` | key | 只在当前 profile 命名空间读 CAS 字节（可 Range） |
+| `PUT /v1/blobs/{sha256}` | act | 上传 artifact 到当前 profile 命名空间，流式落临时文件并校验 sha / 大小（≤200 MiB）后入 CAS；复用 CAS 幂等；计入每 profile 2 GiB 配额 |
+| `GET /healthz`, `/readyz` | 无 | 存活 / 就绪；不泄露数据 |
+| `GET /metrics` | admin / 本机 | Prometheus 文本（可关） |
+
+- 错误信封与 CLI 相同，HTTP 状态按 §5.5 映射；响应带 `X-XXT-Request-Id`；不记录请求 body。`/v1/commands/{id}` 的 id 是 manifest 的点分 id（如 `homework.files`）。
+- **远程 CLI**：`xxt --server https://host --key-file <file> <命令>`（或 `XXT_API_KEY`）；先取 manifest，再 POST 命令；遇到 asset-manifest 自动把所有 blob 下载到**本机** TempRoot 并把 `path` 本地化；watch / wait 用长轮询 / NDJSON；HTTP 错误映射回同一退出码表。key 不出现在命令行参数与日志。
+- **配置样例**（`/etc/xxt/xxt.toml`，节选）：
+
+```toml
+[server]
+listen = "127.0.0.1:7777"
+# data_dir = "/var/lib/xxt"        # 默认按平台；也可 --data-dir（临时目录固定 std::env::temp_dir()/xxt）
+[limits]
+workers = 4
+api_rate_per_min = 120
+[solver]
+chain = ["http:vision", "agent"]   # 可选 http:<name> / command:<name> / agent
+[solver.http.vision]
+url = "http://127.0.0.1:9000/solve"
+timeout_ms = 20000
+[notify.webhooks.ops]
+url = "https://hooks.example/xxx"
+secret_file = "/etc/xxt/wh.secret"
+events = ["run.waiting", "run.done", "run.dead", "challenge.pending", "session.expired"]
+```
+
+- **部署**：单二进制；systemd `Environment=XXT_HOME=/var/lib/xxt`、`ExecStart=/usr/local/bin/xxt serve --config /etc/xxt/xxt.toml`、`StateDirectory=xxt`、`NoNewPrivileges=true`、`ProtectSystem=strict`（不开 `PrivateTmp`，同机 CLI 要读 TempRoot），日志到 stdout / journald；Docker 多阶段构建 → distroless，`/data` 卷保存数据目录并设 `XXT_HOME=/data`，`EXPOSE 7777`，不把临时目录做成跨机共享卷。TLS 交给 Caddy / Nginx 反代（或内置 rustls）；默认只监听回环，公网必须 HTTPS + key。备份 = `xxt.db` + `master.key`（分开保管）；临时目录无需备份。
 
 ## 6 模块与命令面
 
-5 个能力包：
+5 个能力包 + 1 个未来包位：
 
 | 包 | 负责 | 命令 |
 |---|---|---|
-| `account` | profile、登录、会话状态、自检 | `login`、`account status`、`doctor` |
-| `library` | 课程结构、任务点、资料区、作业与题目；`files` / `download` 调内核 `materialize` | `course list`、`course show`、`course materials`、`course download`、`homework list`、`homework show`、`homework questions`、`homework files` |
+| `account` | profile、登录（含登录校验）、会话状态、自检 | `login`、`account status`、`doctor` |
+| `library` | 课程、任务点、资料、作业、题目；物化调用内核 | `course list`、`course show`、`course materials`、`course download`、`homework list`、`homework show`、`homework questions`、`homework files` |
 | `answer` | answer-set 校验、preview、commit、回查 | `homework submit` |
-| `study` | 5 类任务点推进、quiz 停顿、worker | `study start`、`study pending`、`study answer`、`study files`、`study pause` |
-| `captcha` | 挑战物化、一次性消费、唤醒绑定 run | `captcha image`、`captcha answer` |
+| `study` | 五类任务点推进、quiz 停顿、worker | `study start`、`study pending`、`study answer`、`study files`、`study pause` |
+| `captcha` | challenge 列表与答案校验、Solver 链 | `captcha pending`、`captcha answer` |
+| `checkin`（预留） | 签到：challenge 输入、调度触发、移动端协同 | 后续包 |
 
-通用 run 控制（内核提供）：`run status`、`run watch`、`run resume`。meta（surface 直接提供）：`manifest`、`schema`、`temp clean`。共 25 条；另有隐藏的 `xxt __worker <run-id>`，不进 manifest。
+通用控制（内核 / surface 提供）：`run status`、`run resume`、`events wait`、`manifest`、`schema`、`temp clean`。共 25 条 Agent 命令 + 隐藏 `__worker <run-id>`。
 
-| # | 命令 | 输出类型 | 备注 |
+| # | 命令（CLI 语法） | 输出类型 | 备注 |
 |---|---|---|---|
-| 1 | `xxt login --phone <p>` | `xxt.result/v1` | 密码从 stdin 读一行 |
-| 2 | `xxt account status [--probe]` | `xxt.account-status/v1` | 合并 whoami；含登录态、gates 摘要、active runs |
-| 3 | `xxt doctor` | `xxt.diagnostic/v1` | 本地自检 |
+| 1 | `xxt login --phone <p>` | `xxt.result/v1` 或 `xxt.challenge/v1` | TTY 隐藏输入；非 TTY 读 stdin；不存密码；profile 走全局 `--profile`；新手机号只在本机 CLI 或 admin key 下建 profile |
+| 2 | `xxt account status [--probe]` | `xxt.account-status/v1` | 原 whoami 合并；profile 列表、登录态、gates 摘要、active runs |
+| 3 | `xxt doctor` | `xxt.diagnostic/v1` | 本机 / 服务自检（DB、temp、key、可选 probe） |
 | 4 | `xxt course list` | `xxt.course-list/v1` | |
-| 5 | `xxt course show <course>` | `xxt.course-detail/v1` | 合并 progress / chapters / plan：章节、任务点、进度、完成策略 |
-| 6 | `xxt course materials <course>` | `xxt.material-list/v1` | 资料区列表 |
-| 7 | `xxt course download <course> [--material <id>] [--detach]` | `xxt.asset-manifest/v1` 或 `xxt.job-status/v1` | 资料物化（音频在这里也有入口） |
+| 5 | `xxt course show <course>` | `xxt.course-detail/v1` | 合并 progress / chapters / plan：章节、任务点、进度、策略 |
+| 6 | `xxt course materials <course>` | `xxt.material-list/v1` | 资料区 |
+| 7 | `xxt course download <course> [--material <id>] [--detach]` | `xxt.asset-manifest/v1` 或 `xxt.job-status/v1` | 资料物化 |
 | 8 | `xxt homework list <course>` | `xxt.homework-list/v1` | |
 | 9 | `xxt homework show <course> <n>` | `xxt.homework-detail/v1` | 合并 info |
 | 10 | `xxt homework questions <course> <n>` | `xxt.question-set/v1` | 不下载字节 |
 | 11 | `xxt homework files <course> <n> [--detach]` | `xxt.asset-manifest/v1` 或 `xxt.job-status/v1` | 物化题目引用资产 |
 | 12 | `xxt homework submit <course> <n> --input answers.json [--dry-run\|--yes]` | `xxt.write-preview/v1` / `xxt.write-result/v1` | 两段式；写走 `write_intents` |
 | 13 | `xxt study start <course> [--input answers.json\|--detach]` | `xxt.job-status/v1` 或 `xxt.question-set/v1` | `--input` 与 `--detach` 互斥；活跃 run 复用 |
-| 14 | `xxt study pending` | `xxt.study-pending/v1` | 列出 waiting(answer) 的 run 与 question-set |
-| 15 | `xxt study answer <run> --input answers.json [--detach]` | `xxt.job-status/v1` | 不落答案；当场认领并写 quiz、回查 |
+| 14 | `xxt study pending` | `xxt.study-pending/v1` | waiting(answer) 的 run 与 question-set |
+| 15 | `xxt study answer <run> --input answers.json` | `xxt.job-status/v1` | 不落答案；当场认领并写 quiz、回查；无 `--detach`；遇挑战不重放已发写 |
 | 16 | `xxt study files <run>` | `xxt.asset-manifest/v1` | 物化待答题目的音频 / 图片 / 附件 |
-| 17 | `xxt study pause [<run>] --reason manual\|window` | `xxt.job-status/v1` | 不带 run 暂停全部 |
-| 18 | `xxt run status [<run>]` | `xxt.job-status/v1` | 任意 durable run；完成时带 `result` |
-| 19 | `xxt run watch [<run>]` | NDJSON `xxt.event/v1` | 本地尾随 run 状态，不发网络 |
-| 20 | `xxt run resume <run>` | `xxt.job-status/v1` | 只接受 waiting(window / rate / manual)；answer / captcha 会指向对应命令 |
-| 21 | `xxt captcha image` | `xxt.captcha-challenge/v1` | 挑战图物化到 CAS，写 `captchas` |
-| 22 | `xxt captcha answer --input captcha-answer.json` | `xxt.captcha-result/v1` | 原子消费挑战；绑定 run 时当场推进 |
-| 23 | `xxt manifest` | `xxt.manifest/v1` | 自描述 |
+| 17 | `xxt study pause [<run>] --reason manual` | `xxt.job-status/v1` | 不带 run 暂停全部；`window` 由 worker 自置 `not_before`，不归 pause |
+| 18 | `xxt run status [<run>]` | `xxt.job-status/v1` | 任意 durable run；完成时带 `result`；带 `events_cursor` |
+| 19 | `xxt run resume <run>` | `xxt.job-status/v1` | 接受 waiting(window / rate / manual / auth)，以及 challenge 已消费或过期到点的 waiting(captcha)；waiting(answer) 走 study answer |
+| 20 | `xxt events wait [--after <cursor>] [--run <id>] [--timeout 30]` | `xxt.events/v1` | 长轮询；带 `--run` 省略 `--after` 时回放该 run 保留窗口，都无则从当前时刻起等新事件；游标过旧返回 `EventsTruncated` |
+| 21 | `xxt captcha pending [--run <id>]` | `xxt.challenge-list/v1` | 待解 challenge 与资产 blob 引用 |
+| 22 | `xxt captcha answer <id> --input answer.json` | `xxt.challenge-result/v1` | 一次性消费（`pending`→`solving`→`consumed`）；登录校验与 run 共用；platform 挑战消费后解除绑定 run 等待，由 serve / `run resume` / 下一次 study 写调用重规划；login 挑战完成登录 |
+| 23 | `xxt manifest` | `xxt.manifest/v1` | 自描述；HTTP 按 key 过滤 |
 | 24 | `xxt schema <id>` | `xxt.schema/v1` | JSON Schema |
-| 25 | `xxt temp clean [--older-than 7d] [--dry-run]` | `xxt.result/v1` | 清 CAS 与 staging |
+| 25 | `xxt temp clean [--older-than 7d] [--dry-run]` | `xxt.result/v1` | 清 TempRoot 中过期物；保护未消费未过期 challenge、非终态 run checkpoint、活跃 `write_intents` 引用的 blob |
 
-删除与后置：
+本机管理面（不进远程 manifest）：`xxt serve`、`xxt key create|list|revoke`、`xxt notify test [<channel>]`、隐藏 `__worker`。
 
-| 对象 | 处置 | 理由 |
-|---|---|---|
-| 24 个旧名与设计表 39 条里的迁移项（`courses` / `progress` / `chapters` / `hw` / `hw-ls` / `hw-info` / `notice` / `today` / `pan` / `brush` / `tmp gc` / `auth *` / `status` / `task resume` …） | 删除，不做 alias | 新二进制没有旧调用方；alias 只服务旧脚本 |
-| 人类排版、`xxt ui`、考试 assist | 删除 | AI-only；人类需要时用 `jq` 或旧实现 |
-| `schedule`、`notice`、`cloud-drive`、`exam list/questions/files/submit` | 不进核心；考试听力页与音频下载列入取证；命令后续以同契约只读包加（考试提交协议未验证） | 不直接服务三条动作 |
-| `study probe` | M1 五个未决项收口前保留在 dev 构建（不进 manifest）；收口后删除 | 刷课协议实测还需要它 |
-| `--replay`、`account migrate` | dev feature 或独立脚本 | 开发 / 一次性工具 |
-| `course progress` / `chapters` / `study plan` / `homework info` / `task resume` | 合并进 `course show` / `homework show` / `study pending` / `run resume` | 同类信息一个入口 |
-| `--json` | 隐藏空操作，不进帮助与 manifest | 少改现有验收脚本 |
-| `xxtd` | 删除；同 bin `__worker` 取代 | 一个二进制；租约解决多进程 |
+删除 / 后置：
 
-## 7 两条主线的端到端
+| 对象 | 处置 |
+|---|---|
+| 24 个旧名与 39 条表内 alias（`courses` / `progress` / `chapters` / `hw` / `hw-ls` / `hw-info` / `notice` / `today` / `pan` / `brush` / `tmp gc` / `auth *` / `status` / `task resume` …） | 删除，不做 alias |
+| 人类排版、`xxt ui`、考试 assist | 删除 |
+| `schedule`、`notice`、`cloud-drive`、`exam questions/files/submit` | 不进核心；考试听力页与音频下载纳入物化取证；命令后续以同契约只读包加 |
+| `study probe`、`--replay`、`account migrate` | 只留 dev feature（不进 manifest）；`study probe` 到 M1 未决项收口后删 |
+| `course progress / chapters / study plan / homework info / task resume` | 合并进 `course show` / `homework show` / `study pending` / `run resume` |
+| `--json` | 隐藏空操作，不进帮助与 manifest |
+| `xxtd` | 删除；`__worker` 与 `serve` 取代 |
 
-### 7.1 获取音频文件
+## 7 主线端到端
+
+### 7.1 获取音频（本机与远程）
 
 ```mermaid
 sequenceDiagram
-  participant A as Agent
-  participant X as xxt
+  participant A as Agent / CLI
+  participant X as xxt（CLI 或 serve）
   participant P as 学习通
-  A->>X: xxt homework questions <course> <n>
+  A->>X: homework questions <course> <n>
   X->>P: GET 作答页（Gate: Page）
   P-->>X: HTML
   X-->>A: question-set（audio 引用：qid、objectid、role=audio）
-  A->>X: xxt homework files <course> <n>
+  A->>X: homework files <course> <n>
   loop 每个 asset
     X->>X: Gate.reserve(Binary) → Permit
     X->>P: GET /ananas/status/<objectid>
     P-->>X: {"http": ".../x.mp3"}
     X->>P: GET 音频（官方域名白名单，逐跳校验）
     P-->>X: 字节流
-    X->>X: 嗅探 mime、sha256、原子写 CAS
+    X->>X: 嗅探 mime、流式 sha256、原子写 CAS
   end
-  X-->>A: asset-manifest（path、sha256、bytes、mime、role、qid）
+  X-->>A: asset-manifest（sha256、bytes、mime、role；本机 path / 远程 blob 引用）
 ```
 
-资料区音频走 `course materials` → `course download`；刷课 quiz 的听力音频走 `study pending` → `study files`；考试听力音频共用同一 resolver 与 manifest 契约（切片 3 取证）。四条路径共用同一个 `materialize` 原语。
+资料区音频走 `course materials` → `course download`；刷课 quiz 走 `study pending` → `study files`；考试听力走同一 resolver。远程 Agent 从 `GET /v1/blobs/<sha256>` 取字节，远程 CLI 自动下载到本机 TempRoot 并把 `path` 本地化；服务器上的路径永不出现在 HTTP 响应。
 
-### 7.2 刷课
+### 7.2 刷课、验证码与通知
 
 ```mermaid
 stateDiagram-v2
-  [*] --> running: study start / __worker 认领
-  running --> waiting: quiz 无答案 / captcha / rate / window / manual
-  waiting --> running: study answer / captcha answer / run resume
+  [*] --> running: study start / worker 认领
+  running --> waiting: quiz 无答案 / captcha / rate / window / manual / auth
+  waiting --> running: study answer / captcha answer / run resume / Solver 成功
   running --> done: 所有任务点 isPassed
   running --> failed: 可恢复错误耗尽
   failed --> dead: attempts 达上限
   running --> cancelled
 ```
 
-- `study start <course>` 从 `course show` 同源的任务点列表建 `StudyState`（每个任务点一条：`pending | running | passed | skipped | blocked | failed`）。worker 逐个处理 video / audio / document / read / quiz 五类，按 Media 与 Page 节奏经 Gate 上报，完成后以服务端 `isPassed` 为准写回 checkpoint。本地 checkpoint 只回答“下次从哪继续”，真实起点以服务端 `PlayTime` 为准（沿用 architecture.md §9.3）。
-- 无预载答案遇 quiz：物化该任务点 question-set（资产引用不下载），run 置 `waiting(answer)`；`study pending` 暴露它，agent 用 `study answer` 现场喂 answer-set（不落库），同一次调用完成写入与回查后继续。`study files <run>` 按需取音频。
-- 遇验证码：run 置 `waiting(captcha)`，挑战写 `captchas`、图物化进 CAS；`captcha image` / `captcha answer` 交接，挑战一次性消费；写请求不自动重放。
-- `--detach`：同 bin 隐藏 worker 后台跑；没有 daemon、没有内存状态；kill -9 后下一次 study / run 调用接管租约并续跑，写步骤的 unknown 先回查。
-- window / rate：worker 短等（rate）在进程内睡眠；window 释放租约写 `waiting(window)` + `not_before`，agent 到点调 `run resume`。
+- `study start <course>` 建 `StudyState`（任务点状态表）；worker 逐类推进，按 Media / Page 经 Gate；以服务端 `isPassed` 写回 checkpoint。遇 quiz 无答案 → 物化 question-set → `waiting(answer)` + `run.waiting` 事件；Agent 用 `study pending` + `study answer` 现场提交（不落库）。
+- 遇挑战 → 建 `captchas` 行；platform challenge 发 `challenge.pending` 事件、run 进 `waiting(captcha)` 并释放租约。Solver 链自动尝试；解掉则从规划处重来（重新拉页、校验、按 `write_intents` 回查后发写）。链落到 `agent` 时，Webhook 通知操作者或 Agent 用 `captcha pending` / `captcha answer`；`captcha answer` 成功后一次性消费并解除绑定 run 的等待（serve 的 supervisor 或下一次 `run resume` / study 写调用重新规划挂起步骤，写请求先按 `write_intents` 回查）。无输入依赖的步骤留在 `waiting(captcha)`，quiz 步骤回 `waiting(answer)`，submit run 记 `failed` 待重跑。过期则退避后重新触发。
+- 会话过期 → `waiting(auth)` + `session.expired` 事件；Agent 用 `login` 重新登录后 `run resume`。
+- `--detach`：本机拉起同 bin `__worker`；在 `serve` 中 run 由内嵌 supervisor 认领。kill -9 后等租约过期，下一次调用或 serve 扫描接管，`unknown` 写先回查。
+- 提醒：`study start` 返回 run id 与 `events_cursor`；Agent / 本地客户端用 `events wait --after <cursor> --run <id>` 不漏掉调用间隙的事件，操作用 Webhook 收 `run.waiting` / `run.done` / `challenge.pending` / `session.expired`。
 
-### 7.3 提交
+### 7.3 登录
 
-`homework submit --dry-run` 校验 answer-set，回 `write-preview`（planned uploads 与字段，无写请求）；`--yes` 建 `submit` run：`validate → upload artifacts → submit → verify`。每一步发送前写 intent，返回后写 done；`write_intents` 以 `(profile, business_key)` 挡住重复提交；崩溃或超时落在 unknown 时先回查已提交状态，确认未写入才允许重发。同一 `(course, homework, input_digest)` 的重复提交返回该 run 的结果。答案同样只在当次进程内存，不写库。
+- 人：`xxt login --phone <p>` → TTY 隐藏读密码 → 成功写加密 cookie，返回 `account-status`；若平台要图形 / 滑块 / 短信校验，创建 purpose=login 的 challenge，把 cookie / 表单续跑上下文用 master key 加密进 `context_enc`（不存密码），在本次响应返回 challenge；`captcha answer` 消费后解密上下文并完成登录。consumed / expired 即清空 `context_enc`。
+- Agent：用户把账号密码交给 Agent；Agent 用同一命令（stdin）或 `POST /v1/commands/account.login`（TLS JSON，`password` 标 `sensitive`）。服务器不在 argv、日志、事件、数据库里留密码；只存加密 cookie。未绑定 act key 只能登录所选 / 绑定 profile，新手机号只由本机 CLI 或 admin key 建 profile。
+- 登录校验的 challenge 不发事件（首登尚无 profile），由 Solver 链在本次 login 调用内解掉；链路落到 `agent` 就随响应交回 challenge，由 `captcha answer` 继续。
+- 会话失效：事件 + `waiting(auth)`；由持有凭据的 Agent / 操作者重新 login，再 `run resume`。
 
-## 8 备选方案
+### 7.4 远程 Agent 的一天
+
+```mermaid
+sequenceDiagram
+  participant L as 本地 Agent
+  participant S as 云服务器 xxt serve
+  participant P as 学习通
+  L->>S: GET /v1/manifest（Bearer key）
+  S-->>L: 作用域内的 25 条命令与 schema 引用
+  L->>S: POST /v1/commands/study.start {course}
+  S->>P: 读课程任务点 + 上报（Gate / Permit）
+  S-->>L: {run_id, state: waiting, waiting_reason: captcha}
+  S-->>L: Webhook / events：challenge.pending
+  L->>S: POST /v1/commands/captcha.pending
+  S-->>L: challenge + blob 引用
+  L->>S: GET /v1/blobs/<sha>（挑战图）
+  L->>S: POST /v1/commands/captcha.answer {id, answer}
+  S->>P: 校验并继续任务点
+  S-->>L: events.wait：run.done
+  L->>S: POST /v1/commands/homework.files {course, n}
+  S-->>L: asset-manifest（blob 引用）
+  L->>S: GET /v1/blobs/<sha>（下载到本地 Temp）
+```
+
+## 8 性能与质量目标
+
+“极限”以可测预算为准；下表均为目标，尚未实测，落地时用基准脚本测量并按“改一变量→复测”保住。
+
+| 维度 | 目标 | 做法 / 验证 |
+|---|---|---|
+| 本机 CLI 开销 | `manifest` / `schema` p50 ≤ 15 ms、p95 ≤ 40 ms；开库命令 p50 ≤ 40 ms、p95 ≤ 100 ms（4 核 SSD） | 常驻进程外的冷启动基准（超时测量脚本，CI 记录 p50/p95） |
+| HTTP 服务开销 | 不含上游与平台等待，p50 ≤ 5 ms、p95 ≤ 20 ms；事件从提交到长轮询唤醒 ≤ 200 ms | loopback 基准；Notify 唤醒代替轮询 sleep |
+| 播放 / 上报调度 | 到期扫描抖动 ≤ 1 s；租约 15 s、心跳 5 s；崩溃后 ≤ 20 s 恢复 | 注入时钟 / 杀进程测试；`runs(state, not_before)` 索引 |
+| 下载与内存 | 流式，不整文件入内存；每传输缓冲 ≤ 2 MiB；sha256 边下边算；吞吐 ≥ 同链路 curl 的 90% | 大文件 fixture；`serve` 空闲 RSS 目标 ≤ 50 MB（未验证） |
+| 写吞吐与安全 | 每个状态转换 1 个事务；WAL 并发读；事务提交到事件可见 ≤ 50 ms | SQLite WAL / `synchronous=NORMAL` / `temp_store=MEMORY`；事件 + outbox 同事务 |
+| 准确 | 所有输出过 schema；未知写 100% 先回查再重发；重复 start / submit 不产生第二次写 | 故障注入：intent 后、发送后、记录前杀进程；FakeTransport 计数 |
+| 通知 | Webhook 提交后首次尝试 p95 ≤ 1 s（serve 运行中）；失败按退避重试，耗尽进死信；至少一次 | 事务 outbox；注入 5xx / 超时；签名与去重测试 |
+| Token 效率 | 列表 brief 默认 ≤ 50 项；同内容不重复内联；二进制只给引用；典型流程 ≤ 2 次 manifest/schema 获取 | fixture 计数与路由日志 |
+| 可观测 | 指标：gate 等待直方图、run 各状态数、outbox 延迟 / 重试、租约过期、请求 p95 | `/metrics` + 结构化日志；日志过滤敏感字段 |
+| 依赖与产物 | 单 bin 发布；release LTO / strip；不引入外部服务（DB / MQ / 缓存） | 依赖清单与构建脚本；启动 smoke |
+
+## 9 备选方案
 
 | 方案 | 形状 | 优点 | 失败点 | 结论 |
 |---|---|---|---|---|
-| A 本提案：xxt-core + 运行时单 bin + 操作内核 + 5 能力包 | 见 §4–§7 | 一条出网通道；一套状态；公开面可自描述；命令面 39 → 25 | 要动现有骨架；需重写正本与部分测试 | 采用 |
-| B 沿用 R3 三包 + 把 Gate / engine 接上 | 当前骨架小步补线 | 改动小；契约与测试资产直接继承 | 六条执行路径、三份契约副本、7 表、2 bin、39 命令与 alias、human 输出都保留；靠更多 grep 和文档纪律对齐 | 作为迁移期中间态，不作为终态 |
-| C 声明式流程 DSL（端点流程写成数据，解释执行） | 所有能力由 YAML/JSON 流程描述 | 加端点是加数据；极限精简 | 签名、隐藏字段、多跳跳转、会话耦合、HTML 解析仍需 Rust；类型与可调试性下降 | 只借“端点是数据表”，不做 DSL |
-| D 无状态工具，agent 自己编排循环 | 只有原子读写命令 | 最薄 | 跨小时刷课、节奏、风控、写幂等、验证码等待全落给 agent；agent 崩溃即丢进度、重复写 | 读路径保留无状态；写与 study 必须 durable |
-| E daemon 优先（常驻服务 + IPC） | 本地服务进程，CLI 只是客户端 | 并发、状态集中 | 安装 / 生命周期 / 跨平台（Windows）负担；SQLite + 同 bin worker 已够 | 不采用 |
-| F MCP 优先 | 只做 MCP server | 宿主接入方便 | shell agent 与脚本不可用；调试与分发绑定宿主 | 作为可选适配层，不做主面 |
+| A 本方案：两包一 bin，本地 CLI + `xxt serve`，manifest-RPC API，8 表 | §4–§6 | 一个 dispatcher、一份 manifest、一套状态；本地与云端同构 | 需改骨架与拆 D 条款 | 采用 |
+| B 保留 R3 三包，另加服务与验证码补丁 | 旧骨架补线 | 改动小 | 六条执行路径、三份契约副本、7 表仍留；HTTP/通知/挑战再复制一套逻辑风险高 | 只作迁移中间态 |
+| C REST 资源型 API（CRUD `/courses`、`/homeworks`...） | 每个资源一套路由与 DTO | 对传统客户端亲切 | 与命令面双份 schema / 校验；manifest 失效；改一处要改两处 | 不做；只保留 commands + events + blobs 资源 |
+| D 独立 `xxtd` 守护 + 客户端 IPC | 两套进程模型 | 职责清晰 | 两套生命周期与版本；单机本地场景重；Windows 服务负担 | 不用；`serve` 与 `__worker` 同 bin |
+| E 外部 PostgreSQL / Redis / 队列 | 云原生 | 多节点扩展 | 部署重、故障面大；个人/团队单节点不需要 | v1 不用；存储边界留未来 |
+| F 验证码只交接 / 内置 OCR | 两个极端 | 最简单 / 最自动 | 只交接不满足“xxt 也能过”；内置模型把推理与模型文件拖回核心 | 不开；采用 Solver 链（外部适配，agent 兜底） |
+| G 存密码自动重登 | 省心 | 会话过期自愈 | 密码落库风险；D52/D62 边界 | 不做；`waiting(auth)` + Agent/人重登；未来可接外部 secret provider 适配器 |
+| H SSE / WebSocket / 长轮询三选一 | 实时流 | — | 多传输 = 多兼容成本 | `events wait` 长轮询 + `stream=1` NDJSON；不引 WebSocket |
+| I 多租户 SaaS | 平台化 | 商业 | 鉴权、隔离、计费、合规全进来 | 个人 / 团队自托管；schema 留 profile 隔离 |
 
-## 9 外部依据
+## 10 外部依据
 
 | 结论 | 来源 | 证据级别 | 用在哪 |
 |---|---|---|---|
-| 工具接口按工作流目标切分，不按底层端点薄封装；返回语义字段 | Anthropic《Writing effective tools for agents》2025-09-11，`https://www.anthropic.com/engineering/writing-tools-for-agents` | 官方文档（基于其内部评测） | §3.2 三条动作与 §6 的 25 条命令 |
-| 输入输出都要 JSON Schema；effect / 幂等性显式暴露；执行错误可操作 | MCP Specification 2025-11-25 Tools，`https://modelcontextprotocol.io/specification/2025-11-25/server/tools` | 官方规范 | §5.4 manifest 字段与 `xxt mcp` 投影 |
-| 渐进披露：先给元数据，再按需取 schema | Anthropic《Code execution with MCP》2025-11-04，`https://www.anthropic.com/engineering/code-execution-with-mcp` | 官方文档 | `manifest` + `schema <id>` 两段式；brief/full |
-| 长任务给显式任务句柄（task id + 轮询），不挂长连接 | MCP 2025-11-25 Tasks（experimental），`https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/tasks` | 官方规范（实验，不依赖） | `--detach` + `run status` / `run watch` |
-| 可恢复执行 = 完成步骤从记录取结果、不重跑；副作用必须幂等 | AWS Lambda durable functions 文档（2025-12-02），`https://docs.aws.amazon.com/lambda/latest/dg/durable-functions.html`；Temporal durable execution | 官方文档 | `runs` 检查点、步骤 intent、回查 |
-| 写操作带幂等键；先占位、存首个结果；参数变化报错 | Stripe《Idempotent requests》，`https://docs.stripe.com/api/idempotent_requests` | 官方文档 | `write_intents` 与 `input_digest` |
-| 资产内容寻址，模型只拿引用与摘要 | OCI Image Spec Descriptor；Anthropic Files API | 规范 / 官方文档 | §5.3 CAS 与 manifest（`path` + `sha256`，不内联） |
-| 大输出要可裁剪：视图、上限、游标 | Anthropic《Writing effective tools for agents》；MCP 2025-11-25 `tools/list` cursor | 官方文档 / 规范 | §5.4 `--view brief\|full` 与 `next_cursor` |
+| 工具按工作流目标切分，返回语义字段 | Anthropic《Writing effective tools for agents》2025-09-11，`https://www.anthropic.com/engineering/writing-tools-for-agents` | 官方文档 | 25 条命令按看 / 取 / 做 / 过 / 报切 |
+| 输入输出 JSON Schema、effect / 幂等显式、错误可操作 | MCP Tools 2025-11-25，`https://modelcontextprotocol.io/specification/2025-11-25/server/tools` | 官方规范 | manifest 字段与 `xxt mcp` 投影 |
+| 渐进披露：先元数据后 schema | Anthropic《Code execution with MCP》2025-11-04，`https://www.anthropic.com/engineering/code-execution-with-mcp` | 官方文档 | `manifest` → 按需 `schema`；brief / full |
+| 长任务句柄 + 轮询，不挂长连接 | MCP Tasks 2025-11-25（experimental，不依赖） | 官方规范 | `--detach` + `run status` / `events wait` |
+| 可恢复执行 = 记录步骤结果、不盲重跑 | AWS Lambda durable functions（2025-12-02），`https://docs.aws.amazon.com/lambda/latest/dg/durable-functions.html`；Temporal durable execution | 官方文档 | runs 检查点、intent、回查 |
+| 幂等键与首个结果复用 | Stripe《Idempotent requests》，`https://docs.stripe.com/api/idempotent_requests` | 官方文档 | `write_intents`、`input_digest`、活跃 run 复用 |
+| 事务 outbox + 至少一次投递 | 微服务模式：Transactional Outbox（`https://microservices.io/patterns/data/transactional-outbox.html`） | 社区规范 | events / outbox 同事务、重试与死信 |
+| 资产内容寻址，客户端引用不内联 | OCI Image Spec Descriptor；Anthropic Files API | 规范 / 官方文档 | CAS、manifest、blob 端点 |
+| SQLite WAL 单写多读 | SQLite WAL 文档，`https://sqlite.org/wal.html` | 官方文档 | serve 并发模型、synchronous / busy_timeout |
 
-## 10 验收与证据门槛
+## 11 验收与证据门槛
 
 | # | 断言 | 验收方式 |
 |---|---|---|
-| 1 | manifest 与 CLI 命令一一对应 | 测试遍历 clap 叶子节点与 `xxt manifest` 的 `name` 集合，双向 diff 为空；每个 schema 引用能被 `xxt schema` 解析并 validate 一份 fixture |
-| 2 | stdout 只有 JSON | 每条命令在 FakeTransport 下跑一次：stdout 恰为一个合法 JSON 或 NDJSON；`println!` 只出现在 `surface::render` |
-| 3 | 错误可操作 | 错误类型逐一如一映射到退出码；每个 `error.code` 带 `next` 或 `retryable`；waiting payload 里给出解除命令 |
-| 4 | token 有界 | 大列表 fixture：brief 默认 ≤ 50 项、`next_cursor` 可续页；`--view full` 与 brief 字段集差异有 schema 断言 |
-| 5 | 出网只有一条路 | `Platform::send` 签名要求 `&Permit`；`trybuild` 编译失败用例证明无 Permit 不能发；Permit 不实现 Clone；FakeTransport 记录每请求前都有 gate 预占 |
-| 6 | 写安全与跨 run 幂等 | 故障注入：intent 落库后、发送后、记录前三个位置各杀一次；重启后 unknown → 回查 → 不重复提交；两个独立 submit run 带同一 answer-set 只发一次；FakeTransport 计数 |
-| 7 | 崩溃可续 | 每个 run 的每个 step 后杀进程；重启后从 checkpoint 继续，最终状态与不杀一致；租约过期后另一 worker 接管不重复执行；`runs_active` 挡住重复 start |
-| 8 | 音频端到端 | 真账号抓一份听力页 fixture（作业 + 考试）；`questions` 产出 `role=audio`、`homework files` 产出路径 / sha256 / bytes / mime；再跑一次复用同路径；站外重定向与 text/html 响应被拒；mime 嗅探覆盖至少 mp3 与 m4a；`--detach` 的 materialize run 可经 `run status` 取回 manifest |
-| 9 | 刷课端到端 | 真账号低风险课程一个任务点达到服务端 `isPassed`；quiz 无答案 → waiting(answer) → `study answer` 当场提交 → done，且库中无答案内容；captcha 一次性消费 → 恢复；`--detach` 与 kill -9 续跑；window 到点 `run resume` |
-| 10 | 范围收敛 | 默认命令树 25 条 + 1 条隐藏 worker；无 alias、无人类渲染；`xxtd` 删除，`xxt-proto` / `xxt-engine` 并入 `xxt`；workspace 两个 package（`xxt-core` + `xxt`）；单 `cargo test --workspace` 全绿 |
-| 11 | 单一契约源 | `schemas/` 由生成器覆盖，CI 重生成 diff 为空；`AssetRole` 等共享类型全仓只有一份；`xxt-core` 的依赖里没有 tokio/reqwest/rusqlite/clap/fs IO |
+| 1 | manifest 与 CLI / HTTP 双向一致 | clap 叶子、`/v1/commands` 路由、`xxt manifest` 三集合相等；每个 schema 引用可解析并 validate fixture |
+| 2 | stdout 只有 JSON | 每条命令在 FakeTransport 下跑一次：恰一个 JSON 或 NDJSON；`println!` 只在 render；HTTP 响应同 schema |
+| 3 | 错误可操作与映射 | 错误逐一映射退出码与 HTTP 状态；每个 error 带 `next` 或 `retryable`；waiting payload 给解除命令 |
+| 4 | token 有界 | 大列表：brief ≤ 50 项、可续页、full / brief 字段差有 schema 断言；事件页有上限与 `next_cursor` |
+| 5 | 唯一出网与 Permit | `Platform::send` 要 `&Permit`；trybuild 编译失败用例；Permit 不可 Clone；FakeTransport 校验每请求前有 gate 预占；grep 无其他 HTTP client 在 packs |
+| 6 | 写安全与跨 run 幂等 | 故障注入 intent 后 / 发送后 / 记录前；重启回查不重复提交；两 run 带同一答案只发一次；同参数重复调用命中同一活跃 run；被挑战打断的写不重放旧请求，重规划后按 `write_intents` 回查 |
+| 7 | 崩溃可续与唤醒 | 每个 step 后杀进程、租约过期接管、不重复执行；`waiting(window)` 到 `not_before` 被 serve 认领；本地 `run resume` 生效 |
+| 8 | 登录 | TTY 隐藏输入可用、非 TTY stdin 可用；HTTP `account.login` 可用；登录校验进 purpose=login challenge、`context_enc` 续跑且 consumed / expired 后清空；首登 challenge 不发事件；DB / 日志 / 事件 grep 不到密码；未绑定 act key 建新号被拒；cookie 解不开的假 key 被拒；响应不含 cookie |
+| 9 | 挑战 | `captcha pending` 取到 challenge + blobs；五态 CHECK 生效；`captcha answer` 当场认领（`solving` 租约 30 s）成功后一次性消费；错答重试 / 到期 / 策略链降级 `agent`；`http` 与 `command` 假 Solver 成功推进 run；首登 challenge 无 profile 可答；答案不落库；并发两 answer 只有一个生效；崩在 `solving` 的过期租约被回收；平台挑战被阻塞的 run 在 challenge 消费 / 过期且 `not_before` 为空或 `<=now` 时被认领重规划 |
+| 10 | 音频端到端 | 真账号听力页 fixture（作业 + 考试）；questions → files 产出 role=audio 的 manifest（sha256 / bytes / mime）；重复物化幂等；站外重定向 / text/html 被拒；mp3 + m4a 嗅探；`--detach` run 取回 result；远程 blob 下载与本地 path 本地化 |
+| 11 | 刷课端到端 | 真账号低风险任务点达到 `isPassed`；quiz 现场提交且 DB 无答案；captcha 暂停→解→续；`--detach` + kill -9 续跑；window 到点恢复；退避与 strikes 生效 |
+| 12 | 通知与事件 | 事件与 outbox 同事务（杀进程不丢不重复行）；Webhook 原始字节密钥签名可验、时间戳超 300 s 被拒、按 `X-XXT-Delivery` 去重、body `profile` 为整数 id、无 `id` 字段；5xx / 超时按退避重试，耗尽 dead；`events wait --after <cursor>` 回放不漏不重、过旧返回 `EventsTruncated`；payload 无敏感字段 |
+| 13 | 鉴权与边界 | 无 key 401、越 scope 403、撤销 key 即失效；绑定 key 带别的 profile 403、未绑定 key 缺 `X-XXT-Profile` 400（单 profile 可见时可省）；runs / events / blobs 不跨 profile（跨 profile run 404，blob 不解析）；非回环明文拒绝；限流 429 + Retry-After；日志无 key / 密码 / 答案 |
+| 14 | 临时文件 | 所有临时物在 `std::env::temp_dir()/xxt`（Windows `%TEMP%\xxt`）；无应用级覆盖（grep 不到 `XXT_TMPDIR` / 配置 `temp_dir`），除 TempRoot 外 grep 不到 temp_dir / 项目内临时写；权限 0700 / 0600；`temp clean` 只删无引用 blob，不动 pending challenge / 非终态 run checkpoint / 活跃 `write_intents` 引用；上传 artifact 缺失返回 `InputMissing`，重 PUT 后可再提交；可从来源重建的 blob 按 sha 重新物化；每 profile 配额有效 |
+| 15 | 服务与部署 | `xxt serve` 单实例锁；health / ready；SIGTERM 安全落点、释放租约；重启接管；systemd unit（不开 `PrivateTmp`）与 Dockerfile smoke；远程 CLI 全流程（manifest → 命令 → blob → 退出码） |
+| 16 | 收敛与契约源 | 25 命令 + 隐藏 worker；无 alias / 人类渲染；两包一 bin；`xxtd` 删除；`schemas/` 生成物 CI diff 为空；core 依赖无 IO；依赖边测试过 |
+| 17 | 性能预算 | §8 各项基准达标，CI 记录 p50 / p95 与回归阈值（>10% 失败） |
 
-不宣称的部分：真实学习通账号上的全部端点行为；考试提交与 AI 实践任务类型（协议未验证，不进核心）；任何识别率、成功率承诺。
+不宣称：真实学习通账号的全部端点行为；考试提交与 AI 实践任务类型（协议未验证，出核心）；签到协议（未来包）；任何识别率 / 成功率承诺。
 
-## 11 落地切片
+## 12 落地切片
 
-按风险排序；每片都能独立交付与验收。工期是单人粗略估计，未验证。
+按风险排序，每片可独立交付与验收；工期为单人粗估，未验证。
 
 | 片 | 内容 | 交付物 | 验收 / 解锁 |
 |---|---|---|---|
-| 0 | 决策与正本重写 | 采纳本提案；重写 architecture.md（目标 <700 行）；被取代 D 记 decisions.md；roadmap 按 §6 核心面重排；锁定真账号与抓包窗口 | 文档不再含 39 命令表、三包与七表；核心范围冻结 |
-| 1 | 骨架收敛（2–3 天） | 3 包 → 2（`xxt-core` 纯库 + `xxt` 运行时）；删 `xxtd`；把 Wave3 B1/B2/B4/B6 的代码、fixture、测试搬进 library / answer / captcha；CLI 只留 canonical 名；删 alias 与人类渲染 | 两包一 bin；Wave3 资产不丢；`cargo test --workspace` 全绿；无 alias 与人类渲染；未实现的命令缺席，不挂假命令 |
-| 2 | 内核接线与自描述（2–3 天） | 5 张表、driver / Ctx、Gate / Permit、runs 租约、write_intents、blobs CAS、captchas；`manifest` / `schema` / `run status` / `run watch` / `run resume`；迁 `course list` 与一次图片物化 | 验收 1、2、3、5、6、7、11 |
-| 3 | 音频主线（2–3 天） | 真账号抓作业与考试听力页、音频 metadata fixture；移植 `audio.py:92-159` 的 resolver；`homework questions` → `homework files` / `course download` 端到端；mime / 角色收敛；批量 `--detach` | 验收 8；第一份真实音频 manifest（只读，无写请求） |
-| 4 | 刷课（2–4 天） | study 推进函数与 worker；`study start/pending/answer/files/pause`；quiz 现场提交、captcha 一次性消费、window / rate 恢复；同 bin 隐藏 worker + 租约 | 验收 6、7、9；一个真账号任务点 isPassed；kill -9 续跑 |
-| 5 | 提交与收尾（1–2 天） | answer-set 校验进 core；`homework submit` preview / commit / 回查 + write_intents；删残留与旧开关；文档同步 | 验收 4、6、10；一次低风险真提交往返 |
+| 0 | 决策与正本重写 | 采纳 v2；重写 architecture.md（目标 < 800 行）；记被取代 D（D52 通道句、D63、D65）；roadmap 重排；锁真账号与抓包窗口 | 文档不再有 39 命令 / 三包 / 七表 / 唯一 CLI 通道 |
+| 1 | 骨架收敛（2–3 天） | 3 包 → 2（`xxt-core` 纯库 + `xxt`）；删 `xxtd`；搬 Wave3 B1/B2/B4/B6 代码、fixture、测试；CLI 只留 canonical；删 alias 与人类渲染 | 两包一 bin；25 命令树；`cargo test --workspace` 全绿 |
+| 2 | 内核与自描述（2–3 天） | 核心 5 表、dispatcher / Ctx、Gate / Permit、runs 租约、write_intents、challenges、CAS、TempRoot；`manifest` / `schema` / `run` / `events wait`；迁一个读命令与一次图片物化 | 验收 1、2、3、5、6、7、14（本机部分）、16 |
+| 3 | 音频主线（2–3 天） | 真账号抓作业 / 考试听力页与音频 metadata；移植 audio resolver；`questions → files` / `course download` 端到端；mime / role 收敛；`--detach` materialize | 验收 10（本机部分）；第一份真实音频 manifest |
+| 4 | 刷课与挑战（2–4 天） | study 推进 + worker；`study start/pending/answer/files/pause`；challenge 存储与 Solver 链（agent / http / command）；login 校验共用；captcha 命令；`waiting(auth/window/rate)` 恢复 | 验收 8、9、11（本机部分）；真账号任务点 isPassed；假 Solver + 真挑战；kill -9 续跑 |
+| 5 | 服务化（2–3 天） | `xxt serve`：HTTP /v1、Bearer key + scopes + 限流、`api_keys`、`events` / `outbox` / Webhook + 签名 / 重试 / dead、supervisor、health / metrics、`serve.lock`、优雅停机；`xxt key` / `notify test`；远程 CLI 与 blob 本地化；systemd / Docker | 验收 12、13、15、16；性能基准 17；远程 Agent 全流程 |
+| 6 | 提交与收尾（1–2 天） | answer-set 校验进 core；`homework submit` preview / commit / 回查 + write_intents；上传 `PUT /v1/blobs`；真账号低风险提交；文档同步与旧文件删除 | 验收 4、6、11（提交）、12、15；一次真实提交往返 |
+| 未来 | 签到包、scheduler、移动端 | 复用 runs / challenge / events / outbox；加 `schedules` 表与 due 调度、`checkin` 包与签到验收；推送通道；移动端基于 API 与设备配对 | 各协议先取证；不动内核与 manifest 生成机制 |
 
-## 12 定案
+## 13 定案与未决
 
-以下四项按推荐值定案，不再等待确认：
+定案：
 
-1. 两包方案：`xxt-core` 纯库（契约 + 状态 + 算术）+ `xxt` 运行时单 bin；旧 proto / engine 两个 crate 收回；`xxtd` 删除，`__worker` 取代。
-2. 五张表：profiles / runs / gates / captchas / write_intents；删掉读快照缓存，限流时读直接失败并给 retry after。
-3. 核心范围：25 条命令 + 隐藏 worker；课表 / 通知 / 云盘 / 考试命令移出核心（考试听力音频纳入物化取证）；exam assist 与旧 alias 永久删除；`study probe` 在 M1 收口前保留 dev 构建。
-4. 输出只留 JSON；`--json` 作为隐藏空操作；人类排版取消。
-5. 顺序：先骨架收敛（切片 1），再内核（2）与音频（3）；切片 3 需要真账号与抓包窗口，可与 2 并行。
+1. 两包一 bin；本机 CLI 与 `xxt serve` 两模式；删除 `xxtd` 与旧两 crate；所有入口共享 dispatcher / manifest。
+2. CLI + HTTP（`/v1`，Bearer key + scope + 限流）+ 可选 MCP；远程 CLI 复用同一 manifest。
+3. Challenge 统一表 + Solver 链（`agent` 默认、`http`、`command`，未来 `builtin`）；登录校验共用；答案 / 密码不落库。
+4. 8 张表（5 核心 + 3 服务）；events + outbox 同事务；Webhook 签名、重试、死信。
+5. TempRoot 一律 `std::env::temp_dir()/xxt`，不设应用级覆盖；数据目录只放持久状态。
+6. v1 不做签到、移动端、scheduler；`checkin` 包位与接口已预留。
+
+未决（取证后定）：
+
+- 真实账号听力页 fixture（作业 + 考试）、登录二次校验的实际形态（图形 / 滑块 / 短信）；
+- M1 刷课未决项（isdrag、multilog 前缀等）由 dev probe 收口；
+- 签到协议（地点 / 二维码 / 手势 / 拍照）与移动端推送通道的选型；
+- 多节点扩展要不要换存储（v1 不做，接口边界留好）。
