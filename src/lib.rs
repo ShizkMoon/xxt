@@ -10,6 +10,7 @@ pub mod contract;
 pub mod creds;
 pub mod doctor;
 pub mod engine;
+pub mod kernel;
 pub mod proto;
 pub mod run;
 pub mod store;
