@@ -13,6 +13,7 @@ pub mod asset_manifest;
 pub mod captcha;
 pub mod error;
 pub mod question_set;
+pub mod v2;
 pub mod write;
 
 use std::fmt;

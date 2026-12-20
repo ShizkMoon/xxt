@@ -25,6 +25,12 @@ cbc = { version = "0.1", features = ["alloc"] }
 md-5 = "0.10"
 base64 = "0.22"
 tracing = "0.1"
+# v2 内核配置（TOML）与命令面 JSON Schema 派生（设计 §5.6）。
+toml = "1"
+schemars = "1"
+url = "2"
+# 命令分发前按派生 JSON Schema 做输入类型 / 范围校验（设计 §5.6）。
+jsonschema = { version = "0.65", default-features = false }
 # 根 package
 anyhow = "1"
 clap = { version = "4.6", features = ["derive"] }
@@ -60,6 +66,9 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+toml.workspace = true
+schemars.workspace = true
+url.workspace = true
 aes.workspace = true
 cbc.workspace = true
 md-5.workspace = true
@@ -71,9 +80,7 @@ base64.workspace = true
 rand.workspace = true
 sha2.workspace = true
 tracing.workspace = true
+jsonschema.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
-# schema 契约测试：schema 文件与手写类型对同一份 golden 结论一致（architecture.md §15.1）。
-# 关掉默认 feature：`tls-aws-lc-rs` 在 Windows 上要 cmake + nasm，测试不读远端 `$ref`。
-jsonschema = { version = "0.65", default-features = false }

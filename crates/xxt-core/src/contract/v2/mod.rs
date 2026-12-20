@@ -1,0 +1,96 @@
+//! v2 命令面契约（设计 `ai-core-architecture-proposal.md` §5.6）：manifest、schema 与错误信封。
+//!
+//! v1 契约（`contract::error` / `contract::asset_manifest` 等）继续由旧代码使用；这里的类型
+//! 只服务 v2 内核与 surface，schema 版本字符串按设计保持 `xxt.*/v1`。所有 JSON Schema
+//! 由 `schemars` 从这些类型派生，不手写第二份。
+
+pub mod error;
+pub mod events;
+pub mod manifest;
+pub mod schema;
+
+use std::borrow::Cow;
+use std::fmt;
+
+use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
+use serde::de::{Deserializer, Error as DeError, Visitor};
+use serde::Serialize;
+use serde::{Deserialize, Serializer};
+
+pub use error::{ErrorBody, ErrorCode, ErrorEnvelope, NextStep};
+pub use events::EventType;
+pub use manifest::{Effect, Manifest, ManifestCommand, PauseKind, SchemaPart, SchemaRef, Scope};
+pub use schema::SchemaDoc;
+
+/// 只认一个固定字符串的版本字段：反序列化拒收别的版本号，JSON Schema 是 `const`。
+macro_rules! fixed_version {
+    ($name:ident, $text:literal) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+        pub struct $name;
+
+        impl $name {
+            pub const AS_STR: &'static str = $text;
+        }
+
+        impl Serialize for $name {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: Serializer,
+            {
+                serializer.serialize_str($text)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                struct OnlyThisVersion;
+
+                impl Visitor<'_> for OnlyThisVersion {
+                    type Value = $name;
+
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        write!(f, "\"{}\"", $text)
+                    }
+
+                    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+                    where
+                        E: DeError,
+                    {
+                        if value == $text {
+                            Ok($name)
+                        } else {
+                            Err(E::invalid_value(serde::de::Unexpected::Str(value), &self))
+                        }
+                    }
+                }
+
+                deserializer.deserialize_str(OnlyThisVersion)
+            }
+        }
+
+        impl JsonSchema for $name {
+            fn inline_schema() -> bool {
+                true
+            }
+
+            fn schema_name() -> Cow<'static, str> {
+                stringify!($name).into()
+            }
+
+            fn schema_id() -> Cow<'static, str> {
+                concat!(module_path!(), "::", stringify!($name)).into()
+            }
+
+            fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
+                json_schema!({ "type": "string", "const": $text })
+            }
+        }
+    };
+}
+
+fixed_version!(ManifestVersion, "xxt.manifest/v1");
+fixed_version!(SchemaDocVersion, "xxt.schema/v1");
+fixed_version!(ErrorVersion, "xxt.error/v1");
