@@ -3242,51 +3242,36 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 name = "xxt"
 version = "0.1.0"
 dependencies = [
+ "aes 0.8.4",
  "aes-gcm",
  "anyhow",
  "base64 0.22.1",
+ "cbc 0.1.2",
  "clap",
  "insta",
  "jsonschema",
  "keyring",
- "rand",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tracing",
- "xxt-engine",
- "xxt-proto",
-]
-
-[[package]]
-name = "xxt-engine"
-version = "0.1.0"
-dependencies = [
- "rusqlite",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "xxt-proto"
-version = "0.1.0"
-dependencies = [
- "aes 0.8.4",
- "base64 0.22.1",
- "cbc 0.1.2",
- "insta",
  "md-5",
+ "rand",
  "reqwest",
+ "rusqlite",
  "rustls",
  "scraper",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "xxt-core",
+]
+
+[[package]]
+name = "xxt-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

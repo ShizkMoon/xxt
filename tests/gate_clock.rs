@@ -12,13 +12,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use xxt::config::Paths;
+use xxt::engine::pool::Clock;
+use xxt::proto::class::{class_scope, scope_for, RateClass};
+use xxt::proto::endpoints::COURSE_PAGE;
+use xxt::proto::error::ProtoError;
 use xxt::run::gate::{AccountGate, BUDGETS, JITTER_SEED, STAGGER_MAX_MS};
 use xxt::store::rate;
 use xxt::store::Store;
-use xxt_engine::pool::Clock;
-use xxt_proto::class::{class_scope, scope_for, RateClass};
-use xxt_proto::endpoints::COURSE_PAGE;
-use xxt_proto::error::ProtoError;
 
 /// 假时钟的起点：2023-11-14 22:13:20 UTC，一个整数毫秒。
 const T0: i64 = 1_700_000_000_000;

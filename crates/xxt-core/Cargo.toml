@@ -1,0 +1,15 @@
+[package]
+name = "xxt-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "xxt 纯契约层：契约类型、纯校验与版本/错误映射（编译期无 IO）"
+
+[lib]
+name = "xxt_core"
+path = "src/lib.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

@@ -403,7 +403,7 @@ fn every_design_value_passes_the_check_constraints() {
     let conn = v5_database(&scratch);
 
     // jobs.kind 与 jobs.state 的全集就是引擎导出的两份值集。
-    for kind in xxt_engine::JobKind::ALL {
+    for kind in xxt::engine::JobKind::ALL {
         insert_job(
             &conn,
             &format!("kind-{}", kind.as_str()),
@@ -413,7 +413,7 @@ fn every_design_value_passes_the_check_constraints() {
         )
         .unwrap_or_else(|err| panic!("jobs.kind = {} 被 CHECK 拒：{err}", kind.as_str()));
     }
-    for state in xxt_engine::JobState::ALL {
+    for state in xxt::engine::JobState::ALL {
         insert_job(
             &conn,
             &format!("state-{}", state.as_str()),

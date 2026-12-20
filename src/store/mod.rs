@@ -8,9 +8,9 @@ pub mod schema;
 
 use std::collections::BTreeMap;
 
+use crate::proto::session::CookieJar;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use xxt_proto::session::CookieJar;
 
 use crate::config::Paths;
 use crate::creds::MasterKey;

@@ -10,12 +10,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::engine::pool::Clock;
+use crate::proto::class::{endpoint_of_scope, RateClass};
+use crate::proto::error::ProtoError;
 use anyhow::{Context, Result};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use xxt_engine::pool::Clock;
-use xxt_proto::class::{endpoint_of_scope, RateClass};
-use xxt_proto::error::ProtoError;
 
 use crate::run::clock::UnixClock;
 use crate::store::rate::{self, Reserve};
@@ -98,7 +98,7 @@ impl<'a> AccountGate<'a> {
 
     /// 申请一个许可。到点就发，没到点就在假时钟上睡到点，退避未到期直接判 `Risk`。
     ///
-    /// `scope` 用 `xxt_proto::class::scope_for(端点 id)`；`class:Page` 这类类别 scope
+    /// `scope` 用 `crate::proto::class::scope_for(端点 id)`；`class:Page` 这类类别 scope
     /// 只给测试与本地节奏基准用。
     pub fn acquire(&self, class: RateClass, scope: &str) -> Result<Permit<'_>> {
         // 睡眠已经发生过一次之后才错开：第一觉睡到游标点是所有等待者共同的信息，

@@ -9,8 +9,8 @@ use xxt::cli::exit::{envelope, ExitCode};
 use xxt::cli::output;
 use xxt::contract::error::ErrorType;
 use xxt::contract::ContractError;
-use xxt_proto::error::ProtoError;
-use xxt_proto::session::Profile;
+use xxt::proto::error::ProtoError;
+use xxt::proto::session::Profile;
 
 fn wrap(error: ProtoError) -> anyhow::Error {
     anyhow::Error::new(error)

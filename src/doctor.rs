@@ -134,14 +134,14 @@ fn cookie_encryption_check(paths: &Paths) -> Check {
 /// 单请求探测：只打一个登录态端点，不发任何业务请求。
 /// 必须借用调用方的运行时（main 已经建好了）；自己 block_on 会嵌套运行时直接 panic。
 async fn online_check() -> Check {
-    use xxt_proto::transport::{HttpTransport, Method, Request, Transport};
+    use crate::proto::transport::{HttpTransport, Method, Request, Transport};
     let transport = match HttpTransport::new() {
         Ok(transport) => transport,
         Err(err) => return Check::fail("online", format!("{err}")),
     };
     let request = Request {
         method: Method::Get,
-        url: xxt_proto::endpoints::BASE.url.to_owned(),
+        url: crate::proto::endpoints::BASE.url.to_owned(),
         query: Vec::new(),
         form: Vec::new(),
         referer: None,
@@ -152,7 +152,7 @@ async fn online_check() -> Check {
             let mut check = Check::pass("online");
             check.detail = Some(format!(
                 "GET {} → HTTP {}",
-                xxt_proto::endpoints::BASE.url,
+                crate::proto::endpoints::BASE.url,
                 response.status
             ));
             check

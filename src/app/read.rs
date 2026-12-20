@@ -17,12 +17,14 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::proto::error::ProtoError;
+use crate::proto::model::{
+    Date, DateTime, ExamRow, Material, Notice, PanListing, Progress, Schedule,
+};
+use crate::proto::session::download::sanitize_filename;
+use crate::proto::session::{NoticeQuery, Profile, Session};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
-use xxt_proto::error::ProtoError;
-use xxt_proto::model::{Date, DateTime, ExamRow, Material, Notice, PanListing, Progress, Schedule};
-use xxt_proto::session::download::sanitize_filename;
-use xxt_proto::session::{NoticeQuery, Profile, Session};
 
 use crate::app::{account, App, TransportChoice};
 
@@ -59,7 +61,7 @@ impl<'a> Read<'a> {
         account::persist_session(self.app, &self.phone, &self.profile, &self.session)
     }
 
-    async fn courses(&mut self) -> Result<Vec<xxt_proto::model::Course>> {
+    async fn courses(&mut self) -> Result<Vec<crate::proto::model::Course>> {
         let fid = self.profile.fid.clone();
         Ok(self.session.courses(&fid).await?)
     }
@@ -196,7 +198,7 @@ pub async fn progress(app: &App, all_courses: bool) -> Result<ProgressView> {
 pub struct ChapterView {
     pub course: String,
     pub progress: Option<Progress>,
-    pub nodes: Vec<xxt_proto::model::ChapterNode>,
+    pub nodes: Vec<crate::proto::model::ChapterNode>,
 }
 
 pub async fn chapters(app: &App, course: &str, clazzid: Option<&str>) -> Result<ChapterView> {
@@ -269,7 +271,7 @@ pub async fn hw_list(app: &App, query: &HwQuery<'_>) -> Result<HwList> {
         Some(read.active_names().await?)
     };
     let courses = read.courses().await?;
-    let selected: Vec<xxt_proto::model::Course> = match query.course {
+    let selected: Vec<crate::proto::model::Course> = match query.course {
         Some(keyword) => vec![find_course(&courses, keyword, query.clazzid)?],
         None => courses
             .into_iter()
@@ -324,7 +326,7 @@ pub async fn hw_list(app: &App, query: &HwQuery<'_>) -> Result<HwList> {
 /// 未登录与 9010 不是「这门课没拉到」，整条命令就此停下（`Err`）。
 async fn collect_course_hw(
     session: &mut Session<TransportChoice>,
-    course: &xxt_proto::model::Course,
+    course: &crate::proto::model::Course,
     include_finished: bool,
     today: Date,
 ) -> Result<Option<(Vec<HwListRow>, CourseTally)>> {
@@ -819,7 +821,7 @@ pub async fn materials(app: &App, search: &MaterialSearch<'_>) -> Result<Vec<Mat
 #[allow(clippy::too_many_arguments)]
 async fn walk_materials(
     session: &mut Session<TransportChoice>,
-    course: &xxt_proto::model::Course,
+    course: &crate::proto::model::Course,
     folder: Option<&Material>,
     prefix: &str,
     depth: u32,
@@ -937,7 +939,7 @@ pub async fn download(app: &App, args: &DownloadArgs<'_>) -> Result<DownloadOutc
 /// `--id` 先扫顶层（一个请求就够），没有再递归；`--find` 直接按关键词递归。
 async fn locate_material(
     session: &mut Session<TransportChoice>,
-    course: &xxt_proto::model::Course,
+    course: &crate::proto::model::Course,
     args: &DownloadArgs<'_>,
 ) -> Result<Material> {
     if let Some(id) = args.data_id {
@@ -1038,10 +1040,10 @@ fn fatal_for_account(error: &ProtoError) -> bool {
 /// 课名匹配：先精确同名，再取第一个包含者（`client.py:561-579`）。
 /// 空关键词返回 None：空串包含匹配永真，会静默选中第一门课。
 fn find_course(
-    courses: &[xxt_proto::model::Course],
+    courses: &[crate::proto::model::Course],
     keyword: &str,
     clazzid: Option<&str>,
-) -> Result<xxt_proto::model::Course> {
+) -> Result<crate::proto::model::Course> {
     let keyword = keyword.trim();
     if keyword.is_empty() {
         bail!("课程关键词不能为空");
@@ -1165,10 +1167,10 @@ fn today_local() -> Date {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xxt_proto::model::{Curriculum, Lesson, SectionTime};
+    use crate::proto::model::{Curriculum, Lesson, SectionTime};
 
-    fn course(name: &str, courseid: &str) -> xxt_proto::model::Course {
-        xxt_proto::model::Course {
+    fn course(name: &str, courseid: &str) -> crate::proto::model::Course {
+        crate::proto::model::Course {
             name: name.to_owned(),
             teacher: "张老师".to_owned(),
             courseid: courseid.to_owned(),
@@ -1332,7 +1334,7 @@ mod tests {
                 .cloned()
                 .collect()
         }
-        use xxt_proto::model::{ChapterNode, ExamRow, Material, Notice, PanListing, Progress};
+        use crate::proto::model::{ChapterNode, ExamRow, Material, Notice, PanListing, Progress};
 
         let course_row = CourseRow {
             name: "高等数学(二)".to_owned(),

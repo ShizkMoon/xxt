@@ -3,9 +3,9 @@
 //! 一条规则贯穿全文件：没有会话就是 `ProtoError::Auth`，CLI 把它映射成退出码 2。
 //! 「没配置账号」和「cookie 过期」对调用方是同一件事，都该去 `xxt login`。
 
+use crate::proto::error::ProtoError;
+use crate::proto::session::{LoginState, Profile, Session};
 use anyhow::Result;
-use xxt_proto::error::ProtoError;
-use xxt_proto::session::{LoginState, Profile, Session};
 
 use crate::app::{open_transport, App, TransportChoice};
 use crate::config::Paths;

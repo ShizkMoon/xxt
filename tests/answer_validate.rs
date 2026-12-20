@@ -17,7 +17,7 @@ use xxt::contract::question_set::{
 };
 use xxt::contract::write::AnswerType;
 use xxt::contract::{AnswerSetVersion, QuestionSetVersion};
-use xxt_proto::transport::FakeTransport;
+use xxt::proto::transport::FakeTransport;
 
 struct Scratch {
     path: PathBuf,

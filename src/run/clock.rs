@@ -1,13 +1,13 @@
 //! 墙钟：`rate_state` 的游标与退避是 Unix 毫秒，跨进程共享，所以只能用 epoch 时间基。
 //!
-//! engine 的 `SystemClock` 是进程启动后的相对时刻（`crates/xxt-engine/src/pool.rs:35-63`），
+//! engine 的 `SystemClock` 是进程启动后的相对时刻（`src/engine/pool.rs:35-63`），
 //! 拿它写 `rate_state` 会和上一个进程写下的 epoch 游标差半个世纪：`next_at` 领先
 //! `now` 约 56 年，`acquire` 就一直睡在「到点」上。单进程计时用相对时钟没问题，
 //! 跨进程状态必须用这里这一个。
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use xxt_engine::pool::Clock;
+use crate::engine::pool::Clock;
 
 /// Unix 墙钟。`now()` 是 1970-01-01 起的毫秒数，与 `rate_state` 的三列同一时间基。
 #[derive(Debug, Default)]

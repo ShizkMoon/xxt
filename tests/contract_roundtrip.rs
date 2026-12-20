@@ -1,4 +1,4 @@
-//! 十一份 schema 与 `src/contract` 的一致性（architecture.md §15.1）。
+//! 十一份 schema 与 `crates/xxt-core/src/contract` 的一致性（architecture.md §15.1）。
 //!
 //! 每条用例都成对跑：`jsonschema` 读 `schemas/*.json`，手写类型读同一份 golden。两者必须
 //! 同时接受合法实例、同时拒收反例；只要一边松一边紧，就说明文档的字段表与代码分叉了。

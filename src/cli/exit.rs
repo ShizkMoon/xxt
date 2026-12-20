@@ -7,8 +7,8 @@
 //!
 //! `main` 只在边界调用一次 `of()`；任何函数自己 `exit()` 都算重复。
 
+use crate::proto::error::ProtoError;
 use anyhow::Error;
-use xxt_proto::error::ProtoError;
 
 use crate::app::probe::ProbeHalt;
 use crate::contract::error::{ErrorBody, ErrorEnvelope, ErrorType};

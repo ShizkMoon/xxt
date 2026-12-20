@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/xxt-proto", "crates/xxt-engine", "."]
+members = ["crates/xxt-core", "."]
 resolver = "2"
 
 [workspace.package]
@@ -36,8 +36,7 @@ rand = "0.9"
 sha2 = "0.11"
 # 测试
 insta = { version = "1.49", features = ["json"] }
-xxt-proto = { path = "crates/xxt-proto" }
-xxt-engine = { path = "crates/xxt-engine" }
+xxt-core = { path = "crates/xxt-core" }
 
 [package]
 name = "xxt"
@@ -51,17 +50,19 @@ description = "学习通统一客户端：读、写、刷三段一体的 CLI/TUI
 name = "xxt"
 path = "src/main.rs"
 
-[[bin]]
-name = "xxtd"
-path = "src/bin/xxtd.rs"
-
 [dependencies]
-xxt-proto.workspace = true
-xxt-engine.workspace = true
+xxt-core.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+reqwest.workspace = true
+rustls.workspace = true
+scraper.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
+aes.workspace = true
+cbc.workspace = true
+md-5.workspace = true
 anyhow.workspace = true
 rusqlite.workspace = true
 keyring.workspace = true

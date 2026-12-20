@@ -8,12 +8,12 @@
 
 use std::path::{Path, PathBuf};
 
-use xxt_proto::endpoints::{
+use crate::proto::endpoints::{
     Endpoint, BASE, CHAPTER, COURSE_LIST, COURSE_PAGE, DATALIST, DOWNLOAD, DOWORK, EXAM_LIST,
     EXAM_LOOK, HW_RESULT, LOGIN, NOTICE_LIST, PAN_INDEX, PAN_LIST, SCHEDULE, WORK_LIST,
 };
-use xxt_proto::error::ProtoError;
-use xxt_proto::transport::{Request, Response, Transport};
+use crate::proto::error::ProtoError;
+use crate::proto::transport::{Request, Response, Transport};
 
 /// 回放能识别的端点：注册表里已有的全部。
 const ENDPOINTS: [&Endpoint; 16] = [
@@ -62,8 +62,8 @@ impl Transport for ReplayTransport {
             return Err(ProtoError::Transport(format!(
                 "replay 不认识的端点：{} {}",
                 match request.method {
-                    xxt_proto::transport::Method::Get => "GET",
-                    xxt_proto::transport::Method::Post => "POST",
+                    crate::proto::transport::Method::Get => "GET",
+                    crate::proto::transport::Method::Post => "POST",
                 },
                 request.url
             )));

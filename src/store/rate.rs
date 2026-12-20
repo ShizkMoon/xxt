@@ -6,9 +6,9 @@
 //!
 //! 时间列一律 Unix 毫秒：`Page` 的间隔与 540ms 下界都在秒以下。
 
+use crate::proto::class::RateClass;
 use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior};
-use xxt_proto::class::RateClass;
 
 use super::Store;
 

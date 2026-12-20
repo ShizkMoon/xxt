@@ -11,7 +11,7 @@ use xxt::cli::exit::{envelope, ExitCode};
 use xxt::contract::answer_set::{contract_error, validate_against, validate_static};
 use xxt::contract::error::ErrorType;
 use xxt::contract::question_set::QuestionSet;
-use xxt_proto::transport::FakeTransport;
+use xxt::proto::transport::FakeTransport;
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

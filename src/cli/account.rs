@@ -11,7 +11,7 @@ use crate::cli::Cli;
 use crate::config::Paths;
 use crate::contract::{OperationData, OperationResult, OperationResultVersion};
 use crate::doctor;
-use xxt_proto::session::Profile;
+use crate::proto::session::Profile;
 
 pub async fn login(cli: &Cli, phone: &str, password_stdin: bool) -> Result<()> {
     if !password_stdin {

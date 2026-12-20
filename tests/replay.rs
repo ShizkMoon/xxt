@@ -8,8 +8,8 @@
 use std::path::Path;
 
 use xxt::app::replay::ReplayTransport;
-use xxt_proto::endpoints::{COURSE_LIST, EXAM_LIST, EXAM_LOOK, SCHEDULE};
-use xxt_proto::transport::{Method, Request, Transport};
+use xxt::proto::endpoints::{COURSE_LIST, EXAM_LIST, EXAM_LOOK, SCHEDULE};
+use xxt::proto::transport::{Method, Request, Transport};
 
 fn pages() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pages"))
@@ -36,7 +36,7 @@ async fn a_registered_fixture_name_beats_the_generated_one() {
         .expect("考试列表在注册表里");
     assert_eq!(response.status, 200, "{} 的采集页要能被找到", EXAM_LIST.id);
     assert_eq!(
-        xxt_proto::parse::exam_list::parse_exam_list(&response.body)
+        xxt::proto::parse::exam_list::parse_exam_list(&response.body)
             .expect("采集页可解析")
             .len(),
         2,

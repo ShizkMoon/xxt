@@ -12,9 +12,9 @@ pub mod temp;
 
 use std::path::{Path, PathBuf};
 
+use crate::proto::error::ProtoError;
+use crate::proto::transport::{HttpTransport, Request, Response, Transport};
 use anyhow::Result;
-use xxt_proto::error::ProtoError;
-use xxt_proto::transport::{HttpTransport, Request, Response, Transport};
 
 use crate::config::Paths;
 use crate::creds::MasterKey;

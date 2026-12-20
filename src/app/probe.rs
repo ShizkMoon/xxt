@@ -12,13 +12,13 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::proto::endpoints::{self, media_status_url, MediaLogPrefix};
+use crate::proto::media::{parse_media_status, parse_report, Report};
+use crate::proto::model::Course;
+use crate::proto::session::{params as query, Session};
+use crate::proto::transport::{is_antispider_response, Method, Request};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
-use xxt_proto::endpoints::{self, media_status_url, MediaLogPrefix};
-use xxt_proto::media::{parse_media_status, parse_report, Report};
-use xxt_proto::model::Course;
-use xxt_proto::session::{params as query, Session};
-use xxt_proto::transport::{is_antispider_response, Method, Request};
 
 use crate::app::{account, App, TransportChoice};
 
@@ -362,7 +362,7 @@ pub async fn live(app: &App, options: &ProbeOptions) -> Result<Vec<Row>> {
             for jump in 1..=options.per_combo() {
                 if sent_any {
                     // 每跳重掷一次 uniform(30,90)s（D9），等待的长度同时是下一跳的进度增量。
-                    let wait = xxt_engine::hop_wait(rand::random::<f64>());
+                    let wait = crate::engine::hop_wait(rand::random::<f64>());
                     tokio::time::sleep(wait).await;
                     next_play += u32::try_from(wait.as_secs()).unwrap_or(u32::MAX);
                 }
@@ -425,7 +425,7 @@ pub async fn live(app: &App, options: &ProbeOptions) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
-fn halt(response: &xxt_proto::transport::Response, detail: &str) -> anyhow::Error {
+fn halt(response: &crate::proto::transport::Response, detail: &str) -> anyhow::Error {
     // 正文原样落盘：403/9010 页面只有全文才看得出是哪一层拦的，终端里留 200 字
     // 事后什么都查不到（2026-12-07 就吃了这个亏，见 docs/design/m1-spike.md）。
     let path = PathBuf::from(format!("out/halt-{}.html", response.status));
@@ -535,7 +535,7 @@ pub fn write_rows(path: &Path, rows: &[Row]) -> Result<()> {
 /// 顺带把 M0 的 courses 解析路径在真账号上跑了一遍。
 async fn resolve_cpi(
     session: &mut Session<TransportChoice>,
-    profile: &xxt_proto::session::Profile,
+    profile: &crate::proto::session::Profile,
     course: &CourseRef,
 ) -> Result<String> {
     let courses: Vec<Course> = session.courses(&profile.fid).await?;
