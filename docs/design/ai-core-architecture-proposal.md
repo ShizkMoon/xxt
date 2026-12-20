@@ -1,6 +1,6 @@
-# xxt AI 核心架构提案（研究稿）
+# xxt AI 核心架构方案（定稿）
 
-- 日期：2026-12-19。状态：研究稿，待决策。未回写 `architecture.md`；采纳后由本文结论重写正本，被取代的 D 条目记进 `decisions.md`。
+- 日期：2026-12-19。状态：方案定稿。四项取舍按 §12 定案；未回写 `architecture.md`，正本按本文重写时生效，被取代的 D 条目记进 `decisions.md`。
 - 基线：`main` 309808f，工作树干净；`cargo test --workspace` 27 个 suite、269 个测试全过。代码 19,662 行（含测试），3 个 package、2 个 bin。
 - 材料：`architecture.md`（1,565 行）、`roadmap-prd.md`（942 行）、`implementation-plan.md`（426 行）、`decisions.md`（594 行）、`implementation-status.md`；代码与 fixture 审计；参考实现 `C:\Repos\xuexitong-submit`；2025–2026 外部实践调研（§9）。
 
@@ -399,7 +399,9 @@ stateDiagram-v2
 | 4 | 刷课（2–4 天） | study 推进函数与 worker；`study start/pending/answer/files/pause`；quiz 现场提交、captcha 一次性消费、window / rate 恢复；同 bin 隐藏 worker + 租约 | 验收 6、7、9；一个真账号任务点 isPassed；kill -9 续跑 |
 | 5 | 提交与收尾（1–2 天） | answer-set 校验进 core；`homework submit` preview / commit / 回查 + write_intents；删残留与旧开关；文档同步 | 验收 4、6、10；一次低风险真提交往返 |
 
-## 12 待决事项
+## 12 定案
+
+以下四项按推荐值定案，不再等待确认：
 
 1. 两包方案：`xxt-core` 纯库（契约 + 状态 + 算术）+ `xxt` 运行时单 bin；旧 proto / engine 两个 crate 收回；`xxtd` 删除，`__worker` 取代。
 2. 五张表：profiles / runs / gates / captchas / write_intents；删掉读快照缓存，限流时读直接失败并给 retry after。
