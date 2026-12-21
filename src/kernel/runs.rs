@@ -170,6 +170,46 @@ impl From<RunError> for KernelError {
     }
 }
 
+/// 把一行 run（已加载）加事件游标拼成 `xxt.job-status/v1`。checkpoint 只输出字节摘要。
+pub fn job_status_from_run(run: &Run, events_cursor: i64) -> Result<JobStatus, RunError> {
+    let result = match run.result.as_deref() {
+        Some(raw) => {
+            Some(
+                serde_json::from_str::<Value>(raw).map_err(|err| RunError::CorruptData {
+                    run_id: run.id.clone(),
+                    detail: format!("result 不是合法 JSON：{err}"),
+                })?,
+            )
+        }
+        None => None,
+    };
+    let attempts = u32::try_from(run.attempts).map_err(|_| RunError::CorruptData {
+        run_id: run.id.clone(),
+        detail: format!("attempts 超出范围：{}", run.attempts),
+    })?;
+    let checkpoint_bytes =
+        u64::try_from(run.checkpoint.len()).map_err(|_| RunError::CorruptData {
+            run_id: run.id.clone(),
+            detail: "checkpoint 长度超出范围".to_string(),
+        })?;
+    Ok(JobStatus {
+        schema_version: JobStatusVersion,
+        run_id: run.id.clone(),
+        kind: to_contract_kind(run.kind),
+        state: to_contract_state(run.state),
+        waiting_reason: run.waiting_reason.map(to_contract_reason),
+        not_before: run.not_before,
+        progress: CheckpointSummary {
+            bytes: checkpoint_bytes,
+        },
+        result,
+        attempts,
+        events_cursor,
+        created_at: run.created_at,
+        updated_at: run.updated_at,
+    })
+}
+
 /// 计算规范 JSON：对象键按字典序递归排序、无多余空白，字符串按 JSON 规则转义。
 pub fn canonical_json(value: &Value) -> Result<String, RunError> {
     let mut out = String::new();
@@ -635,41 +675,7 @@ impl<'a> Runs<'a> {
         )?;
         tx.commit()?;
 
-        let result =
-            match run.result.as_deref() {
-                Some(raw) => Some(serde_json::from_str::<Value>(raw).map_err(|err| {
-                    RunError::CorruptData {
-                        run_id: run_id.to_string(),
-                        detail: format!("result 不是合法 JSON：{err}"),
-                    }
-                })?),
-                None => None,
-            };
-        let attempts = u32::try_from(run.attempts).map_err(|_| RunError::CorruptData {
-            run_id: run_id.to_string(),
-            detail: format!("attempts 超出范围：{}", run.attempts),
-        })?;
-        let checkpoint_bytes =
-            u64::try_from(run.checkpoint.len()).map_err(|_| RunError::CorruptData {
-                run_id: run_id.to_string(),
-                detail: "checkpoint 长度超出范围".to_string(),
-            })?;
-        Ok(JobStatus {
-            schema_version: JobStatusVersion,
-            run_id: run.id.clone(),
-            kind: to_contract_kind(run.kind),
-            state: to_contract_state(run.state),
-            waiting_reason: run.waiting_reason.map(to_contract_reason),
-            not_before: run.not_before,
-            progress: CheckpointSummary {
-                bytes: checkpoint_bytes,
-            },
-            result,
-            attempts,
-            events_cursor,
-            created_at: run.created_at,
-            updated_at: run.updated_at,
-        })
+        job_status_from_run(&run, events_cursor)
     }
 
     /// 读取并校验 checkpoint JSON（不返回原始文本绕过校验）。

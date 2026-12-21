@@ -31,6 +31,18 @@ pub struct SessionSummary {
     pub created: bool,
 }
 
+/// `xxt.result/v1` 的 `data`：`temp.clean` 的计数摘要（设计 §6 行 26）。
+///
+/// `files` 是删除（或 `dry_run` 时将要删除）的文件 / 工作区条目数，`bytes` 是它们的字节总和；
+/// `would_delete` 为真表示刚刚只统计、没有动盘。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TempCleanData {
+    pub files: u64,
+    pub bytes: u64,
+    pub would_delete: bool,
+}
+
 /// `xxt.result/v1`：`account.login` 成功结果与后续命令的通用结果形状。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

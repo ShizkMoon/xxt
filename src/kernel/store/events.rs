@@ -77,4 +77,98 @@ impl Store {
             |row| row.get(0),
         )?)
     }
+
+    /// 保留窗口之外（`created_at < cutoff` 或不在窗口内最新 `max_rows` 行里）的该 profile
+    /// 事件的最大 `seq`；没有落到窗口外的事件时为 `None`。
+    ///
+    /// `events wait` 用它判断游标是否早于保留窗口：`after < dropped_max_seq` 即已截断。
+    pub fn events_dropped_max_seq(
+        &self,
+        profile_id: i64,
+        cutoff: i64,
+        max_rows: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        if max_rows <= 0 {
+            return Err(StoreError::InvalidInput(
+                "max_rows 必须为正整数".to_string(),
+            ));
+        }
+        let value: Option<i64> = self.conn().query_row(
+            "WITH retained AS (
+                 SELECT seq FROM events
+                 WHERE profile_id = ?1 AND created_at >= ?2
+                 ORDER BY seq DESC LIMIT ?3
+             )
+             SELECT MAX(seq) FROM events
+             WHERE profile_id = ?1 AND seq NOT IN (SELECT seq FROM retained)",
+            params![profile_id, cutoff, max_rows],
+            |row| row.get(0),
+        )?;
+        Ok(value)
+    }
+
+    /// 保留窗口内 `seq > after_seq` 的事件（可按 run 过滤），按 `seq` 升序至多 `limit` 条。
+    pub fn retained_events_after(
+        &self,
+        profile_id: i64,
+        after_seq: i64,
+        run_id: Option<&str>,
+        cutoff: i64,
+        max_rows: i64,
+        limit: u32,
+    ) -> Result<Vec<Event>, StoreError> {
+        if limit == 0 {
+            return Err(StoreError::InvalidInput("limit 必须为正".to_string()));
+        }
+        if max_rows <= 0 {
+            return Err(StoreError::InvalidInput(
+                "max_rows 必须为正整数".to_string(),
+            ));
+        }
+        let mut stmt = self.conn().prepare(&format!(
+            "WITH retained AS (
+                 SELECT {COLUMNS} FROM events
+                 WHERE profile_id = ?1 AND created_at >= ?2
+                 ORDER BY seq DESC LIMIT ?3
+             )
+             SELECT {COLUMNS} FROM retained
+             WHERE seq > ?4 AND (?5 IS NULL OR run_id = ?5)
+             ORDER BY seq ASC LIMIT ?6"
+        ))?;
+        let rows = stmt.query_map(
+            params![profile_id, cutoff, max_rows, after_seq, run_id, limit],
+            event_row,
+        )?;
+        let mut events = Vec::new();
+        for row in rows {
+            events.push(row?);
+        }
+        Ok(events)
+    }
+
+    /// 该 run 在保留窗口内最早事件的 `seq`；没有则为 `None`。
+    pub fn earliest_retained_run_seq(
+        &self,
+        profile_id: i64,
+        run_id: &str,
+        cutoff: i64,
+        max_rows: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        if max_rows <= 0 {
+            return Err(StoreError::InvalidInput(
+                "max_rows 必须为正整数".to_string(),
+            ));
+        }
+        let value: Option<i64> = self.conn().query_row(
+            "WITH retained AS (
+                 SELECT seq, run_id FROM events
+                 WHERE profile_id = ?1 AND created_at >= ?2
+                 ORDER BY seq DESC LIMIT ?3
+             )
+             SELECT MIN(seq) FROM retained WHERE run_id = ?4",
+            params![profile_id, cutoff, max_rows, run_id],
+            |row| row.get(0),
+        )?;
+        Ok(value)
+    }
 }

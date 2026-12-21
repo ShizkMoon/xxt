@@ -288,6 +288,42 @@ impl Store {
         Ok(released)
     }
 
+    /// 尚未消费且未过期（`state NOT IN ('consumed','expired')` 且 `expires_at > now`）的
+    /// challenge；`temp.clean` 的保护集用它。
+    pub fn open_captchas(&self, now: i64) -> Result<Vec<Captcha>, StoreError> {
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT {COLUMNS} FROM captchas
+             WHERE state NOT IN ('consumed', 'expired') AND expires_at > ?1
+             ORDER BY profile_id ASC, created_at ASC, id ASC"
+        ))?;
+        let rows = stmt.query_map(params![now], captcha_row)?;
+        let mut captchas = Vec::new();
+        for row in rows {
+            captchas.push(row?);
+        }
+        Ok(captchas)
+    }
+
+    /// 绑定到指定 run 的最新 challenge（按创建时间、id 倒序）；没有则 `None`。
+    pub fn latest_captcha_for_run(
+        &self,
+        profile_id: i64,
+        run_id: &str,
+    ) -> Result<Option<Captcha>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT {COLUMNS} FROM captchas
+                     WHERE profile_id = ?1 AND run_id = ?2
+                     ORDER BY created_at DESC, id DESC LIMIT 1"
+                ),
+                params![profile_id, run_id],
+                captcha_row,
+            )
+            .optional()?)
+    }
+
     fn expire_if_due(&mut self, id: &str, now: i64) -> Result<(), StoreError> {
         self.conn().execute(
             "UPDATE captchas SET state = 'expired', lease_until = NULL, context_enc = NULL

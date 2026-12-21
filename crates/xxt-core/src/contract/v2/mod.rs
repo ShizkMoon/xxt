@@ -45,8 +45,8 @@ pub use challenge::{
 };
 pub use diagnostic::{Diagnostic, DiagnosticCheck};
 pub use error::{ErrorBody, ErrorCode, ErrorEnvelope, NextStep};
-pub use events::EventType;
-pub use job::{CheckpointSummary, JobStatus, RunKind, RunState};
+pub use events::{EventRecord, EventType, EventsPage};
+pub use job::{CheckpointSummary, JobStatus, RunKind, RunList, RunState, RunStatusOutput};
 pub use library::{
     ChapterNodeView, CourseDetail, CourseList, CoursePlan, CourseRow, CourseTally, CourseTaskPoint,
     HomeworkDetail, HomeworkList, HomeworkListRow, ListView, MaterialList, MaterialRow,
@@ -60,7 +60,9 @@ pub use question_set::{
     QuestionSet, TextMode, UnsupportedCandidate, UnsupportedSummary, ENABLED_RAW_ANSWER_TYPES,
     MAX_UNSUPPORTED_QIDS, RAW_ANSWER_TYPE_MISSING,
 };
-pub use result::{AccountLoginOutput, CommandResult, ProfileSummary, SessionSummary};
+pub use result::{
+    AccountLoginOutput, CommandResult, ProfileSummary, SessionSummary, TempCleanData,
+};
 pub use schema::SchemaDoc;
 pub use study::{
     AgentClaim, BlockedReason, Claim, PendingQuiz, StudyPause, StudyPauseOutput, StudyPauseReason,
@@ -150,6 +152,9 @@ fixed_version!(ChallengeResultVersion, "xxt.challenge-result/v1");
 fixed_version!(SolverRequestVersion, "xxt.solver-request/v1");
 fixed_version!(SolverAnswerVersion, "xxt.solver-answer/v1");
 fixed_version!(ResultVersion, "xxt.result/v1");
+fixed_version!(EventsVersion, "xxt.events/v1");
+fixed_version!(EventVersion, "xxt.event/v1");
+fixed_version!(RunListVersion, "xxt.run-list/v1");
 fixed_version!(AccountStatusVersion, "xxt.account-status/v1");
 fixed_version!(DiagnosticVersion, "xxt.diagnostic/v1");
 fixed_version!(JobStatusVersion, "xxt.job-status/v1");

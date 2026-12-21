@@ -15,6 +15,7 @@ use crate::kernel::registry::{Registry, RegistryError};
 use crate::kernel::services::RuntimeServices;
 use crate::kernel::store::Store;
 use crate::kernel::temp::TempRoot;
+use crate::kernel::waiter::{TokioWaiter, Waiter};
 use crate::kernel::Clock;
 
 /// 一次调用可用的显式依赖。每个请求 / 线程各自持有一份（`Store` 是单连接），共享的只读
@@ -30,6 +31,8 @@ pub struct Context {
     profile_id: Option<i64>,
     /// 本次调用来源（由 dispatcher 从 `CommandRequest` 写入；默认 `Local`）。
     source: InvocationSource,
+    /// 可选的等待器注入（`events wait` 长轮询等）；未注入时用真 sleep。
+    waiter: Option<Arc<dyn Waiter>>,
 }
 
 impl Context {
@@ -42,6 +45,7 @@ impl Context {
             services: None,
             profile_id: None,
             source: InvocationSource::Local,
+            waiter: None,
         }
     }
 
@@ -49,6 +53,17 @@ impl Context {
     pub fn with_services(mut self, services: Arc<RuntimeServices>) -> Self {
         self.services = Some(services);
         self
+    }
+
+    /// 注入等待器（测试用假时钟等）。
+    pub fn with_waiter(mut self, waiter: Arc<dyn Waiter>) -> Self {
+        self.waiter = Some(waiter);
+        self
+    }
+
+    /// 取本次调用的等待器；未注入时返回真实 sleep 实现。
+    pub fn waiter(&self) -> Arc<dyn Waiter> {
+        self.waiter.clone().unwrap_or_else(|| Arc::new(TokioWaiter))
     }
 
     /// 当前 Unix 整秒（经注入的 `Clock`）。

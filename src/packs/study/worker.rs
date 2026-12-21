@@ -22,7 +22,7 @@ use crate::kernel::command::BoxFuture;
 use crate::kernel::dispatcher::Context;
 use crate::kernel::error::{ErrorCode, KernelError};
 use crate::kernel::events::EventPayload;
-use crate::kernel::runs::{wake_due, RunError, Runs, WORKER_LEASE_SECS};
+use crate::kernel::runs::{has_valid_lease, wake_due, RunError, Runs, WORKER_LEASE_SECS};
 use crate::kernel::store::{Run, RunKind, RunState, WaitingReason};
 use crate::packs::library::build_question_set;
 use crate::proto::endpoints::MediaLogPrefix;
@@ -182,10 +182,17 @@ pub async fn run_study_with(
                 Err(err) => return Err(map_run_error(err)),
             }
         }
-        RunState::Running => match runs.acquire_worker_lease(run_id, owner, now) {
-            Ok(run) => run,
-            Err(err) => return Err(map_run_error(err)),
-        },
+        RunState::Running => {
+            // `run resume` / `__worker` 可能已用同一个 owner 预先持有租约：沿用有效租约，否则原子认领。
+            if has_valid_lease(&run, owner, now) {
+                run
+            } else {
+                match runs.acquire_worker_lease(run_id, owner, now) {
+                    Ok(run) => run,
+                    Err(err) => return Err(map_run_error(err)),
+                }
+            }
+        }
     };
     let mut state = StudyState::from_run(&run)?;
 

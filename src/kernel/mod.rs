@@ -21,6 +21,7 @@ pub mod services;
 pub mod solver;
 pub mod store;
 pub mod temp;
+pub mod waiter;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

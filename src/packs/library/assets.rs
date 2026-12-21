@@ -23,7 +23,7 @@ use crate::kernel::cas::{Cas, CasError};
 use crate::kernel::dispatcher::{Context, InvocationSource};
 use crate::kernel::error::KernelError;
 use crate::kernel::runs::{
-    input_digest, CreateRun, RunError, Runs, WaitRequest, WORKER_LEASE_SECS,
+    has_valid_lease, input_digest, CreateRun, RunError, Runs, WaitRequest, WORKER_LEASE_SECS,
 };
 use crate::kernel::store::{
     RunKind as StoreRunKind, RunState as StoreRunState, Store, WaitingReason,
@@ -163,14 +163,19 @@ pub async fn run_materialize(
                     Err(err) => return Err(map_run_error(err)),
                 }
             }
-            StoreRunState::Running => match runs.acquire_worker_lease(run_id, owner, now) {
-                Ok(_) => {}
-                Err(err @ RunError::LeaseHeld { .. }) => return Err(map_run_error(err)),
-                Err(RunError::InvalidTransition { .. }) => {
-                    return Ok(runs.job_status(profile_id, run_id)?);
+            StoreRunState::Running => {
+                // `run resume` / `__worker` 可能已用同一 owner 预先持有租约：沿用有效租约，否则原子认领。
+                if !has_valid_lease(&run, owner, now) {
+                    match runs.acquire_worker_lease(run_id, owner, now) {
+                        Ok(_) => {}
+                        Err(err @ RunError::LeaseHeld { .. }) => return Err(map_run_error(err)),
+                        Err(RunError::InvalidTransition { .. }) => {
+                            return Ok(runs.job_status(profile_id, run_id)?);
+                        }
+                        Err(err) => return Err(map_run_error(err)),
+                    }
                 }
-                Err(err) => return Err(map_run_error(err)),
-            },
+            }
             _ => return Ok(runs.job_status(profile_id, run_id)?),
         }
         let checkpoint_text = runs.get(run_id).map_err(map_run_error)?.checkpoint;

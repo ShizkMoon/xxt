@@ -156,6 +156,40 @@ impl Store {
         tx.commit()?;
         Ok(resolved)
     }
+
+    /// 某个 run 的全部写意图，按 `created_at`、`business_key` 升序。
+    pub fn write_intents_for_run(
+        &self,
+        profile_id: i64,
+        run_id: &str,
+    ) -> Result<Vec<WriteIntent>, StoreError> {
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT {COLUMNS} FROM write_intents
+             WHERE profile_id = ?1 AND run_id = ?2
+             ORDER BY created_at ASC, business_key ASC"
+        ))?;
+        let rows = stmt.query_map(params![profile_id, run_id], intent_row)?;
+        let mut intents = Vec::new();
+        for row in rows {
+            intents.push(row?);
+        }
+        Ok(intents)
+    }
+
+    /// 活跃（`intent` / `unknown`）写意图，跨 profile；`temp.clean` 保护集用。
+    pub fn active_write_intents(&self) -> Result<Vec<WriteIntent>, StoreError> {
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT {COLUMNS} FROM write_intents
+             WHERE state IN ('intent', 'unknown')
+             ORDER BY profile_id ASC, created_at ASC, business_key ASC"
+        ))?;
+        let rows = stmt.query_map([], intent_row)?;
+        let mut intents = Vec::new();
+        for row in rows {
+            intents.push(row?);
+        }
+        Ok(intents)
+    }
 }
 
 /// 事务内登记写意图：与调用方的事务一起成或败。

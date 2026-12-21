@@ -3,17 +3,19 @@
 pub mod account;
 pub mod answer;
 pub mod captcha;
+pub mod control;
 pub mod library;
 pub mod study;
 
 use crate::kernel::command::Command;
 
-/// account + captcha + library + answer + study 五个包的全部命令，供后续 CLI / HTTP 一次注册。
+/// account + captcha + library + answer + study + control 六个包的全部命令，供后续 CLI / HTTP 一次注册。
 pub fn commands() -> Vec<Box<dyn Command>> {
     let mut commands = account::commands();
     commands.extend(captcha::commands());
     commands.extend(library::commands());
     commands.extend(answer::commands());
     commands.extend(study::commands());
+    commands.extend(control::commands());
     commands
 }

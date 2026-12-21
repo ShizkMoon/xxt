@@ -92,6 +92,21 @@ impl Store {
         Ok(runs)
     }
 
+    /// 所有 profile 的活跃（`running` / `waiting`）run；`temp.clean` 保护集用。
+    pub fn active_runs_all(&self) -> Result<Vec<Run>, StoreError> {
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT {COLUMNS} FROM runs
+             WHERE state IN ('running', 'waiting')
+             ORDER BY profile_id ASC, created_at ASC, id ASC"
+        ))?;
+        let rows = stmt.query_map([], run_row)?;
+        let mut runs = Vec::new();
+        for row in rows {
+            runs.push(row?);
+        }
+        Ok(runs)
+    }
+
     /// profile 最近更新的 run，按 `updated_at DESC, created_at DESC, id DESC`。
     pub fn recent_runs(&self, profile_id: i64, limit: u32) -> Result<Vec<Run>, StoreError> {
         if limit == 0 {

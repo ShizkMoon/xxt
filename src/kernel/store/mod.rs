@@ -18,7 +18,7 @@ pub(crate) mod runs;
 mod types;
 pub(crate) mod write_intents;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 
@@ -89,8 +89,11 @@ impl From<StoreError> for crate::kernel::error::KernelError {
 
 /// 一个打开的库连接。`Connection` 不是 `Sync`，并发场景下每个线程各开一个 `Store`；
 /// WAL、`busy_timeout` 与 `IMMEDIATE` 事务负责跨连接协调。
+///
+/// `Store` 记住打开时的路径，供后台心跳 / 并发任务用 [`Store::reopen`] 另开连接。
 pub struct Store {
     conn: Connection,
+    path: PathBuf,
 }
 
 impl Store {
@@ -107,7 +110,20 @@ impl Store {
         }
         let mut conn = Connection::open(path)?;
         schema::initialize(&mut conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// 打开时的库路径。
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 用同一路径另开一条独立连接（WAL 下读写互不阻塞）；供后台心跳等并发任务使用。
+    pub fn reopen(&self) -> Result<Self, StoreError> {
+        Self::open(&self.path)
     }
 
     pub(super) fn conn(&self) -> &Connection {

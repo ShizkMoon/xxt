@@ -7,9 +7,10 @@ use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::manifest::PauseKind;
-use super::{ChallengePurpose, NextStep};
+use super::{ChallengePurpose, EventVersion, EventsVersion, NextStep};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub enum EventType {
@@ -63,6 +64,40 @@ impl EventType {
             EventType::StudyClaimExhausted => "study.claim_exhausted",
         }
     }
+
+    /// 解析线上 / 库里的事件类型名；未知返回 `None`。
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|kind| kind.as_str() == raw)
+    }
+}
+
+/// `xxt.event/v1`：事件日志里的一条事件；HTTP `stream=1` 的 NDJSON 每行也是这个形状。
+///
+/// `data` 是入库时已按类型校验过的事件负载（不含题干、选项文本、cookie、答案、令牌）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EventRecord {
+    pub schema_version: EventVersion,
+    pub seq: i64,
+    pub profile_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(rename = "type")]
+    pub event_type: EventType,
+    pub created_at: i64,
+    pub data: Value,
+}
+
+/// `xxt.events/v1`：`events wait` 返回的一页事件（设计 §5.8）。
+///
+/// 超时或无新事件时 `events` 为空数组；`next_cursor` 是继续等待的游标（新事件最大 seq，
+/// 无新事件时是该 profile 当前最大 seq）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EventsPage {
+    pub schema_version: EventsVersion,
+    pub events: Vec<EventRecord>,
+    pub next_cursor: i64,
 }
 
 /// `run.waiting` 的可选原因（`rejected` / `reconciled`）。

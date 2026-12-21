@@ -5,9 +5,9 @@
 //!
 //! 内置命令只有 `manifest` 与 `schema`；能力包通过 [`Registry::builtin_with`] 追加命令，
 //! 或通过 [`Registry::from_commands`] 自建集合。构造时按 id 排序并拒绝重复 id，因此 manifest
-//! 顺序稳定、`schema <id>` 可查任意已注册命令。`temp.clean` 依赖跨表保护集（未消费
-//! challenge、非终态 run checkpoint、活跃 `write_intents`、有效 study claim 引用的 blob 与
-//! 工作区），保护集来源的表结构与读取接口未定，留待清理命令任务一起落地；这里不放占位实现。
+//! 顺序稳定、`schema <id>` 可查任意已注册命令。通用控制命令（`run.status` / `run.resume` /
+//! `events.wait` / `temp.clean`）由 `packs::control` 提供；`temp.clean` 的保护集从
+//! challenge / run checkpoint / write_intents / study claim 现算。
 
 use schemars::JsonSchema;
 use serde::Deserialize;

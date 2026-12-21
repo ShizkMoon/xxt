@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::manifest::PauseKind;
-use super::JobStatusVersion;
+use super::{JobStatusVersion, RunListVersion};
 
 /// `runs.kind`：三种 durable 执行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -115,4 +115,25 @@ pub struct JobStatus {
     pub events_cursor: i64,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// `xxt.run-list/v1`：`run status` 不带 run 时的分页列表（设计 §5.6 窗口）。
+///
+/// 行是完整的 [`JobStatus`]（同一 schema，不另造行类型）；按最近更新倒序，每页最多 50 行，
+/// 续页用不透明的 `next_cursor`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunList {
+    pub schema_version: RunListVersion,
+    pub runs: Vec<JobStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// `run.status` 的输出：给 run id 时是单个 `xxt.job-status/v1`，否则是 `xxt.run-list/v1`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum RunStatusOutput {
+    Run(JobStatus),
+    List(RunList),
 }
