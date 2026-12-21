@@ -5,12 +5,14 @@
 //! 由 `schemars` 从这些类型派生，不手写第二份。
 
 pub mod account;
+pub mod answer_set;
 pub mod challenge;
 pub mod diagnostic;
 pub mod error;
 pub mod events;
 pub mod job;
 pub mod manifest;
+pub mod question_set;
 pub mod result;
 pub mod schema;
 
@@ -25,6 +27,11 @@ use serde::{Deserialize, Serializer};
 pub use account::{
     AccountGateStatus, AccountProbeStatus, AccountProfileStatus, AccountRunStatus, AccountStatus,
 };
+pub use answer_set::{
+    answer_schema, validate_answers, validate_plain_text, Answer, AnswerError, AnswerResponse,
+    AnswerSet, BlankAnswer, ChoiceAnswer, FillBlankAnswer, JudgeAnswer, MultiChoiceAnswer,
+    PlainTextError, TextAnswer, ValidatedAnswer, MAX_ANSWER_TEXT_CHARS,
+};
 pub use challenge::{
     ChallengeAsset, ChallengeList, ChallengePayload, ChallengePending, ChallengePurpose,
     ChallengeResponse, ChallengeResult, ChallengeState, SolverAnswer, SolverAsset, SolverRequest,
@@ -34,6 +41,13 @@ pub use error::{ErrorBody, ErrorCode, ErrorEnvelope, NextStep};
 pub use events::EventType;
 pub use job::{CheckpointSummary, JobStatus, RunKind, RunState};
 pub use manifest::{Effect, Manifest, ManifestCommand, PauseKind, SchemaPart, SchemaRef, Scope};
+pub use question_set::{
+    candidate_for_raw_answer_type, canonical_json, is_enabled_raw_answer_type, normalize_response,
+    question_set_digest, response_kind_for_raw_answer_type, unsupported_summary, AssetRole,
+    BlankSlot, ContentFormat, Question, QuestionAsset, QuestionOption, QuestionResponse,
+    QuestionSet, TextMode, UnsupportedCandidate, UnsupportedSummary, ENABLED_RAW_ANSWER_TYPES,
+    MAX_UNSUPPORTED_QIDS, RAW_ANSWER_TYPE_MISSING,
+};
 pub use result::{AccountLoginOutput, CommandResult, ProfileSummary, SessionSummary};
 pub use schema::SchemaDoc;
 
@@ -118,3 +132,5 @@ fixed_version!(ResultVersion, "xxt.result/v1");
 fixed_version!(AccountStatusVersion, "xxt.account-status/v1");
 fixed_version!(DiagnosticVersion, "xxt.diagnostic/v1");
 fixed_version!(JobStatusVersion, "xxt.job-status/v1");
+fixed_version!(QuestionSetVersion, "xxt.question-set/v1");
+fixed_version!(AnswerSetVersion, "xxt.answer-set/v1");

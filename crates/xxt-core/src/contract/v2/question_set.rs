@@ -1,0 +1,343 @@
+//! `xxt.question-set/v1`（设计 §5.3、§5.5）：v2 题型归一与题目契约。
+//!
+//! 这里只做纯类型、纯归一与摘要，不读取页面、不下载素材。`question-set` 只带定位信息，
+//! 不含 cookie、隐藏表单、token、objectid、签名 URL、手机号等会话材料；素材字节在
+//! `study files` 物化后才进入 asset-manifest。选项的 `key` 是平台提交值，`label` 只是
+//! 显示字母，答案一律按 `key` 校验。
+
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use super::QuestionSetVersion;
+
+/// 缺少页面隐藏 `answertype` 时调用方使用的哨兵值；保留为未知码处理。
+pub const RAW_ANSWER_TYPE_MISSING: i64 = -1;
+
+/// v1 唯一启用的原码集合：0 单选、1 多选、2 填空、3 判断、4 简答。
+pub const ENABLED_RAW_ANSWER_TYPES: [i64; 5] = [0, 1, 2, 3, 4];
+
+/// 规范正文格式；v1 只认 `plain_text_asset_refs_v1`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum ContentFormat {
+    #[serde(rename = "plain_text_asset_refs_v1")]
+    PlainTextAssetRefsV1,
+}
+
+/// 一份 quiz / homework 的题目集；只含题目与必要的运行元数据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionSet {
+    pub schema_version: QuestionSetVersion,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_point_key: Option<String>,
+    pub content_format: ContentFormat,
+    pub questions: Vec<Question>,
+}
+
+/// 单题。`raw_answer_type` 保留平台原码，`response` 只按启用表归一。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Question {
+    pub qid: String,
+    pub number: u32,
+    pub raw_answer_type: i64,
+    pub type_name: String,
+    pub stem: String,
+    pub response: QuestionResponse,
+    #[serde(default)]
+    pub assets: Vec<QuestionAsset>,
+}
+
+impl Question {
+    /// 含未启用原码或 `unsupported` 响应即视为不支持；v1 整份题集因此被拦下。
+    pub fn is_unsupported(&self) -> bool {
+        !is_enabled_raw_answer_type(self.raw_answer_type)
+            || matches!(self.response, QuestionResponse::Unsupported { .. })
+    }
+}
+
+/// 选项：`key` 是平台提交值，`label` 是显示字母，二者可以不同。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionOption {
+    pub key: String,
+    pub label: String,
+    pub text: String,
+}
+
+/// 填空题空位；`index` 从 1 起，顺序就是答案 `blanks` 的顺序。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BlankSlot {
+    pub index: u32,
+}
+
+/// 可作答形态。v1 只启用 `choice` / `multi_choice` / `fill_blank` / `judge` / `text(short)`；
+/// 其它原码一律 `unsupported`，保留原码、题型名与候选形态，不降级成文本。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum QuestionResponse {
+    Choice {
+        options: Vec<QuestionOption>,
+    },
+    MultiChoice {
+        options: Vec<QuestionOption>,
+    },
+    FillBlank {
+        blanks: Vec<BlankSlot>,
+    },
+    Judge {},
+    Text {
+        mode: TextMode,
+    },
+    Unsupported {
+        raw_answer_type: i64,
+        type_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        candidate: Option<UnsupportedCandidate>,
+    },
+}
+
+impl QuestionResponse {
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Choice { .. } => "choice",
+            Self::MultiChoice { .. } => "multi_choice",
+            Self::FillBlank { .. } => "fill_blank",
+            Self::Judge {} => "judge",
+            Self::Text { .. } => "text",
+            Self::Unsupported { .. } => "unsupported",
+        }
+    }
+}
+
+/// 简答题模式；v1 只有 `short`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TextMode {
+    Short,
+}
+
+/// 未启用题型的候选形态，只作提示，不代表 v1 支持。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UnsupportedCandidate {
+    TextLong,
+    FillBlank,
+    NativeJson,
+    Sorting,
+    Composite,
+    Program,
+    MultiChoice,
+    Attachment,
+    Writing,
+}
+
+/// 素材角色，与 asset-manifest 的 role 枚举一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetRole {
+    StemImage,
+    OptionImage,
+    Audio,
+    Video,
+    Attachment,
+    Instructions,
+    Captcha,
+    Other,
+}
+
+/// 题目集阶段的素材定位；只给编号、角色与所属题目 / 选项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionAsset {
+    /// 正文里的占位编号 `[asset:aN]` 对应的 `aN`。
+    pub id: String,
+    pub role: AssetRole,
+    pub qid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_key: Option<String>,
+}
+
+/// `question.unsupported` 事件与 `QuestionUnsupported` 错误共用的摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnsupportedSummary {
+    pub unsupported_count: u32,
+    /// 原码字符串到题数；同一原码去重计数。
+    pub raw_types: BTreeMap<String, u32>,
+    /// 最多 [`MAX_UNSUPPORTED_QIDS`] 个 qid，按题目顺序。
+    pub qids: Vec<String>,
+    pub truncated: bool,
+}
+
+/// `question.unsupported` 事件的 qids 上限（设计 §5.8）。
+pub const MAX_UNSUPPORTED_QIDS: usize = 20;
+
+/// v1 启用判据：只认 `{0,1,2,3,4}`；19 与其余已知 / 未知码都不启用。
+pub const fn is_enabled_raw_answer_type(raw_answer_type: i64) -> bool {
+    matches!(raw_answer_type, 0 | 1 | 2 | 3 | 4)
+}
+
+/// 启用原码对应的 response kind；未启用返回 `None`。
+pub const fn response_kind_for_raw_answer_type(raw_answer_type: i64) -> Option<&'static str> {
+    match raw_answer_type {
+        0 => Some("choice"),
+        1 => Some("multi_choice"),
+        2 => Some("fill_blank"),
+        3 => Some("judge"),
+        4 => Some("text"),
+        _ => None,
+    }
+}
+
+/// 未启用原码的候选形态；表外或缺少候选信息的码返回 `None`。
+pub const fn candidate_for_raw_answer_type(raw_answer_type: i64) -> Option<UnsupportedCandidate> {
+    match raw_answer_type {
+        6 => Some(UnsupportedCandidate::TextLong),
+        10 => Some(UnsupportedCandidate::FillBlank),
+        11 | 20 | 24 => Some(UnsupportedCandidate::NativeJson),
+        13 => Some(UnsupportedCandidate::Sorting),
+        14 | 15 | 16 | 19 => Some(UnsupportedCandidate::Composite),
+        17 => Some(UnsupportedCandidate::Program),
+        21 => Some(UnsupportedCandidate::MultiChoice),
+        22 => Some(UnsupportedCandidate::Attachment),
+        26 => Some(UnsupportedCandidate::Writing),
+        _ => None,
+    }
+}
+
+/// 纯题型归一：输入原码、题型名、选项与空位，输出严格 response。
+///
+/// 启用码只产出对应的强类型变体；19、其它已知码与未知码一律 `unsupported`，不降级。
+pub fn normalize_response(
+    raw_answer_type: i64,
+    type_name: &str,
+    options: &[QuestionOption],
+    blank_indices: &[u32],
+) -> QuestionResponse {
+    match raw_answer_type {
+        0 => QuestionResponse::Choice {
+            options: options.to_vec(),
+        },
+        1 => QuestionResponse::MultiChoice {
+            options: options.to_vec(),
+        },
+        2 => QuestionResponse::FillBlank {
+            blanks: blank_indices
+                .iter()
+                .copied()
+                .map(|index| BlankSlot { index })
+                .collect(),
+        },
+        3 => QuestionResponse::Judge {},
+        4 => QuestionResponse::Text {
+            mode: TextMode::Short,
+        },
+        raw => QuestionResponse::Unsupported {
+            raw_answer_type: raw,
+            type_name: type_name.to_owned(),
+            candidate: candidate_for_raw_answer_type(raw),
+        },
+    }
+}
+
+/// 汇总题集里的不支持题目；全支持时返回 `None`。
+pub fn unsupported_summary(question_set: &QuestionSet) -> Option<UnsupportedSummary> {
+    let mut count: u32 = 0;
+    let mut raw_types = BTreeMap::new();
+    let mut qids = Vec::new();
+    let mut truncated = false;
+
+    for question in &question_set.questions {
+        if !question.is_unsupported() {
+            continue;
+        }
+        count = count.saturating_add(1);
+        *raw_types
+            .entry(question.raw_answer_type.to_string())
+            .or_insert(0) += 1;
+        if qids.len() < MAX_UNSUPPORTED_QIDS {
+            qids.push(question.qid.clone());
+        } else {
+            truncated = true;
+        }
+    }
+
+    if count == 0 {
+        return None;
+    }
+    Some(UnsupportedSummary {
+        unsupported_count: count,
+        raw_types,
+        qids,
+        truncated,
+    })
+}
+
+/// 对外可复用的规范 JSON：对象键按字典序递归排序、无多余空白、字符串按 JSON 规则转义。
+pub fn canonical_json<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
+    let value = serde_json::to_value(value)?;
+    let mut out = String::new();
+    write_canonical(&value, &mut out)?;
+    Ok(out)
+}
+
+fn write_canonical(value: &Value, out: &mut String) -> Result<(), serde_json::Error> {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Number(number) => out.push_str(&number.to_string()),
+        Value::String(text) => {
+            let encoded = serde_json::to_string(text)?;
+            out.push_str(&encoded);
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_canonical(item, out)?;
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (index, key) in keys.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                let encoded = serde_json::to_string(key)?;
+                out.push_str(&encoded);
+                out.push(':');
+                write_canonical(&map[key], out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+/// 题目集的稳定摘要：规范 JSON 的 sha256 小写十六进制。
+pub fn question_set_digest(question_set: &QuestionSet) -> String {
+    let canonical = canonical_json(question_set).expect("QuestionSet must serialize to JSON");
+    let digest = Sha256::digest(canonical.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
