@@ -1,11 +1,13 @@
-//! `homework.*` 四条命令：作业列表、详情、题目契约、题目资产物化。
+//! `homework.*` 五条命令：作业列表、详情、批阅结果、题目契约、题目资产物化。
 
 use schemars::JsonSchema;
 use serde::Deserialize;
 use xxt_core::contract::v2::manifest::{Effect, PauseKind, Scope};
 use xxt_core::contract::v2::{
     CourseTally, HomeworkDetail, HomeworkDetailVersion, HomeworkList, HomeworkListRow,
-    HomeworkListVersion, ListView, MaterializeOutput, ProgressView, QuestionSet,
+    HomeworkListVersion, HomeworkResult, HomeworkResultOption, HomeworkResultQuestion,
+    HomeworkResultSection, HomeworkResultVersion, ListView, MaterializeOutput, ProgressView,
+    QuestionSet,
 };
 
 use crate::chaoxing::Platform;
@@ -43,6 +45,18 @@ pub struct HomeworkListArgs {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HomeworkShowArgs {
+    pub course: String,
+    #[serde(default)]
+    pub clazzid: Option<String>,
+    #[serde(default)]
+    pub index: Option<u32>,
+    #[serde(default)]
+    pub n: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HomeworkResultArgs {
     pub course: String,
     #[serde(default)]
     pub clazzid: Option<String>,
@@ -107,6 +121,20 @@ pub fn commands() -> Vec<Box<dyn Command>> {
                 pauses: &[],
             },
             show_handler,
+        )),
+        Box::new(TypedCommand::new(
+            CommandMeta {
+                id: "homework.result",
+                cli: &["homework", "result"],
+                summary: "已批阅作业结果与逐题得分（xxt.homework-result/v1）",
+                scope: Scope::Read,
+                requires_profile: true,
+                effect: Effect::Read,
+                idempotent: true,
+                durable: false,
+                pauses: &[],
+            },
+            result_handler,
         )),
         Box::new(TypedCommand::new(
             CommandMeta {
@@ -353,6 +381,114 @@ async fn show_async(
     })
 }
 
+fn result_handler<'a>(
+    ctx: &'a mut Context,
+    registry: &'a Registry,
+    args: HomeworkResultArgs,
+) -> BoxFuture<'a, Result<HomeworkResult, KernelError>> {
+    Box::pin(async move { result_async(ctx, registry, args).await })
+}
+
+async fn result_async(
+    ctx: &mut Context,
+    _registry: &Registry,
+    args: HomeworkResultArgs,
+) -> Result<HomeworkResult, KernelError> {
+    let profile_id = ctx
+        .profile_id()
+        .ok_or_else(|| KernelError::profile_required("homework.result"))?;
+    let keyword = course_keyword(&args.course)?;
+    let clazzid = optional_clazzid(args.clazzid);
+    let index = resolve_index(args.index, args.n)?;
+    let services = ctx.require_services()?;
+    let course = resolve_course(
+        &services.platform,
+        &mut ctx.store,
+        profile_id,
+        &keyword,
+        clazzid.as_deref(),
+    )
+    .await?;
+    let item = resolve_work_item(
+        &services.platform,
+        &mut ctx.store,
+        profile_id,
+        &course,
+        index,
+    )
+    .await?;
+    if is_pending(&item.status) {
+        return Err(KernelError::new(
+            ErrorCode::Conflict,
+            format!("作业 {index} 尚未提交，不能查看批阅结果"),
+        )
+        .with_next(NextStep::Fix {
+            hint: "先用 xxt homework show 查看作业状态".to_string(),
+        }));
+    }
+    ensure_http_url(&item.url)?;
+    let page = services
+        .platform
+        .homework_result(&mut ctx.store, profile_id, item.url)
+        .await?
+        .ok_or_else(|| {
+            KernelError::new(
+                ErrorCode::Conflict,
+                format!("作业 {index} 尚未批阅或页面不提供批阅结果（旧版查看页）"),
+            )
+            .with_next(NextStep::Fix {
+                hint: "先用 xxt homework show 查看作业状态；待教师批阅后再试".to_string(),
+            })
+        })?;
+    let status = if item.status.trim().is_empty() {
+        "未知".to_owned()
+    } else {
+        item.status
+    };
+    Ok(HomeworkResult {
+        schema_version: HomeworkResultVersion,
+        course: course.name,
+        index,
+        status,
+        title: page.title,
+        declared_count: page.declared_count,
+        full_score: page.full_score,
+        window: clean_text(page.window),
+        score: clean_text(page.score),
+        sections: page
+            .sections
+            .into_iter()
+            .map(|section| HomeworkResultSection {
+                title: section.title,
+                count: section.count,
+                full_score: section.full_score,
+            })
+            .collect(),
+        questions: page
+            .questions
+            .into_iter()
+            .map(|question| HomeworkResultQuestion {
+                number: question.number,
+                qid: question.qid,
+                kind: question.kind,
+                stem: question.stem,
+                options: question
+                    .options
+                    .into_iter()
+                    .map(|option| HomeworkResultOption {
+                        key: option.key,
+                        label: option.label,
+                        text: option.text,
+                    })
+                    .collect(),
+                my_answer: clean_answer(question.my_answer),
+                correct_answer: clean_answer(question.correct_answer),
+                score: clean_text(question.score),
+            })
+            .collect(),
+    })
+}
+
 fn questions_handler<'a>(
     ctx: &'a mut Context,
     registry: &'a Registry,
@@ -431,6 +567,17 @@ async fn files_async(
 
 fn clean_text(value: Option<String>) -> Option<String> {
     value.and_then(|text| {
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+/// 多空答案用换行分隔、空位占一行；保留首尾空位，不按普通文本 trim。
+fn clean_answer(value: Option<String>) -> Option<String> {
+    value.and_then(|text| {
+        if text.contains('\n') {
+            return Some(text);
+        }
         let trimmed = text.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     })

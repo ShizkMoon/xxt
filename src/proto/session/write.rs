@@ -23,8 +23,8 @@ use crate::proto::model::{
 };
 use crate::proto::parse;
 use crate::proto::transport::{
-    classify, is_antispider_response, BinaryRequest, BinaryResponse, Method, Request, Transport,
-    Verdict,
+    classify, is_antispider_response, BinaryRequest, BinaryResponse, Method, Request, Response,
+    Transport, Verdict,
 };
 
 /// 页面 `version()` 里固定追加的查询参数（`biz-final-quiz.html:2276-2282`）：
@@ -259,8 +259,50 @@ impl<T: Transport> Session<T> {
                 referer: None,
                 cookies: self.jar().pairs(),
                 path: path.to_path_buf(),
+                max_bytes: None,
             })
             .await
+    }
+
+    /// 通用返爬图形验证码图片：`GET <host>/processVerifyPng.ac?t=<epoch_ms>`。
+    /// 用当前 profile 的同一 cookie jar，带合法 Referer；不跟随重定向（只读原始状态）。
+    pub async fn antispider_captcha_image(
+        &mut self,
+        host: &str,
+        path: &Path,
+        stamp_ms: u128,
+    ) -> Result<BinaryResponse, ProtoError> {
+        self.transport()
+            .fetch_binary(BinaryRequest {
+                url: crate::proto::endpoints::antispider_captcha_url(host, stamp_ms),
+                referer: Some(crate::proto::endpoints::ANTISPIDER_REFERER.to_owned()),
+                cookies: self.jar().pairs(),
+                path: path.to_path_buf(),
+                max_bytes: Some(crate::proto::endpoints::ANTISPIDER_IMAGE_MAX_BYTES),
+            })
+            .await
+    }
+
+    /// 通用返爬交码：只发一次（`send_once`），不跟随 3xx、不重放；调用方按 302/202
+    /// 与 Location/正文判定接受、拒绝或登录失效，其余状态一律视为异常。
+    pub async fn antispider_verify(
+        &mut self,
+        endpoint: &crate::proto::endpoints::AntispiderVerifyEndpoint,
+        input: &str,
+    ) -> Result<Response, ProtoError> {
+        let (query, form) = match endpoint.method {
+            Method::Get => (params(&[("ucode", input), ("app", "0")]), Vec::new()),
+            Method::Post => (Vec::new(), params(&[("app", "0"), ("ucode", input)])),
+        };
+        self.send_once(Request {
+            method: endpoint.method,
+            url: endpoint.url.to_owned(),
+            query,
+            form,
+            referer: Some(crate::proto::endpoints::ANTISPIDER_REFERER.to_owned()),
+            cookies: Vec::new(),
+        })
+        .await
     }
 }
 

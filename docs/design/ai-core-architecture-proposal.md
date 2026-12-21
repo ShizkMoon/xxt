@@ -4,7 +4,7 @@
 - 基线：代码 `main` 309808f（审计时 27 suites / 269 tests 全过）；v1 提案提交 182e3b4；工作树干净。
 - 材料：`architecture.md`（1,565 行）、`roadmap-prd.md`、`implementation-plan.md`、`decisions.md`、`implementation-status.md`；代码与 fixture 审计；参考实现 `C:\Repos\xuexitong-submit`；外部调研（§10）。
 
-> **实现后变更（2026-12-21）：** 本文是 v2 设计契约，以下正文保留原文；已落地实现与原文不一致处以 [architecture.md](architecture.md) 与 [implementation-status.md](implementation-status.md) 为准。当前实现：2 package（`xxt-core` / `xxt`）+ 1 bin，29 条 Agent 命令 + 隐藏 `__worker`，9 张表（schema v2 新增 `checkin_locations`），33 个错误码；Document / Reading 完成上报并严格确认响应；quiz 类型 19 组合题启用（children 仅 raw 0/1/3，`CompositeAnswer`）；Agent 音频默认 `audio_mode = "transcribe"`，`[agent.transcribe]` 可选外部 `http` / `command`，`native` 对所有驱动拒绝；签到 `checkin.list/answer/location` 仅服务端点击与定位签到，手机专属类型返回 `PhoneOnly`。产品边界：手机端只做手机专属签到、位置选择与上传、向服务器派发刷课任务 / 查看状态 / 处理人工与验证码；手机不在本地执行刷课，刷课 worker 只运行在电脑或服务器。
+> **实现后变更（2026-12-22）：** 本文是 v2 设计契约，以下正文保留原文；已落地实现与原文不一致处以 [architecture.md](architecture.md) 与 [implementation-status.md](implementation-status.md) 为准。当前实现：2 package（`xxt-core` / `xxt`）+ 1 bin，30 条 Agent 命令 + 隐藏 `__worker`，9 张表（schema v2 新增 `checkin_locations`），33 个错误码；Document / Reading 完成上报并严格确认响应；quiz 类型 19 组合题启用（children 仅 raw 0/1/3，`CompositeAnswer`）；Agent 音频默认 `audio_mode = "transcribe"`，`[agent.transcribe]` 可选外部 `http` / `command`，`native` 对所有驱动拒绝；签到 `checkin.list/answer/location` 仅服务端点击与定位签到，手机专属类型返回 `PhoneOnly`。产品边界：手机端只做手机专属签到、位置选择与上传、向服务器派发刷课任务 / 查看状态 / 处理人工与验证码；手机不在本地执行刷课，刷课 worker 只运行在电脑或服务器。2026-12-22 同步新增：`xxt mcp` stdio 服务端（30 个工具）、`homework.result` 只读结果页、通用 antispider / 9010 图形挑战、旧 quiz checkpoint 题干迁移 CAS 与 worker 租约重新观察。
 
 ## 1 结论
 
@@ -16,7 +16,7 @@ xxt 是 AI 的学习通操作基质：agent 负责看、听、理解、出答案
 | 内核 | driver / Ctx、Gate / Permit、runs + lease、write_intents、challenge、CAS、events / outbox、API key 鉴权都在同一内核；7 个能力包（含 `checkin`） |
 | 契约 | Rust 类型 → JSON Schema；`xxt manifest` / `xxt schema`；CLI、HTTP、MCP 共用同一 manifest 与同一 dispatcher；stdout 只有 JSON |
 | 存储 | 5 张核心表（profiles / runs / gates / captchas / write_intents）+ 3 张服务表（api_keys / events / outbox）+ `checkin_locations`，共 9 张表；schema v2；配置在 `config.toml`；无读快照缓存 |
-| 命令面 | 29 条 Agent 命令 + 隐藏 `__worker`；本机管理面 `serve` / `key` / `notify` 不进远程 manifest；本地解题执行器 `xxt agent run` 也只在本机 |
+| 命令面 | 30 条 Agent 命令 + 隐藏 `__worker`；本机管理面 `serve` / `key` / `notify` / `agent run` 与 MCP stdio 服务端 `mcp` 不进远程 manifest；本地解题执行器 `xxt agent run` 也只在本机 |
 | 验证码与风控 | 统一 challenge 生命周期 + Solver 链：`agent`（默认）、`http`、`command`，未来 `builtin`；登录二次校验共用；登录态过期进 `waiting(auth)` |
 | 题目与自动解题 | `quiz` 任务点物化 `question-set`，题型按原始码归一，未知或未取证码 fail closed；Document / Reading 完成上报并严格确认；`study claim` 租约后由同机 `xxt agent run` 触发 Pi / Codex / command；音频默认外部转写（`provider=none` 时音频题 fail-closed），答案只经 `study answer` 内存提交、不落库 |
 | 登录 | `xxt login` 在 TTY 隐藏输入或从 stdin 读密码；Agent 经 CLI / HTTP 提交账号密码，只存加密 cookie，不存密码 |
@@ -474,7 +474,7 @@ audio_mode = "transcribe"          # native 当前对所有驱动拒绝
 | `captcha` | challenge 列表与答案校验、Solver 链 | `captcha pending`、`captcha answer` |
 | `checkin` | 签到活动列表、服务端允许的点击 / 定位签到、profile 位置保存 | `checkin list`、`checkin answer`、`checkin location` |
 
-通用控制（内核 / surface 提供）：`run status`、`run resume`、`events wait`、`manifest`、`schema`、`temp clean`。共 29 条 Agent 命令 + 隐藏 `__worker <run-id>`。
+通用控制（内核 / surface 提供）：`run status`、`run resume`、`events wait`、`manifest`、`schema`、`temp clean`。共 30 条 Agent 命令 + 隐藏 `__worker <run-id>`。
 
 | # | 命令（CLI 语法） | 输出类型 | 备注 |
 |---|---|---|---|
@@ -489,24 +489,25 @@ audio_mode = "transcribe"          # native 当前对所有驱动拒绝
 | 9 | `xxt homework show <course> <n>` | `xxt.homework-detail/v1` | 合并 info |
 | 10 | `xxt homework questions <course> <n>` | `xxt.question-set/v1` | 不下载字节 |
 | 11 | `xxt homework files <course> <n> [--detach]` | `xxt.asset-manifest/v1` 或 `xxt.job-status/v1` | 物化题目引用资产 |
-| 12 | `xxt homework submit <course> <n> --input answers.json [--dry-run\|--yes]` | `xxt.write-preview/v1` / `xxt.write-result/v1` | 两段式；写走 `write_intents` |
-| 13 | `xxt study start <course> [--input answers.json\|--detach]` | `xxt.job-status/v1` 或 `xxt.question-set/v1` | `--input` 与 `--detach` 互斥；活跃 run 复用 |
-| 14 | `xxt study pending` | `xxt.study-pending/v1` | waiting(answer) 的 run 与 question-set（含 claimable / blocked_reason（unsupported / listening_auto_disabled / exhausted）、auto_attempts / events_cursor）；unsupported 阻止 answer，其余两种仍可人工 answer；不返回 claim token |
-| 15 | `xxt study claim [--run <id>] [--lease <s>] [--release <token>]` | `xxt.agent-claim/v1` | 原子认领一个 waiting(answer) 且无有效租约的 run（`--lease` 60–3600 s，默认 600）；返回 claim_token、lease、server_time、lease_until、question-set、answer_schema、auto_attempts、events_cursor；无可领也返回 events_cursor 与 `claim:null`；`--release` 必须带 `--run` 且只清匹配 token |
-| 16 | `xxt study answer <run> --input answers.json [--claim-token <token>]` | `xxt.job-status/v1` | 不落答案；有效 claim 必须带匹配 token，否则 409 ClaimExpired / ClaimHeld / RunBusy；当场写 intent 并写 quiz、回查；无 `--detach`；遇挑战不重放已发写 |
-| 17 | `xxt study files <run>` | `xxt.asset-manifest/v1` | 物化待答题目的音频 / 图片 / 附件 |
-| 18 | `xxt study pause [<run>] --reason manual` | `xxt.job-status/v1` | 不带 run 暂停全部；`window` 由 worker 自置 `not_before`，不归 pause |
-| 19 | `xxt run status [<run>]` | `xxt.job-status/v1` | 任意 durable run；完成时带 `result`；带 `events_cursor` |
-| 20 | `xxt run resume <run>` | `xxt.job-status/v1` | 接受 waiting(window / rate / manual / auth)、challenge 已消费或过期到点的 waiting(captcha)、failed(WriteUnknown) 的只读回查，以及 `state=running` 且租约为空或过期（接管并按 checkpoint 续跑 / quiz 回查）；waiting(answer) 走 study answer |
-| 21 | `xxt events wait [--after <cursor>] [--run <id>] [--timeout 30]` | `xxt.events/v1` | 长轮询；带 `--run` 省略 `--after` 时回放该 run 保留窗口，都无则从当前时刻起等新事件；游标过旧返回 `EventsTruncated` |
-| 22 | `xxt captcha pending [--run <id>]` | `xxt.challenge-list/v1` | 待解 challenge 与资产 blob 引用 |
-| 23 | `xxt captcha answer <id> --input answer.json` | `xxt.challenge-result/v1` | 一次性消费（`pending`→`solving`→`consumed`）；登录校验与 run 共用；platform 挑战消费后解除绑定 run 等待，由 serve / `run resume` / 下一次 study 写调用重规划；login 挑战完成登录 |
-| 24 | `xxt checkin list <course> <class>` | `xxt.checkin-list/v1` | `Read`；实时拉取 `activelist` 不缓存，仅返回签到类且 status 活跃的活动 |
-| 25 | `xxt checkin answer <course> <class> <active_id>` | `xxt.checkin-answer/v1` | `Act`，非幂等写；重新拉列表校验 active_id；仅 `otherId=0` 且严格 `ifphoto=0` 的直接点击签到，或 `otherId=4` 使用已保存位置的定位签到；其余返回 `PhoneOnly` / `LocationRequired`；单发不重放，超时 / 5xx 为 `WriteUnknown`；不写 events / outbox |
-| 26 | `xxt checkin location [--latitude <lat> --longitude <lon> --address <addr>]` | `xxt.checkin-location/v1` | `Act`；读取或保存当前 profile 的位置；坐标范围校验、地址 ≤200 字符；位置不外泄 |
-| 27 | `xxt manifest` | `xxt.manifest/v1` | 自描述；HTTP 按 key 过滤 |
-| 28 | `xxt schema <id>` | `xxt.schema/v1` | JSON Schema |
-| 29 | `xxt temp clean [--older-than 7d] [--dry-run]` | `xxt.result/v1` | 清 TempRoot 中过期物；其余按 `--older-than`，Agent 残留工作区固定 24 h TTL；保护未消费未过期 challenge、非终态 run checkpoint、活跃 `write_intents` 与有效 `study claim` 引用的 blob / 工作区 |
+| 12 | `xxt homework result <course> <n>` | `xxt.homework-result/v1` | 只读已批阅结果；未提交或待批阅 / 只读查看页无评分标记返回 `Conflict`；满分与得分为规范化十进制字符串不截断，多空答案以换行分隔并保留空位 |
+| 13 | `xxt homework submit <course> <n> --input answers.json [--dry-run\|--yes]` | `xxt.write-preview/v1` / `xxt.write-result/v1` | 两段式；写走 `write_intents` |
+| 14 | `xxt study start <course> [--input answers.json\|--detach]` | `xxt.job-status/v1` 或 `xxt.question-set/v1` | `--input` 与 `--detach` 互斥；活跃 run 复用 |
+| 15 | `xxt study pending` | `xxt.study-pending/v1` | waiting(answer) 的 run 与 question-set（含 claimable / blocked_reason（unsupported / listening_auto_disabled / exhausted）、auto_attempts / events_cursor）；unsupported 阻止 answer，其余两种仍可人工 answer；不返回 claim token |
+| 16 | `xxt study claim [--run <id>] [--lease <s>] [--release <token>]` | `xxt.agent-claim/v1` | 原子认领一个 waiting(answer) 且无有效租约的 run（`--lease` 60–3600 s，默认 600）；返回 claim_token、lease、server_time、lease_until、question-set、answer_schema、auto_attempts、events_cursor；无可领也返回 events_cursor 与 `claim:null`；`--release` 必须带 `--run` 且只清匹配 token |
+| 17 | `xxt study answer <run> --input answers.json [--claim-token <token>]` | `xxt.job-status/v1` | 不落答案；有效 claim 必须带匹配 token，否则 409 ClaimExpired / ClaimHeld / RunBusy；当场写 intent 并写 quiz、回查；无 `--detach`；遇挑战不重放已发写 |
+| 18 | `xxt study files <run>` | `xxt.asset-manifest/v1` | 物化待答题目的音频 / 图片 / 附件 |
+| 19 | `xxt study pause [<run>] --reason manual` | `xxt.job-status/v1` | 不带 run 暂停全部；`window` 由 worker 自置 `not_before`，不归 pause |
+| 20 | `xxt run status [<run>]` | `xxt.job-status/v1` | 任意 durable run；完成时带 `result`；带 `events_cursor` |
+| 21 | `xxt run resume <run>` | `xxt.job-status/v1` | 接受 waiting(window / rate / manual / auth)、challenge 已消费或过期到点的 waiting(captcha)、failed(WriteUnknown) 的只读回查，以及 `state=running` 且租约为空或过期（接管并按 checkpoint 续跑 / quiz 回查）；waiting(answer) 走 study answer |
+| 22 | `xxt events wait [--after <cursor>] [--run <id>] [--timeout 30]` | `xxt.events/v1` | 长轮询；带 `--run` 省略 `--after` 时回放该 run 保留窗口，都无则从当前时刻起等新事件；游标过旧返回 `EventsTruncated` |
+| 23 | `xxt captcha pending [--run <id>]` | `xxt.challenge-list/v1` | 待解 challenge 与资产 blob 引用 |
+| 24 | `xxt captcha answer <id> --input answer.json` | `xxt.challenge-result/v1` | 一次性消费（`pending`→`solving`→`consumed`）；登录校验与 run 共用；platform 挑战消费后解除绑定 run 等待，由 serve / `run resume` / 下一次 study 写调用重规划；login 挑战完成登录 |
+| 25 | `xxt checkin list <course> <class>` | `xxt.checkin-list/v1` | `Read`；实时拉取 `activelist` 不缓存，仅返回签到类且 status 活跃的活动 |
+| 26 | `xxt checkin answer <course> <class> <active_id>` | `xxt.checkin-answer/v1` | `Act`，非幂等写；重新拉列表校验 active_id；仅 `otherId=0` 且严格 `ifphoto=0` 的直接点击签到，或 `otherId=4` 使用已保存位置的定位签到；其余返回 `PhoneOnly` / `LocationRequired`；单发不重放，超时 / 5xx 为 `WriteUnknown`；不写 events / outbox |
+| 27 | `xxt checkin location [--latitude <lat> --longitude <lon> --address <addr>]` | `xxt.checkin-location/v1` | `Act`；读取或保存当前 profile 的位置；坐标范围校验、地址 ≤200 字符；位置不外泄 |
+| 28 | `xxt manifest` | `xxt.manifest/v1` | 自描述；HTTP 按 key 过滤 |
+| 29 | `xxt schema <id>` | `xxt.schema/v1` | JSON Schema |
+| 30 | `xxt temp clean [--older-than 7d] [--dry-run]` | `xxt.result/v1` | 清 TempRoot 中过期物；其余按 `--older-than`，Agent 残留工作区固定 24 h TTL；保护未消费未过期 challenge、非终态 run checkpoint、活跃 `write_intents` 与有效 `study claim` 引用的 blob / 工作区 |
 
 本机管理面（不进远程 manifest）：`xxt serve`、`xxt key create|list|revoke`、`xxt notify test [<channel>]`、`xxt agent run --driver pi|codex|command [--once]`（沿用全局 `--profile` / `--server` / `--key-file`，长驻默认循环）、隐藏 `__worker`。
 
@@ -586,7 +587,7 @@ sequenceDiagram
   participant S as 云服务器 xxt serve
   participant P as 学习通
   L->>S: GET /v1/manifest（Bearer key）
-  S-->>L: 作用域内的 29 条命令与 schema 引用
+  S-->>L: 作用域内的 30 条命令与 schema 引用
   L->>S: POST /v1/commands/study.start {course}
   S->>P: 读课程任务点 + 上报（Gate / Permit）
   S-->>L: {run_id, state: waiting, waiting_reason: captcha}
@@ -666,7 +667,7 @@ sequenceDiagram
 
 | 结论 | 来源 | 证据级别 | 用在哪 |
 |---|---|---|---|
-| 工具按工作流目标切分，返回语义字段 | Anthropic《Writing effective tools for agents》2025-09-11，`https://www.anthropic.com/engineering/writing-tools-for-agents` | 官方文档 | 29 条命令按看 / 取 / 做 / 过 / 报切 |
+| 工具按工作流目标切分，返回语义字段 | Anthropic《Writing effective tools for agents》2025-09-11，`https://www.anthropic.com/engineering/writing-tools-for-agents` | 官方文档 | 30 条命令按看 / 取 / 做 / 过 / 报切 |
 | 输入输出 JSON Schema、effect / 幂等显式、错误可操作 | MCP Tools 2025-11-25，`https://modelcontextprotocol.io/specification/2025-11-25/server/tools` | 官方规范 | manifest 字段与 `xxt mcp` 投影 |
 | 渐进披露：先元数据后 schema | Anthropic《Code execution with MCP》2025-11-04，`https://www.anthropic.com/engineering/code-execution-with-mcp` | 官方文档 | `manifest` → 按需 `schema`；brief / full |
 | 长任务句柄 + 轮询，不挂长连接 | MCP Tasks 2025-11-25（experimental，不依赖） | 官方规范 | `--detach` + `run status` / `events wait` |

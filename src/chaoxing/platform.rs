@@ -10,8 +10,10 @@
 //!   `purpose=login` 明确返回 `Unsupported` 并标记未验证，不伪造 challenge 响应。
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use xxt_core::contract::v2::{ChallengePayload, ChallengePurpose};
@@ -24,12 +26,12 @@ use crate::kernel::store::{NewProfile, Profile, Store};
 use crate::proto::endpoints;
 use crate::proto::error::ProtoError;
 use crate::proto::model::{
-    ChapterTree, Course, HomeworkList, HomeworkMeta, Material, Schedule, SubmitForm, SubmitOutcome,
-    UploadContext, ValidationStatus, VerifyCodeOutcome,
+    ChapterTree, Course, HomeworkList, HomeworkMeta, HwResultPage, Material, Schedule, SubmitForm,
+    SubmitOutcome, UploadContext, ValidationStatus, VerifyCodeOutcome,
 };
 use crate::proto::parse::work_form::parse_work_form;
 use crate::proto::session::{CookieJar, LoginState, Session};
-use crate::proto::transport::Method;
+use crate::proto::transport::{is_antispider, is_login_location, is_login_page, Method};
 
 use super::dowork::{parse_dowork, DoworkPage};
 use super::transport::{AuthorizedTransport, GateTransport};
@@ -145,7 +147,11 @@ impl ChallengeVerifier for ProtoChallengeVerifier {
                 )
                 .with_details(json!({ "kind": request.kind })));
             }
-            platform.verify_work_code(store, request).await
+            if is_antispider_verify_request(request) {
+                platform.verify_antispider(store, request).await
+            } else {
+                platform.verify_work_code(store, request).await
+            }
         })
     }
 }
@@ -720,6 +726,320 @@ impl Platform {
             Ok(VerifyDecision::Rejected)
         }
     }
+
+    /// 通用返爬 challenge：context 标记 `{"verifier":"antispider"}` 时走这里。
+    /// 与 homework 图形码共用同一套 challenge 五态/租约；只换校验端点。
+    async fn verify_antispider(
+        &self,
+        store: &mut Store,
+        request: &VerifyRequest,
+    ) -> Result<VerifyDecision, KernelError> {
+        if request.profile_id <= 0 || request.profile_id == LOGIN_GATE_PROFILE_ID {
+            return Err(KernelError::new(
+                ErrorCode::ValidationFailed,
+                "平台挑战缺少有效的 profile 绑定",
+            ));
+        }
+        let answer = request
+            .answer
+            .as_str()
+            .ok_or_else(|| {
+                KernelError::new(ErrorCode::ValidationFailed, "验证码答案必须是字符串").with_next(
+                    NextStep::Fix {
+                        hint: "在 answer.json 的 answer 字段提供字符串答案".to_string(),
+                    },
+                )
+            })?
+            .trim();
+        if answer.is_empty() || answer.chars().count() > 8 {
+            return Err(KernelError::new(
+                ErrorCode::ValidationFailed,
+                "验证码答案长度应为 1 到 8 个字符",
+            ));
+        }
+        self.antispider_verify(store, request.profile_id, answer)
+            .await
+    }
+
+    /// 通用返爬交码：同 profile 串行会话、`send_once` 不跟随重定向。
+    ///
+    /// 302 只有在 Location/正文都不指向登录页或风控时才是 Accepted；跳登录页映射 Auth，
+    /// 不消耗 challenge、不计 attempts。202 → Rejected；其它状态 fail-closed。
+    /// 只有端点缺失（404/405）或明确 5xx 才回退到备用端点；传输错误、Auth/Risk 与其它
+    /// 状态直接返回错误，不重发同一 ucode。
+    pub async fn antispider_verify(
+        &self,
+        store: &mut Store,
+        profile_id: i64,
+        answer: &str,
+    ) -> Result<VerifyDecision, KernelError> {
+        let answer = answer.to_owned();
+        self.with_session(
+            store,
+            profile_id,
+            "平台安全校验",
+            move |session, phone| {
+                Box::pin(async move {
+                    let mut last_error: Option<KernelError> = None;
+                    for endpoint in endpoints::ANTISPIDER_VERIFY_ENDPOINTS {
+                        match session.antispider_verify(&endpoint, &answer).await {
+                            Ok(response) => match response.status {
+                                endpoints::ANTISPIDER_VERIFY_ACCEPTED_STATUS => {
+                                    if is_login_location(response.location.as_deref())
+                                        || is_login_page(&response.body)
+                                    {
+                                        return Err(proto_error_to_kernel(
+                                            ProtoError::Auth,
+                                            "平台安全校验",
+                                            Some(phone),
+                                            None,
+                                        ));
+                                    }
+                                    if is_antispider(response.location.as_deref(), &response.body) {
+                                        return Err(KernelError::new(
+                                            ErrorCode::Captcha,
+                                            "平台安全校验被重定向到验证码页，不视为通过",
+                                        )
+                                        .with_details(json!({
+                                            "antispider": true,
+                                            "endpoint": endpoint.id,
+                                            "status": response.status,
+                                        })));
+                                    }
+                                    return Ok(VerifyDecision::Accepted);
+                                }
+                                endpoints::ANTISPIDER_VERIFY_REJECTED_STATUS => {
+                                    return Ok(VerifyDecision::Rejected);
+                                }
+                                status if status == 404 || status == 405 || status >= 500 => {
+                                    last_error = Some(antispider_status_error(&endpoint, status));
+                                }
+                                status => {
+                                    return Err(antispider_status_error(&endpoint, status));
+                                }
+                            },
+                            Err(err) => {
+                                // 传输错误 / Auth / Risk 都可能发生在请求已送达之后：直接返回，
+                                // 不切备用端点重发同一 ucode。
+                                return Err(proto_error_to_kernel(
+                                    err,
+                                    "平台安全校验",
+                                    Some(phone),
+                                    None,
+                                ));
+                            }
+                        }
+                    }
+                    Err(last_error.unwrap_or_else(|| {
+                        KernelError::new(
+                            ErrorCode::Captcha,
+                            "平台安全校验没有可用的端点，无法取得明确结论",
+                        )
+                    }))
+                })
+            },
+        )
+        .await
+    }
+
+    /// 通用返爬图形验证码取图：同 profile 会话、带 Referer，不跟随 3xx。
+    ///
+    /// 只有 HTTP 200、非空、≤2 MiB 且 PNG 签名字节匹配才返回 bytes；其它一律错误，
+    /// 不返回空字节、不伪造通过。主备 host 只在传输失败 / 5xx 时有限回退。
+    pub async fn antispider_captcha_image(
+        &self,
+        store: &mut Store,
+        profile_id: i64,
+        path: &Path,
+    ) -> Result<Vec<u8>, KernelError> {
+        let path = path.to_path_buf();
+        self.with_session(
+            store,
+            profile_id,
+            "获取平台安全校验图片",
+            move |session, phone| {
+                Box::pin(async move {
+                    let mut last_error: Option<KernelError> = None;
+                    for host in endpoints::ANTISPIDER_IMAGE_HOSTS {
+                        let _ = std::fs::remove_file(&path);
+                        let stamp_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|elapsed| elapsed.as_millis())
+                            .unwrap_or_default();
+                        match session
+                            .antispider_captcha_image(host, &path, stamp_ms)
+                            .await
+                        {
+                            Ok(response) if response.status == 401 => {
+                                let _ = std::fs::remove_file(&path);
+                                return Err(proto_error_to_kernel(
+                                    ProtoError::Auth,
+                                    "获取平台安全校验图片",
+                                    Some(phone),
+                                    None,
+                                ));
+                            }
+                            Ok(response) if response.status == 200 => {
+                                match read_antispider_png(&path, response.bytes) {
+                                    Ok(bytes) => {
+                                        let _ = std::fs::remove_file(&path);
+                                        return Ok(bytes);
+                                    }
+                                    Err(reason) => {
+                                        let _ = std::fs::remove_file(&path);
+                                        return Err(KernelError::new(
+                                            ErrorCode::Captcha,
+                                            format!("平台安全校验图片无效：{reason}"),
+                                        )
+                                        .with_details(json!({
+                                            "antispider": "captcha_image",
+                                            "reason": reason,
+                                        }))
+                                        .with_next(NextStep::Fix {
+                                            hint: "稍后重试；确认 profile 登录态有效且平台未改版"
+                                                .to_string(),
+                                        }));
+                                    }
+                                }
+                            }
+                            Ok(response)
+                                if matches!(response.status, 301 | 302 | 303 | 307 | 308) =>
+                            {
+                                let _ = std::fs::remove_file(&path);
+                                return Err(KernelError::new(
+                                    ErrorCode::Captcha,
+                                    format!(
+                                        "获取平台安全校验图片被重定向（HTTP {}），不跟随",
+                                        response.status
+                                    ),
+                                )
+                                .with_details(json!({
+                                    "antispider": "captcha_image",
+                                    "status": response.status,
+                                }))
+                                .with_next(NextStep::Fix {
+                                    hint: "稍后重试；确认 profile 登录态与平台入口地址".to_string(),
+                                }));
+                            }
+                            Ok(response) => {
+                                let status = response.status;
+                                last_error = Some(
+                                    KernelError::new(
+                                        ErrorCode::Captcha,
+                                        format!("获取平台安全校验图片失败（HTTP {status}）"),
+                                    )
+                                    .with_details(json!({
+                                        "antispider": "captcha_image",
+                                        "status": status,
+                                    }))
+                                    .with_next(NextStep::Fix {
+                                        hint: "稍后重试；确认 profile 登录态与平台入口地址"
+                                            .to_string(),
+                                    }),
+                                );
+                                if status >= 500 {
+                                    continue;
+                                }
+                                return Err(last_error.unwrap_or_else(|| {
+                                    KernelError::internal("平台安全校验图片失败但无错误详情")
+                                }));
+                            }
+                            Err(err) => match err {
+                                ProtoError::Auth | ProtoError::Risk { .. } => {
+                                    return Err(proto_error_to_kernel(
+                                        err,
+                                        "获取平台安全校验图片",
+                                        Some(phone),
+                                        None,
+                                    ));
+                                }
+                                other => {
+                                    if last_error.is_none() {
+                                        last_error = Some(proto_error_to_kernel(
+                                            other,
+                                            "获取平台安全校验图片",
+                                            Some(phone),
+                                            None,
+                                        ));
+                                    }
+                                }
+                            },
+                        }
+                    }
+                    Err(last_error.unwrap_or_else(|| {
+                        KernelError::new(ErrorCode::Captcha, "没有可用的平台安全校验图片端点")
+                    }))
+                })
+            },
+        )
+        .await
+    }
+}
+
+/// 加密 context 里的验证器标记：存在且 `verifier=antispider` 时走通用返爬校验。
+fn antispider_status_error(
+    endpoint: &endpoints::AntispiderVerifyEndpoint,
+    status: u16,
+) -> KernelError {
+    KernelError::new(
+        ErrorCode::Captcha,
+        format!("平台安全校验响应状态 {status} 不是 302/202，不视为通过"),
+    )
+    .with_details(json!({
+        "antispider": true,
+        "endpoint": endpoint.id,
+        "status": status,
+    }))
+    .with_next(NextStep::Fix {
+        hint: "稍后重试；若持续异常请更新 xxt 以适配平台安全校验协议".to_string(),
+    })
+}
+
+fn is_antispider_verify_request(request: &VerifyRequest) -> bool {
+    request
+        .context
+        .as_deref()
+        .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+        .and_then(|value| {
+            value
+                .get("verifier")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .is_some_and(|verifier| verifier == "antispider")
+}
+
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// 只接受非空、不超 2 MiB 且带 PNG 签名的图片；`BinaryResponse` 不带 Content-Type，
+/// 用文件头做等价且更强的类型校验。
+fn read_antispider_png(path: &Path, reported_bytes: u64) -> Result<Vec<u8>, String> {
+    if reported_bytes > endpoints::ANTISPIDER_IMAGE_MAX_BYTES {
+        return Err(format!(
+            "图片超过 {} 字节上限（{} 字节）",
+            endpoints::ANTISPIDER_IMAGE_MAX_BYTES,
+            reported_bytes
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|err| format!("读取暂存文件失败：{err}"))?;
+    let limit = endpoints::ANTISPIDER_IMAGE_MAX_BYTES.saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("读取图片字节失败：{err}"))?;
+    if bytes.is_empty() {
+        return Err("图片为空".to_string());
+    }
+    if bytes.len() as u64 > endpoints::ANTISPIDER_IMAGE_MAX_BYTES {
+        return Err(format!(
+            "图片超过 {} 字节上限",
+            endpoints::ANTISPIDER_IMAGE_MAX_BYTES
+        ));
+    }
+    if !bytes.starts_with(&PNG_SIGNATURE) {
+        return Err("响应不是 PNG 图片".to_string());
+    }
+    Ok(bytes)
 }
 
 fn work_verify_form(
@@ -1029,6 +1349,28 @@ impl Platform {
                 Box::pin(async move {
                     session.homework_meta(&url).await.map_err(|err| {
                         proto_error_to_kernel(err, "读取作业详情", Some(phone), None)
+                    })
+                })
+            },
+        )
+        .await
+    }
+
+    /// 已批阅作业的结果页；未批阅或只读查看页返回 `None`。
+    pub async fn homework_result(
+        &self,
+        store: &mut Store,
+        profile_id: i64,
+        url: String,
+    ) -> Result<Option<HwResultPage>, KernelError> {
+        self.with_session(
+            store,
+            profile_id,
+            "读取作业结果",
+            move |session, phone| {
+                Box::pin(async move {
+                    session.homework_result(&url).await.map_err(|err| {
+                        proto_error_to_kernel(err, "读取作业结果", Some(phone), None)
                     })
                 })
             },

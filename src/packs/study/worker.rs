@@ -13,18 +13,19 @@ use std::time::Duration;
 use serde_json::json;
 use xxt_core::contract::v2::events::QuestionUnsupportedData;
 use xxt_core::contract::v2::{
-    unsupported_summary, AnswerSet, AssetRole, JobStatus, NextStep, PauseKind,
+    question_set_digest, unsupported_summary, AnswerSet, AssetRole, JobStatus, NextStep, PauseKind,
 };
 
 use crate::chaoxing::platform::proto_error_to_kernel;
 use crate::chaoxing::study::{DocumentJobRequest, ReadingJobRequest};
 use crate::chaoxing::{knowledge_cards_url, MediaReportRequest, Platform};
+use crate::kernel::cas::Cas;
 use crate::kernel::command::BoxFuture;
 use crate::kernel::dispatcher::Context;
 use crate::kernel::error::{ErrorCode, KernelError};
 use crate::kernel::events::EventPayload;
 use crate::kernel::runs::{has_valid_lease, wake_due, RunError, Runs, WORKER_LEASE_SECS};
-use crate::kernel::store::{Run, RunKind, RunState, WaitingReason};
+use crate::kernel::store::{CaptchaState, Run, RunKind, RunState, WaitingReason};
 use crate::packs::library::build_question_set;
 use crate::proto::endpoints::{self, MediaLogPrefix};
 use crate::proto::media::parse_report;
@@ -167,48 +168,70 @@ pub async fn run_study_with(
         }
     }
 
-    let now = ctx.now();
-    let mut runs = Runs::new(&mut ctx.store, &ctx.config.notify);
-    let run = runs
-        .get_for_profile(profile_id, run_id)
-        .map_err(map_run_error)?;
-    let run = match run.state {
-        RunState::Done | RunState::Failed | RunState::Dead | RunState::Cancelled => {
-            return runs.job_status(profile_id, run_id).map_err(map_run_error);
-        }
-        RunState::Waiting => {
-            let resumable = match run.waiting_reason {
-                Some(WaitingReason::Rate | WaitingReason::Window | WaitingReason::Captcha) => {
-                    wake_due(&run, now)
-                }
-                Some(WaitingReason::Manual | WaitingReason::Auth) => false,
-                Some(WaitingReason::Answer) => false,
-                None => false,
-            };
-            if !resumable {
+    let run = loop {
+        let now = ctx.now();
+        let run = {
+            let runs = Runs::new(&mut ctx.store, &ctx.config.notify);
+            runs.get_for_profile(profile_id, run_id)
+                .map_err(map_run_error)?
+        };
+        match run.state {
+            RunState::Done | RunState::Failed | RunState::Dead | RunState::Cancelled => {
+                let runs = Runs::new(&mut ctx.store, &ctx.config.notify);
                 return runs.job_status(profile_id, run_id).map_err(map_run_error);
             }
-            match runs.resume_waiting(run_id, owner, WORKER_LEASE_SECS, now) {
-                Ok(run) => run,
-                Err(RunError::NotDue { .. }) | Err(RunError::LeaseHeld { .. }) => {
+            RunState::Waiting => {
+                // 状态与绑定 challenge 必须按先后顺序读取：waiting(captcha) 与 challenge 在同一事务
+                // 提交，先读到 waiting 再查 challenge 才不会漏判刚建好的开放 challenge。
+                if run.waiting_reason == Some(WaitingReason::Captcha)
+                    && bound_challenge_pending(ctx, profile_id, run_id, now)?
+                {
+                    let runs = Runs::new(&mut ctx.store, &ctx.config.notify);
                     return runs.job_status(profile_id, run_id).map_err(map_run_error);
                 }
-                Err(err) => return Err(map_run_error(err)),
+                let resumable = match run.waiting_reason {
+                    Some(WaitingReason::Rate | WaitingReason::Window | WaitingReason::Captcha) => {
+                        wake_due(&run, now)
+                    }
+                    Some(WaitingReason::Manual | WaitingReason::Auth) => false,
+                    Some(WaitingReason::Answer) => false,
+                    None => false,
+                };
+                if !resumable {
+                    let runs = Runs::new(&mut ctx.store, &ctx.config.notify);
+                    return runs.job_status(profile_id, run_id).map_err(map_run_error);
+                }
+                let mut runs = Runs::new(&mut ctx.store, &ctx.config.notify);
+                match runs.resume_waiting(run_id, owner, WORKER_LEASE_SECS, now) {
+                    Ok(run) => break run,
+                    Err(RunError::NotDue { .. }) | Err(RunError::LeaseHeld { .. }) => {
+                        return runs.job_status(profile_id, run_id).map_err(map_run_error);
+                    }
+                    Err(err) => return Err(map_run_error(err)),
+                }
             }
-        }
-        RunState::Running => {
-            // `run resume` / `__worker` 可能已用同一个 owner 预先持有租约：沿用有效租约，否则原子认领。
-            if has_valid_lease(&run, owner, now) {
-                run
-            } else {
+            RunState::Running => {
+                // `run resume` / `__worker` 可能已用同一个 owner 预先持有租约：沿用有效租约，否则原子认领。
+                if has_valid_lease(&run, owner, now) {
+                    break run;
+                }
+                let mut runs = Runs::new(&mut ctx.store, &ctx.config.notify);
                 match runs.acquire_worker_lease(run_id, owner, now) {
-                    Ok(run) => run,
+                    Ok(run) if run.state == RunState::Running => break run,
+                    Ok(_) => {
+                        // 认领窗口内另一 worker 已把 run 置为 waiting 并清租约；归还本次租约后重新观察，
+                        // 绝不把 waiting 的旧 checkpoint 当 running 继续推进。
+                        runs.release_lease(run_id, owner, now)
+                            .map_err(map_run_error)?;
+                        continue;
+                    }
                     Err(err) => return Err(map_run_error(err)),
                 }
             }
         }
     };
     let mut state = StudyState::from_run(&run)?;
+    state.migrate_legacy_quiz(&Cas::new(ctx.temp.clone()), profile_id)?;
 
     loop {
         if state.phase == StudyPhase::Discover {
@@ -218,7 +241,8 @@ pub async fn run_study_with(
                     persist_state(ctx, run_id, owner, &state)?;
                 }
                 Err(err) => {
-                    return settle_error(ctx, profile_id, run_id, owner, &state, err).await;
+                    return settle_error(ctx, &platform, profile_id, run_id, owner, &state, err)
+                        .await;
                 }
             }
         }
@@ -254,7 +278,10 @@ pub async fn run_study_with(
                     Ok(MediaStep::Passed) => continue,
                     Ok(MediaStep::Paused(status)) => return Ok(status),
                     Err(err) => {
-                        return settle_error(ctx, profile_id, run_id, owner, &state, err).await;
+                        return settle_error(
+                            ctx, &platform, profile_id, run_id, owner, &state, err,
+                        )
+                        .await;
                     }
                 }
             }
@@ -276,13 +303,18 @@ pub async fn run_study_with(
                                     .acquire_worker_lease(run_id, owner, now)
                                     .map_err(map_run_error)?;
                                 state = StudyState::from_run(&run)?;
+                                state
+                                    .migrate_legacy_quiz(&Cas::new(ctx.temp.clone()), profile_id)?;
                                 continue;
                             }
                         }
                         return Ok(status);
                     }
                     Err(err) => {
-                        return settle_error(ctx, profile_id, run_id, owner, &state, err).await;
+                        return settle_error(
+                            ctx, &platform, profile_id, run_id, owner, &state, err,
+                        )
+                        .await;
                     }
                 }
             }
@@ -292,7 +324,10 @@ pub async fn run_study_with(
                     Ok(JobStep::Passed) => continue,
                     Ok(JobStep::Paused(status)) => return Ok(status),
                     Err(err) => {
-                        return settle_error(ctx, profile_id, run_id, owner, &state, err).await;
+                        return settle_error(
+                            ctx, &platform, profile_id, run_id, owner, &state, err,
+                        )
+                        .await;
                     }
                 }
             }
@@ -454,7 +489,9 @@ async fn advance_media(
             .await?;
         if is_antispider_response(&response) {
             state.task_points[index] = point;
-            let status = pause_run(ctx, run_id, owner, state, PauseKind::Captcha, None)?;
+            let task_key = state.task_points[index].key.clone();
+            let status =
+                pause_captcha(ctx, platform, profile_id, run_id, owner, state, &task_key).await?;
             return Ok(MediaStep::Paused(status));
         }
         if response.status != 200 {
@@ -620,7 +657,9 @@ async fn advance_task_job(
         }
     };
     if is_antispider_response(&response) {
-        let status = pause_run(ctx, run_id, owner, state, PauseKind::Captcha, None)?;
+        let task_key = point.key.clone();
+        let status =
+            pause_captcha(ctx, platform, profile_id, run_id, owner, state, &task_key).await?;
         return Ok(JobStep::Paused(status));
     }
     if is_job_auth_failure(&response) {
@@ -746,9 +785,13 @@ async fn advance_quiz(
         .collect();
     let question_set_text = serde_json::to_string(&question_set)
         .map_err(|err| KernelError::internal(format!("题目集序列化失败：{err}")))?;
+    let cas = Cas::new(ctx.temp.clone());
+    let stored = cas.put_bytes(Some(profile_id), question_set_text.as_bytes(), None)?;
     let mut quiz = QuizState {
         task_point_key: point.key.clone(),
-        question_set: question_set_text,
+        question_set_sha256: stored.blob.sha256,
+        question_set_digest: question_set_digest(&question_set),
+        legacy_question_set: None,
         assets,
         auto_attempts: 0,
         auto_attempts_limit: None,
@@ -771,9 +814,12 @@ async fn advance_quiz(
     state.phase = StudyPhase::QuizWait;
     let checkpoint = state.encode()?;
     let now = ctx.now();
+    let services = ctx.require_services()?;
+    let secrets = Arc::clone(&services.secrets);
     tx::wait_run(
         &mut ctx.store,
         &ctx.config.notify,
+        &secrets,
         run_id,
         owner,
         &checkpoint,
@@ -782,6 +828,7 @@ async fn advance_quiz(
         None,
         None,
         &extra_events,
+        None,
         now,
     )?;
     Ok(QuizStep::Wait(job_status(ctx, profile_id, run_id)?))
@@ -821,10 +868,13 @@ fn pause_run(
     not_before: Option<i64>,
 ) -> Result<JobStatus, KernelError> {
     let checkpoint = state.encode()?;
+    let services = ctx.require_services()?;
+    let secrets = Arc::clone(&services.secrets);
     let now = ctx.now();
     let run = tx::wait_run(
         &mut ctx.store,
         &ctx.config.notify,
+        &secrets,
         run_id,
         owner,
         &checkpoint,
@@ -833,6 +883,70 @@ fn pause_run(
         None,
         None,
         &[],
+        None,
+        now,
+    )?;
+    job_status(ctx, run.profile_id, run_id)
+}
+
+/// 遇到 9010/antispider：取图入 CAS（失败不建空 challenge）并在同一事务里
+/// 建/复用绑定该 run 的 challenge、写 `challenge.pending`、置 run `waiting(captcha)`。
+#[allow(clippy::too_many_arguments)]
+async fn pause_captcha(
+    ctx: &mut Context,
+    platform: &Platform,
+    profile_id: i64,
+    run_id: &str,
+    owner: &str,
+    state: &StudyState,
+    task_point_key: &str,
+) -> Result<JobStatus, KernelError> {
+    let plan = match tx::plan_antispider_challenge(
+        ctx,
+        platform,
+        profile_id,
+        run_id,
+        task_point_key,
+    )
+    .await
+    {
+        Ok(plan) => Some(plan),
+        Err(err) => match err.code() {
+            ErrorCode::Auth => {
+                return pause_run(ctx, run_id, owner, state, PauseKind::Auth, None);
+            }
+            ErrorCode::RiskControl | ErrorCode::RateLimited => {
+                let not_before = risk_not_before(&err, ctx.now());
+                return pause_run(ctx, run_id, owner, state, PauseKind::Rate, Some(not_before));
+            }
+            _ => {
+                tracing::warn!(
+                    run_id = %run_id,
+                    code = err.code().as_str(),
+                    error = %err,
+                    "平台安全校验图片获取失败，保持 waiting(captcha) 且保留已开放 challenge"
+                );
+                None
+            }
+        },
+    };
+    let checkpoint = state.encode()?;
+    let services = ctx.require_services()?;
+    let secrets = Arc::clone(&services.secrets);
+    let now = ctx.now();
+    let run = tx::wait_run(
+        &mut ctx.store,
+        &ctx.config.notify,
+        &secrets,
+        run_id,
+        owner,
+        &checkpoint,
+        PauseKind::Captcha,
+        None,
+        None,
+        None,
+        &[],
+        plan.as_ref(),
         now,
     )?;
     job_status(ctx, run.profile_id, run_id)
@@ -902,6 +1016,7 @@ fn fail_run(
 /// 把 worker 内层错误归类成等待（captcha/rate/auth）或失败。等待返回 `Ok(job-status)`。
 async fn settle_error(
     ctx: &mut Context,
+    platform: &Platform,
     profile_id: i64,
     run_id: &str,
     owner: &str,
@@ -914,7 +1029,11 @@ async fn settle_error(
             if next.phase == StudyPhase::QuizSubmit || next.phase == StudyPhase::QuizWait {
                 next.phase = StudyPhase::QuizCaptcha;
             }
-            pause_run(ctx, run_id, owner, &next, PauseKind::Captcha, None)
+            let task_key = next
+                .current_task()
+                .map(|point| point.key.clone())
+                .unwrap_or_else(|| "run".to_string());
+            pause_captcha(ctx, platform, profile_id, run_id, owner, &next, &task_key).await
         }
         ErrorCode::RiskControl | ErrorCode::RateLimited => {
             let now = ctx.now();
@@ -927,6 +1046,24 @@ async fn settle_error(
             fail_run(ctx, profile_id, run_id, owner, state, err)
         }
     }
+}
+
+fn bound_challenge_pending(
+    ctx: &Context,
+    profile_id: i64,
+    run_id: &str,
+    now: i64,
+) -> Result<bool, KernelError> {
+    let Some(challenge) = ctx
+        .store
+        .latest_captcha_for_run(profile_id, run_id)
+        .map_err(KernelError::from)?
+    else {
+        return Ok(false);
+    };
+    Ok(challenge.state != CaptchaState::Consumed
+        && challenge.state != CaptchaState::Expired
+        && challenge.expires_at > now)
 }
 
 fn risk_not_before(err: &KernelError, now: i64) -> i64 {

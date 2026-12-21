@@ -88,6 +88,9 @@ pub struct BinaryRequest {
     pub cookies: Vec<(String, String)>,
     /// 落盘目标。文件由传输层创建并截断，调用方负责目录存在与重名。
     pub path: PathBuf,
+    /// 响应正文大小上限（字节）；超限时流式读取立即中止并删掉半文件。
+    /// `None` 表示调用方不设上限。
+    pub max_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -151,11 +154,13 @@ fn cookie_header(cookies: &[(String, String)]) -> Option<String> {
 
 /// 把响应正文逐块写进 `sink`，返回写了几字节。峰值内存只有当前这一块。
 ///
+/// `max_bytes` 给出时在写每块之前检查总字节数：超限立刻中止，不把超限块写盘。
 /// 用 std 的文件 IO：协议层只需要 `time` feature，为一次下载给整个
 /// 协议层加 `fs`/`io-util` 不划算，而这里的写是 CLI 单条命令的串行小追加。
 async fn write_body(
     resp: &mut reqwest::Response,
     sink: &mut impl Write,
+    max_bytes: Option<u64>,
 ) -> Result<u64, ProtoError> {
     let mut written = 0u64;
     while let Some(chunk) = resp
@@ -163,6 +168,13 @@ async fn write_body(
         .await
         .map_err(|e| ProtoError::Transport(format!("下载中断（已写 {written} 字节）：{e}")))?
     {
+        if let Some(limit) = max_bytes {
+            if written.saturating_add(chunk.len() as u64) > limit {
+                return Err(ProtoError::Transport(format!(
+                    "下载响应超过大小上限 {limit} 字节（已写 {written} 字节），已中止"
+                )));
+            }
+        }
         sink.write_all(&chunk)
             .map_err(|e| ProtoError::Transport(format!("写下载文件失败：{e}")))?;
         written += chunk.len() as u64;
@@ -250,11 +262,19 @@ impl Transport for HttpTransport {
                 bytes: 0,
             });
         }
+        // Content-Length 声明的长度超限时在落盘前拒绝，连空文件都不建。
+        if let (Some(limit), Some(length)) = (request.max_bytes, resp.content_length()) {
+            if length > limit {
+                return Err(ProtoError::Transport(format!(
+                    "下载响应 Content-Length {length} 超过大小上限 {limit} 字节"
+                )));
+            }
+        }
         let mut file = std::fs::File::create(&request.path).map_err(|err| {
             ProtoError::Transport(format!("建不了下载文件 {}：{err}", request.path.display()))
         })?;
         let mut sink = std::io::BufWriter::with_capacity(64 * 1024, &mut file);
-        let written = write_body(&mut resp, &mut sink).await;
+        let written = write_body(&mut resp, &mut sink, request.max_bytes).await;
         // 先释放句柄再删：Windows 上打开着的文件删不掉。
         drop(sink);
         drop(file);
@@ -357,7 +377,8 @@ pub fn is_antispider_response(response: &Response) -> bool {
     is_antispider(response.location.as_deref(), &response.body)
 }
 
-fn is_login_location(location: Option<&str>) -> bool {
+/// Location 是否指向登录页（写请求 3xx 跳登录 = 确定未写入）。
+pub fn is_login_location(location: Option<&str>) -> bool {
     let Some(loc) = location else {
         return false;
     };

@@ -4,7 +4,7 @@
 
 - 2 个 package：纯库 `xxt-core` + 运行时 `xxt`；1 个 bin `xxt`。
 - 两种运行模式：本机一次性 CLI；`xxt serve` 常驻 HTTP 服务（Bearer key + 作用域 + 限流）。
-- 29 条 Agent 命令 + 隐藏 `__worker`；本机管理面 `serve` / `key` / `notify` / `agent run` 不进远程 manifest。
+- 30 条 Agent 命令 + 隐藏 `__worker`；管理命令 `serve` / `key` / `notify` / `agent run` 与 MCP stdio 服务端 `mcp` 不进 manifest。
 - 本地 / 远程解题 runner：`xxt agent run` 认领 `study claim`，驱动 Pi / Codex / command，答案只经内存提交，不落库。
 - stdout 只有 JSON（`events wait` 为单页 JSON，HTTP `stream=1` 为 NDJSON）；诊断、进度与警告走 stderr。
 - 不内置模型、OCR 或答题；听力转写可选外部 HTTP / 命令服务（默认关闭）；不存密码、答案、验证码答案；只存加密 cookie。
@@ -14,13 +14,13 @@
 
 | 面 | 内容 |
 |---|---|
-| 看 | 课程、资料、章节任务点、作业、question-set；稳定 id 与分页游标 |
+| 看 | 课程、资料、章节任务点、作业与已批阅结果（`homework result`）、question-set；稳定 id 与分页游标 |
 | 取 | 资产物化为 `path` + `sha256` + `bytes` + `mime` + `role`；CAS 单文件 200 MiB、每 profile 2 GiB |
 | 做 | 作业两段式提交（`--dry-run` / `--yes`）；study 五类任务点推进（视频 / 音频认服务端 `isPassed`，文档 / 阅读认完成响应确认，quiz 认领与提交）；`--detach` 可暂停恢复 |
 | 签到 | `checkin list` 实时活动；仅提交无需拍照的点击签到与已保存位置的定位签到；手机专属类型返回 `PhoneOnly` |
-| 过 | 统一 challenge 生命周期 + Solver 链（`agent` / `http:<name>` / `command:<name>`）；Gate 六类预算与退避 |
+| 过 | 统一 challenge 生命周期 + Solver 链（`agent` / `http:<name>` / `command:<name>`）；通用 antispider / 9010 图形挑战；Gate 六类预算与退避 |
 | 报 | `events` 日志 + 事务 outbox + Webhook（HMAC-SHA256、指数退避、死信）；`events wait` 长轮询 |
-| 接 | HTTP `/v1`：manifest / schema / commands / events / runs / blobs；健康与 Prometheus 指标 |
+| 接 | HTTP `/v1`：manifest / schema / commands / events / runs / blobs；健康与 Prometheus 指标；`xxt mcp` stdio 服务端（30 个 `xxt_<id>` 工具） |
 
 ## 构建与安装
 
@@ -52,6 +52,7 @@ xxt homework list <course> --profile 13800000000
 xxt homework show <course> 1 --profile 13800000000
 xxt homework questions <course> 1 --profile 13800000000 > questions.json
 xxt homework files <course> 1 --profile 13800000000
+xxt homework result <course> 1 --profile 13800000000   # 已批阅结果与逐题得分
 xxt homework submit <course> 1 --input answers.json --dry-run --profile 13800000000
 xxt homework submit <course> 1 --input answers.json --yes --profile 13800000000
 
@@ -67,7 +68,7 @@ xxt study pause --reason manual --profile 13800000000
 # 签到：实时列表、保存当前 profile 位置、提交允许的服务端签到
 xxt checkin list <course_id> <class_id> --profile 13800000000
 xxt checkin location --latitude 30.000000 --longitude 120.000000 --address '<地址>' --profile 13800000000
-xxt checkin location --profile 13800000000
+xxt checkin location --profile 13800000000          # 读取已保存位置
 xxt checkin answer <course_id> <class_id> <active_id> --profile 13800000000
 
 # 状态、续跑、事件与验证码
@@ -82,7 +83,7 @@ xxt temp clean --dry-run
 xxt temp clean --older-than 7d
 ```
 
-`homework submit` 的 `--dry-run` 与 `--yes` 互斥；只预览用前者，确认提交用后者。`study answer` 不接受 `--detach`，当场提交并回查；含音频的 quiz 在 `[study] listening_auto = false` 时不发放自动 claim，人工仍可提交。`checkin answer` 只提交无需拍照的点击签到或已保存位置的定位签到，其他类型返回 `PhoneOnly`，未保存位置返回 `LocationRequired`，写请求单发不重放。
+`homework submit` 的 `--dry-run` 与 `--yes` 互斥；只预览用前者，确认提交用后者。`homework result` 只读，未提交或待批阅 / 只读查看页不提供批阅结果时返回 `Conflict`。`study answer` 不接受 `--detach`，当场提交并回查；含音频的 quiz 在 `[study] listening_auto = false` 时不发放自动 claim，人工仍可提交。`checkin answer` 只提交无需拍照的点击签到或已保存位置的定位签到，其他类型返回 `PhoneOnly`，未保存位置返回 `LocationRequired`，写请求单发不重放。
 
 ## 远程部署调用
 
@@ -119,9 +120,13 @@ xxt notify test
 xxt notify test ops
 xxt agent run --driver pi --profile <profile> --once
 xxt agent run --driver command --driver-path /usr/local/bin/my-agent --once
+xxt mcp                                                              # 本机 MCP stdio 服务端
+xxt --server https://xxt.example.invalid --key-file ~/.config/xxt/api.key --profile <profile> mcp
 ```
 
 `xxt agent run` 默认常驻循环，`--once` 只处理一轮；可加 `--server` + `--key-file` 走远程 HTTP。stdout 只输出 `xxt.agent-pass/v1` NDJSON，诊断走 stderr。`xxt serve` 启动后输出一行 `xxt.serve/v1` 就绪 JSON，收到 SIGINT / SIGTERM 优雅停机。
+
+`xxt mcp` 从 stdin 读 JSON-RPC 2.0（一行一条），stdout 只写协议响应。工具来自同一 manifest：名称 `xxt_<命令 id 中 . 换 _>`，共 30 个；`serve` / `key` / `notify` / `agent run` / `mcp` 不在 manifest，不暴露为工具。支持协议版本 2025-11-25 / 2025-06-18 / 2025-03-26 / 2024-11-05；在途 `tools/call` 上限 16、待调度上限 256、stdin EOF 宽限 200 ms。
 
 ## 配置与数据目录
 
@@ -135,7 +140,7 @@ xxt agent run --driver command --driver-path /usr/local/bin/my-agent --once
 
 ## 文档
 
-- [docs/design/architecture.md](docs/design/architecture.md)：已实现架构（模块、存储、状态机、API、29 命令、未验证项）。
+- [docs/design/architecture.md](docs/design/architecture.md)：已实现架构（模块、存储、状态机、API、30 命令、MCP、未验证项）。
 - [docs/design/implementation-status.md](docs/design/implementation-status.md)：当前实现状态与验证证据。
 - [docs/design/ai-core-architecture-proposal.md](docs/design/ai-core-architecture-proposal.md)：v2 设计契约（方案）。
 - [docs/design/decisions.md](docs/design/decisions.md)：历史决策记录（R3，已被 v2 取代）。
@@ -153,15 +158,21 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
+最近一次全量：27 个测试目标合计 545 passed / 0 failed / 1 ignored（`perf_budget` 手工性能基线；另 2 个 0 用例 doc-test 套件）；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。逐目标明细见 [docs/design/implementation-status.md](docs/design/implementation-status.md)。
+
 测试以页面 fixture、fake / replay transport 与脚本化 HTTP mock 为主，不访问真实外网学习通。
 
 ## 已知边界（未验证）
 
 - 真实听力页 fixture 缺失：quiz 类型 19 组合题仅由合成 fixture 与页面 JS 覆盖，children 仅 0/1/3 启用；`[study] listening_auto` 默认 `false`，带音频题不自动认领但可人工作答。
-- 真实外部转写服务与 Pi 原生音频未打通：Pi 1.10.0 只有 text/image 输入，`audio_mode = "native"` 在配置与启动预检拒绝；转写只有离线 mock / helper 测试，`listening_auto = true` 且 `provider = "none"` 会预检失败。
+- 真实外部转写服务与 Pi 原生音频未打通：Pi 1.10.0 只有 text/image 输入，`audio_mode = "native"` 在配置与启动预检对所有驱动拒绝；`http` / `command` 转写只有离线 mock / helper 测试，未连接真实外部服务或本地模型；`listening_auto = true` 且 `provider = "none"` 会预检失败。
 - 登录二次校验协议未取证：`purpose=login` 的短信 / 图形校验 challenge 返回 `Unsupported`，不能自动续跑登录。
-- `document` / `reading` 已完成上报并严格确认响应（`status` / `success` / `isPassed` 为真或 `code` 成功；纯 `msg` 或无显式正向信号按 `ParseDrift`）：真实账号验证了 2 个 Document 任务点（写后卡片 `job` 字段消失），Reading 只有离线 fixture；未知任务类型 fail closed。
-- 真实账号 `checkin list` 仅只读验证 8 个 course / class 均成功，当时无活动；`checkin answer` 未做真实提交，签到协议仅由合成 fixture 验证。
+- `document` / `reading` 已完成上报并严格确认响应（`status` / `success` / `isPassed` 为真或 `code` 成功；纯 `msg` 或无显式正向信号按 `ParseDrift` fail-closed）：真实账号验证了 2 个 Document 任务点（写后卡片 `job` 字段消失），Reading 只有离线 fixture；未知任务类型 fail closed。
+- 通用 antispider / 9010 图形挑战（`processVerifyPng` 取图、`processVerify` 校验、主备端点回退、CAS 取图）只有离线 mock 与回归测试；302 通过 / 202 错答 / 302 跳登录归 `Auth` 的现网交互未实测。
+- 真实账号 `checkin list` 仅只读验证 8 个 course / class 均成功，当时无活动；`checkin answer` 未做真实提交，位置读写与签到协议仅由离线测试 / 合成 fixture 验证。
+- `homework result` 仅由 fixture / 离线测试覆盖，未在真实账号的已批阅作业上验证。
+- `xxt mcp` 的 stdio 协议、并发上限与远程路由由测试覆盖（本机 + 脚本化 HTTP mock）；真实 MCP 客户端、真实账号与外网远程未验证。
+- 旧 quiz checkpoint 的题干迁移 CAS 与明文清理有回归测试；未在真实旧库上执行迁移。
 - M1 刷课上报：`isdrag` 最终取值与 `multimedia/log` 全部参数是否必需仍未完全验证（`isdrag=3` 未翻 `isPassed`，见 [docs/design/m1-spike.md](docs/design/m1-spike.md)）。
 - Pi / Codex driver 未在真机完成端到端认领→作答→提交；测试用假 driver 验证探测、超时、进程树清理与答案校验。
 - 真实学习通账号只做了有限验证：Document 2 个任务点与 `checkin list` 只读；其余写提交、验证码验证与真 DFS 文件下载仍只按 fixture / mock 验证。

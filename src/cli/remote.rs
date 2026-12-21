@@ -12,9 +12,10 @@ use crate::cli::input::load_api_key;
 use crate::cli::Cli;
 use crate::kernel::error::{ErrorCode, KernelError};
 use crate::kernel::temp::TempRoot;
+use crate::packs::control::{EventsWaitArgs, RunStatusArgs, EVENTS_WAIT_MAX_SECS};
 use crate::serve::RemoteClient;
 
-/// 26 条 Agent 命令 id；隐藏 `__worker` 不在其中。
+/// 30 条 Agent 命令 id；隐藏 `__worker` 不在其中。
 pub const COMMAND_IDS: &[&str] = &[
     "account.login",
     "account.status",
@@ -25,6 +26,7 @@ pub const COMMAND_IDS: &[&str] = &[
     "course.download",
     "homework.list",
     "homework.show",
+    "homework.result",
     "homework.questions",
     "homework.files",
     "homework.submit",
@@ -111,10 +113,10 @@ pub async fn manifest(cli: &Cli) -> Result<Value, KernelError> {
         .map_err(|err| KernelError::internal(format!("序列化 manifest 失败：{err}")))
 }
 
-/// `xxt schema <id>`：校验 id 属于 26 条命令且在 manifest 中暴露，再 GET /v1/schema/{id}。
+/// `xxt schema <id>`：校验 id 非空并在 manifest 中暴露，再 GET /v1/schema/{id}。
 pub async fn schema(cli: &Cli, id: &str) -> Result<Value, KernelError> {
-    if !COMMAND_IDS.contains(&id) {
-        return Err(KernelError::unknown_command(id));
+    if id.trim().is_empty() {
+        return Err(KernelError::invalid_args("schema id 不能为空"));
     }
     let client = build_client(cli)?;
     ensure_manifest(&client, id).await?;
@@ -123,48 +125,92 @@ pub async fn schema(cli: &Cli, id: &str) -> Result<Value, KernelError> {
         .map_err(|err| KernelError::internal(format!("序列化 schema 失败：{err}")))
 }
 
+/// 按命令输入 schema 解析 `events.wait` 参数；拒绝未知字段、错误类型与越界值。
+pub(crate) fn validate_events_wait_args(args: &Value) -> Result<(), KernelError> {
+    events_wait_args(args).map(|_| ())
+}
+
+/// 按命令输入 schema 解析 `run.status` 参数；拒绝未知字段、错误类型与越界值。
+pub(crate) fn validate_run_status_args(args: &Value) -> Result<(), KernelError> {
+    run_status_args(args).map(|_| ())
+}
+
+fn events_wait_args(args: &Value) -> Result<EventsWaitArgs, KernelError> {
+    let parsed: EventsWaitArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        KernelError::invalid_args(
+            "参数不符合 events.wait 的输入 schema：仅接受 after、run、timeout 且类型须匹配",
+        )
+    })?;
+    if parsed.after.is_some_and(|after| after < 0) {
+        return Err(KernelError::invalid_args("after 必须是非负整数游标"));
+    }
+    if parsed
+        .run
+        .as_deref()
+        .is_some_and(|run| run.trim().is_empty())
+    {
+        return Err(KernelError::invalid_args("run 不能为空"));
+    }
+    if parsed
+        .timeout
+        .is_some_and(|timeout| timeout > EVENTS_WAIT_MAX_SECS)
+    {
+        return Err(KernelError::invalid_args(format!(
+            "timeout 不能超过 {EVENTS_WAIT_MAX_SECS} 秒"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn run_status_args(args: &Value) -> Result<RunStatusArgs, KernelError> {
+    let parsed: RunStatusArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        KernelError::invalid_args(
+            "参数不符合 run.status 的输入 schema：仅接受 run、limit、cursor 且类型须匹配",
+        )
+    })?;
+    if let Some(run) = parsed.run.as_deref() {
+        if run.trim().is_empty() {
+            return Err(KernelError::invalid_args("run 不能为空"));
+        }
+        if parsed.limit.is_some() || parsed.cursor.is_some() {
+            return Err(KernelError::invalid_args(
+                "给出 run 时不能同时给 limit 或 cursor",
+            ));
+        }
+        return Ok(parsed);
+    }
+    crate::packs::library::pagination::page_limit(parsed.limit)?;
+    crate::packs::library::pagination::decode_cursor(parsed.cursor.as_deref())?;
+    Ok(parsed)
+}
+
 /// 执行一条远程 Agent 命令；按命令选择 GET 专门路由或 POST /v1/commands/{id}。
 pub async fn command(cli: &Cli, id: &str, args: Value) -> Result<Value, KernelError> {
-    if !COMMAND_IDS.contains(&id) {
-        return Err(KernelError::unknown_command(id));
-    }
-    let client = build_client(cli)?;
     if id == "run.status" {
-        if let Some(run) = args.get("run") {
-            let run = run
-                .as_str()
-                .ok_or_else(|| KernelError::invalid_args("run 必须是字符串"))?;
-            if run.trim().is_empty() {
-                return Err(KernelError::invalid_args("run 不能为空"));
-            }
-            if args.get("limit").is_some() || args.get("cursor").is_some() {
-                return Err(KernelError::invalid_args(
-                    "给出 run 时不能同时给 limit 或 cursor",
-                ));
-            }
-            ensure_manifest(&client, id).await?;
+        let parsed = run_status_args(&args)?;
+        let client = build_client(cli)?;
+        ensure_manifest(&client, id).await?;
+        if let Some(run) = parsed.run.as_deref() {
             let mut value = serde_json::to_value(client.get_run(run).await?)
                 .map_err(|err| KernelError::internal(format!("序列化 run status 失败：{err}")))?;
             localize_value(&client, &mut value).await?;
             return Ok(value);
         }
-        ensure_manifest(&client, id).await?;
         let mut value = client.command(id, args).await?;
         localize_value(&client, &mut value).await?;
         return Ok(value);
     }
     if id == "events.wait" {
+        let parsed = events_wait_args(&args)?;
+        let client = build_client(cli)?;
         ensure_manifest(&client, id).await?;
-        let after = args.get("after").and_then(Value::as_i64);
-        let run = args.get("run").and_then(Value::as_str);
-        let timeout = args
-            .get("timeout")
-            .and_then(Value::as_u64)
-            .map(|value| value as u32);
-        let page = client.events(after, run, timeout).await?;
+        let page = client
+            .events(parsed.after, parsed.run.as_deref(), parsed.timeout)
+            .await?;
         return serde_json::to_value(page)
             .map_err(|err| KernelError::internal(format!("序列化 events 失败：{err}")));
     }
+    let client = build_client(cli)?;
     ensure_manifest(&client, id).await?;
     let mut value = client.command(id, args).await?;
     localize_value(&client, &mut value).await?;

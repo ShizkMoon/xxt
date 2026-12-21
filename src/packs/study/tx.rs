@@ -4,18 +4,32 @@
 //! 1. `waiting` 迁移同时带 `result`（文档/阅读阻断说明）与额外事件（`question.unsupported`）；
 //! 2. 在调用方已开启的 `BEGIN IMMEDIATE` 事务里读写 `write_intents` / 估计生成号。
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction};
 use serde_json::Value;
 use xxt_core::contract::v2::events::WaitingCause;
-use xxt_core::contract::v2::PauseKind;
+use xxt_core::contract::v2::{
+    ChallengeAsset, ChallengePayload, ChallengePurpose, NextStep, PauseKind,
+};
 
+use crate::chaoxing::Platform;
+use crate::kernel::cas::Cas;
+use crate::kernel::challenge::{self, Challenge, Challenges, NewChallenge};
 use crate::kernel::config::NotifyConfig;
-use crate::kernel::error::KernelError;
+use crate::kernel::dispatcher::Context;
+use crate::kernel::error::{ErrorCode, KernelError};
 use crate::kernel::events::{append_in_tx, EventPayload};
 use crate::kernel::runs::has_valid_lease;
+use crate::kernel::secrets::Secrets;
 use crate::kernel::store::runs::{run_in, update_run_if_leased_in, RunUpdate};
 use crate::kernel::store::{Run, RunState, Store, WaitingReason, WriteIntentState};
-use xxt_core::contract::v2::events::RunWaitingData;
+use xxt_core::contract::v2::events::{ChallengePendingData, RunWaitingData};
+
+/// 通用返爬 challenge 的 kind（与现有 homework 图形码共用 `image`）。
+pub(crate) const ANTISPIDER_KIND: &str = "image";
+/// 绑定 study run 的 antispider challenge 有效期（秒）。
+pub(crate) const ANTISPIDER_TTL_SECS: i64 = 5 * 60;
+/// 加密 context 里的验证器标记：`Platform::verify_challenge` 据此分派到通用返爬校验。
+pub(crate) const ANTISPIDER_VERIFIER_CONTEXT: &[u8] = br#"{"verifier":"antispider"}"#;
 
 pub(crate) fn db_err(err: rusqlite::Error) -> KernelError {
     KernelError::internal(format!("数据库错误：{err}"))
@@ -38,6 +52,7 @@ pub(crate) fn reason_to_store(reason: PauseKind) -> WaitingReason {
 pub(crate) fn wait_run(
     store: &mut Store,
     notify: &NotifyConfig,
+    secrets: &Secrets,
     run_id: &str,
     owner: &str,
     checkpoint: &str,
@@ -46,6 +61,7 @@ pub(crate) fn wait_run(
     result: Option<&str>,
     cause: Option<WaitingCause>,
     extra_events: &[EventPayload],
+    challenge: Option<&AntispiderPlan>,
     now: i64,
 ) -> Result<Run, KernelError> {
     crate::kernel::runs::validate_checkpoint(checkpoint)?;
@@ -66,6 +82,11 @@ pub(crate) fn wait_run(
             format!("run {run_id} 的租约已失效"),
         ));
     }
+    let pending_challenge = if reason == PauseKind::Captcha {
+        ensure_bound_challenge_in_tx(store, &tx, secrets, run.profile_id, run_id, challenge, now)?
+    } else {
+        None
+    };
     let mut values = RunUpdate::from_run(&run);
     values.state = RunState::Waiting;
     values.waiting_reason = Some(reason_to_store(reason));
@@ -86,10 +107,156 @@ pub(crate) fn wait_run(
     for payload in extra_events {
         append_in_tx(&tx, run.profile_id, Some(run_id), payload, notify, now)?;
     }
+    if let Some(challenge) = pending_challenge {
+        let event = challenge_pending_event(&challenge);
+        append_in_tx(&tx, run.profile_id, Some(run_id), &event, notify, now)?;
+    }
     let updated = run_in(&tx, run_id)?.ok_or_else(|| KernelError::internal("找不到 run"))?;
     tx.commit().map_err(db_err)?;
     crate::kernel::events::notify_event_written();
     Ok(updated)
+}
+
+/// 绑定 study run 的 antispider challenge 规划。
+///
+/// `asset = Some` 表示本次取图并写入 CAS 成功，事务内无开放 challenge 时新建；
+/// `asset = None` 表示该 run 已有开放 challenge，事务内直接复用（不重复取图/建行）。
+pub(crate) struct AntispiderPlan {
+    pub scope: String,
+    pub asset: Option<ChallengeAsset>,
+}
+
+/// challenge 绑定标识：`study.antispider:<run_id>:<task_point_key>`，同一 run 的
+/// 重复 worker 不会因任务点切换而多建开放 challenge（事务内按 run 去重）。
+pub(crate) fn antispider_scope(run_id: &str, task_point_key: &str) -> String {
+    format!("study.antispider:{run_id}:{task_point_key}")
+}
+
+/// 取图并写入 CAS，或发现该 run 已有开放 challenge 时改为复用。
+///
+/// 取图失败返回 Err（绝不返回空 bytes 或伪造 challenge），由调用方决定保持等待/报错。
+pub(crate) async fn plan_antispider_challenge(
+    ctx: &mut Context,
+    platform: &Platform,
+    profile_id: i64,
+    run_id: &str,
+    task_point_key: &str,
+) -> Result<AntispiderPlan, KernelError> {
+    let scope = antispider_scope(run_id, task_point_key);
+    let now = ctx.now();
+    let existing = {
+        let services = ctx.require_services()?;
+        let mut challenges = Challenges::new(&mut ctx.store, &services.secrets);
+        challenges.reap(now)?;
+        challenges.list_open(Some(profile_id), Some(run_id), now)?
+    };
+    if !existing.is_empty() {
+        return Ok(AntispiderPlan { scope, asset: None });
+    }
+    let name = format!("antispider-{}.png", crate::kernel::random_hex(8));
+    ctx.temp.staging_scope_dir(profile_id).map_err(temp_error)?;
+    let path = ctx
+        .temp
+        .staging_path(profile_id, &name)
+        .map_err(temp_error)?;
+    let bytes = platform
+        .antispider_captcha_image(&mut ctx.store, profile_id, &path)
+        .await?;
+    let cas = Cas::new(ctx.temp.clone());
+    let outcome = cas.put_bytes(Some(profile_id), &bytes, None)?;
+    if outcome.blob.mime != "image/png" {
+        return Err(KernelError::new(
+            ErrorCode::Captcha,
+            format!("平台安全校验图片类型异常：{}", outcome.blob.mime),
+        )
+        .with_details(serde_json::json!({
+            "antispider": "captcha_image",
+            "mime": outcome.blob.mime,
+        })));
+    }
+    Ok(AntispiderPlan {
+        scope,
+        asset: Some(ChallengeAsset {
+            sha256: outcome.blob.sha256,
+            mime: outcome.blob.mime,
+            bytes: outcome.blob.bytes,
+            role: Some("image".to_string()),
+        }),
+    })
+}
+
+/// 在等待事务内保证该 run 至多一条开放 challenge，返回本次要写 `challenge.pending`
+/// 事件的那一条：已有开放则复用；否则用新取到的 PNG 引用创建。
+pub(crate) fn ensure_bound_challenge_in_tx(
+    store: &Store,
+    tx: &Transaction<'_>,
+    secrets: &Secrets,
+    profile_id: i64,
+    run_id: &str,
+    plan: Option<&AntispiderPlan>,
+    now: i64,
+) -> Result<Option<Challenge>, KernelError> {
+    if let Some(existing) =
+        challenge::open_challenge_for_run_in_tx(store, tx, profile_id, run_id, now)?
+    {
+        return Ok(Some(existing));
+    }
+    let Some(plan) = plan else {
+        return Ok(None);
+    };
+    let Some(asset) = plan.asset.as_ref() else {
+        // 规划阶段看到开放 challenge，但事务里它已到期/消失：不拿旧图重建，等待重试。
+        return Ok(None);
+    };
+    let created = challenge::create_challenge_in_tx(
+        tx,
+        store,
+        secrets,
+        NewChallenge {
+            profile_id: Some(profile_id),
+            run_id: Some(run_id.to_string()),
+            purpose: ChallengePurpose::Platform,
+            kind: ANTISPIDER_KIND.to_string(),
+            scope: plan.scope.clone(),
+            payload: ChallengePayload {
+                prompt: Some(
+                    "平台触发安全校验：请识别图片中的验证码后执行 captcha answer".to_string(),
+                ),
+                context: None,
+                assets: vec![asset.clone()],
+            },
+            context: Some(ANTISPIDER_VERIFIER_CONTEXT.to_vec()),
+            expires_at: now.saturating_add(ANTISPIDER_TTL_SECS),
+        },
+        now,
+    )?;
+    Ok(Some(created))
+}
+
+/// 构造 `challenge.pending` 事件负载。
+pub(crate) fn challenge_pending_event(challenge: &Challenge) -> EventPayload {
+    EventPayload::ChallengePending(ChallengePendingData {
+        challenge_id: challenge.id.clone(),
+        purpose: ChallengePurpose::Platform,
+        kind: challenge.kind.clone(),
+        expires_at: challenge.expires_at,
+        next: Some(NextStep::Command {
+            command: vec![
+                "captcha".to_string(),
+                "answer".to_string(),
+                challenge.id.clone(),
+            ],
+        }),
+    })
+}
+
+fn temp_error(err: crate::kernel::temp::TempError) -> KernelError {
+    use crate::kernel::temp::TempError;
+    match err {
+        TempError::InvalidArgument(message) => KernelError::new(ErrorCode::InvalidArgs, message),
+        TempError::UnsafeComponent(_) => KernelError::internal("临时文件名校验失败"),
+        TempError::Io { .. } => KernelError::internal("临时目录操作失败"),
+    }
 }
 
 /// 在已开启的事务里迁移写意图状态：`intent` 可迁到任意结论；`unknown` 经只读回查后

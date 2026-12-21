@@ -12,7 +12,7 @@ use crate::kernel::command::Command;
 pub use assets::{create_materialize_run, materialize_sync, run_materialize, MaterializeTask};
 pub use question::build_question_set;
 
-/// library pack 的全部 8 条命令，供 CLI / HTTP 注册到 `Registry::builtin_with`。
+/// library pack 的全部 9 条命令，供 CLI / HTTP 注册到 `Registry::builtin_with`。
 pub fn commands() -> Vec<Box<dyn Command>> {
     let mut commands = course::commands();
     commands.extend(homework::commands());

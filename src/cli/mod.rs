@@ -6,8 +6,8 @@ mod admin;
 mod agent_run;
 mod execute;
 mod input;
-mod local;
-mod remote;
+pub(crate) mod local;
+pub(crate) mod remote;
 
 use std::path::PathBuf;
 
@@ -29,7 +29,7 @@ impl From<KernelError> for CliError {
     }
 }
 
-#[derive(Debug, Parser)]
+#[derive(Debug, Clone, Parser)]
 #[command(
     name = "xxt",
     version,
@@ -69,7 +69,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// 登录并保存加密会话。
     Login {
@@ -95,7 +95,7 @@ pub enum Command {
         command: CourseCommand,
     },
 
-    /// 作业列表、详情、题目、文件与提交。
+    /// 作业列表、详情、结果、题目、文件与提交。
     Homework {
         #[command(subcommand)]
         command: HomeworkCommand,
@@ -167,12 +167,15 @@ pub enum Command {
         command: AgentCommand,
     },
 
+    /// 启动 MCP stdio 服务端（JSON-RPC 2.0）。
+    Mcp,
+
     /// 隐藏 worker 入口（不进 manifest / help）。
     #[command(name = "__worker", hide = true)]
     Worker { run_id: String },
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum AccountCommand {
     Status {
         #[arg(long)]
@@ -180,7 +183,7 @@ pub enum AccountCommand {
     },
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum CourseCommand {
     List {
         #[arg(long, value_enum, default_value_t = ListViewArg::Brief)]
@@ -219,7 +222,7 @@ pub enum CourseCommand {
     },
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum HomeworkCommand {
     List {
         course: String,
@@ -235,6 +238,12 @@ pub enum HomeworkCommand {
         limit: Option<u32>,
     },
     Show {
+        course: String,
+        n: u32,
+        #[arg(long)]
+        clazzid: Option<String>,
+    },
+    Result {
         course: String,
         n: u32,
         #[arg(long)]
@@ -266,7 +275,7 @@ pub enum HomeworkCommand {
     },
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum StudyCommand {
     Start {
         course: String,
@@ -301,7 +310,7 @@ pub enum StudyCommand {
     },
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum RunCommand {
     Status {
         run: Option<String>,
@@ -315,7 +324,7 @@ pub enum RunCommand {
     },
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum EventsCommand {
     Wait {
         #[arg(long)]
@@ -327,7 +336,7 @@ pub enum EventsCommand {
     },
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum CaptchaCommand {
     Pending {
         #[arg(long)]
@@ -340,7 +349,7 @@ pub enum CaptchaCommand {
     },
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum CheckinCommand {
     List {
         course_id: String,
@@ -361,7 +370,7 @@ pub enum CheckinCommand {
     },
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum TempCommand {
     Clean {
         #[arg(long = "older-than")]
@@ -371,7 +380,7 @@ pub enum TempCommand {
     },
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum KeyCommand {
     Create {
         #[arg(long)]
@@ -385,12 +394,12 @@ pub enum KeyCommand {
     },
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum NotifyCommand {
     Test { channel: Option<String> },
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum AgentCommand {
     Run {
         #[arg(long, value_enum)]

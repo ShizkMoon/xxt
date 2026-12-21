@@ -7,7 +7,7 @@
 - 输入：草案 v1（docs/input/REDESIGN-v1.md，只读，下称「草案」）；scout 全量勘察（路径见草案 §12，下称「scout」）；参考实现整仓只读（C:\Repos\xuexitong-submit 与 site-packages 的 xuexitong_mcp）。
 - 基准规则：草案的 6 crate + daemon + 12 表是上界。本文每条裁定分三类：沿用（给证据）、砍除（给理由与已接受损失）、新增（回答「删掉它会损失什么」）。docs/design/architecture.md 与 docs/design/roadmap-prd.md 与本文冲突时，以本文为准。
 
-> **实现后变更（2026-12-21）：** 现行实现为 2 package（`xxt-core` / `xxt`）+ 1 bin，29 条 Agent 命令 + 隐藏 `__worker`，9 张表（schema v2 新增 `checkin_locations`），33 个错误码；已补齐 Document / Reading 完成上报、quiz 类型 19 组合题、Agent 音频转写（默认 `audio_mode = "transcribe"`，`native` 对所有驱动拒绝）与签到三条命令（`checkin.list` / `checkin.answer` / `checkin.location`，只提交点击与定位签到，手机专属类型返回 `PhoneOnly`）。以下 D0–D68 原文保留；当前事实以 [architecture.md](architecture.md) 与 [implementation-status.md](implementation-status.md) 为准。
+> **实现后变更（2026-12-22）：** 现行实现为 2 package（`xxt-core` / `xxt`）+ 1 bin，30 条 Agent 命令（含 `homework.result`）+ 隐藏 `__worker`，9 张表（schema v2 新增 `checkin_locations`），33 个错误码；已补齐 Document / Reading 完成上报、quiz 类型 19 组合题、Agent 音频转写（默认 `audio_mode = "transcribe"`，`native` 对所有驱动拒绝）、通用 antispider / 9010 图形挑战、`xxt mcp` stdio 服务端与签到三条命令（`checkin.list` / `checkin.answer` / `checkin.location`，只提交点击与定位签到，手机专属类型返回 `PhoneOnly`）。以下 D0–D68 原文保留；当前事实以 [architecture.md](architecture.md) 与 [implementation-status.md](implementation-status.md) 为准。
 
 ## D0 决策记录形态：独立 decisions.md
 

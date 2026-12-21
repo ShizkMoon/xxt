@@ -1,4 +1,4 @@
-//! 命令树到 29 条 Agent 命令 id/args 的映射与分发（本机 / 远程）。
+//! 命令树到 30 条 Agent 命令 id/args 的映射与分发（本机 / 远程）。
 
 use serde_json::{Map, Value};
 
@@ -11,6 +11,7 @@ pub async fn run(cli: &Cli) -> Result<(), CliError> {
         return Err(KernelError::invalid_args("--key-file 需要配合 --server 使用").into());
     }
     match &cli.command {
+        Command::Mcp => crate::mcp::run(cli).await,
         Command::Serve { metrics } => crate::cli::admin::serve(cli, *metrics).await,
         Command::Key { command } => crate::cli::admin::key(cli, command).await,
         Command::Notify { command } => crate::cli::admin::notify(cli, command).await,
@@ -153,6 +154,12 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
                 map.insert("n".to_string(), Value::from(*n));
                 put(&mut map, "clazzid", clazzid.clone());
                 "homework.show"
+            }
+            HomeworkCommand::Result { course, n, clazzid } => {
+                map.insert("course".to_string(), Value::String(course.clone()));
+                map.insert("n".to_string(), Value::from(*n));
+                put(&mut map, "clazzid", clazzid.clone());
+                "homework.result"
             }
             HomeworkCommand::Questions { course, n, clazzid } => {
                 map.insert("course".to_string(), Value::String(course.clone()));
@@ -334,6 +341,7 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
         },
         Command::Manifest
         | Command::Schema { .. }
+        | Command::Mcp
         | Command::Serve { .. }
         | Command::Key { .. }
         | Command::Notify { .. }

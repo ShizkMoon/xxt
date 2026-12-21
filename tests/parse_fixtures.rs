@@ -23,6 +23,10 @@ fn page(name: &str) -> &'static str {
         "biz-dowork.html" => include_str!("fixtures/pages/biz-dowork.html"),
         "biz-final-quiz.html" => include_str!("fixtures/pages/biz-final-quiz.html"),
         "biz-u6-result.html" => include_str!("fixtures/pages/biz-u6-result.html"),
+        "biz2.html" => include_str!("fixtures/pages/biz2.html"),
+        "db1.html" => include_str!("fixtures/pages/db1.html"),
+        "evalview-3394078.html" => include_str!("fixtures/pages/evalview-3394078.html"),
+        "hp1.html" => include_str!("fixtures/pages/hp1.html"),
         "exam-look.html" => include_str!("fixtures/pages/exam-look.html"),
         "hw_detail.html" => include_str!("fixtures/pages/hw_detail.html"),
         "oo-exp9.html" => include_str!("fixtures/pages/oo-exp9.html"),
@@ -707,8 +711,233 @@ fn real_page_stem_keeps_paragraph_breaks() {
 #[test]
 fn parse_biz_u6_result() {
     let parsed = hw_result::parse_hw_result(page("biz-u6-result.html"))
-        .expect("biz-u6-result 应能解析成结果页");
+        .expect("biz-u6-result 应能解析成结果页")
+        .expect("biz-u6-result 是已批阅页");
     insta::assert_json_snapshot!("biz_u6_result", hw_result_digest(&parsed));
+}
+
+/// 待批阅（`evalview`）与只读题目页（`biz2`）有标题和题目块，但没有批阅标记，
+/// 必须返回 `None` 而不是 0 分、全空答案的成功结果。
+#[test]
+fn ungraded_pages_have_no_result() {
+    for name in ["evalview-3394078.html", "biz2.html"] {
+        let parsed = hw_result::parse_hw_result(page(name))
+            .unwrap_or_else(|err| panic!("{name} 不应报解析漂移：{err}"));
+        assert!(parsed.is_none(), "{name} 尚未批阅，不能输出成功结果");
+    }
+}
+
+/// 待批阅页已有学生作答（`.stuAnswerContent`），但没有逐题得分或正确答案标记。
+const SYNTHETIC_PENDING_WITH_STUDENT_ANSWER: &str = r#"<html><body>
+<h2 class="mark_title">待批阅合成页</h2>
+<div class="infoHead"><span>题量: 1</span><span>满分: 100.5</span>
+<p>作答时间: 10-01 08:00 至 10-08 23:59</p></div>
+<h2 class="type_tit">一. 单选题（共1题，100.5分）</h2>
+<div class="questionLi" id="question950001">
+  <h3 class="mark_name">1. <span class="colorShallow">(单选题)</span><p>题干</p></h3>
+  <ul class="mark_letter"><li>A. 甲</li><li>B. 乙</li></ul>
+  <span class="stuAnswerContent">A</span>
+</div>
+</body></html>"#;
+
+#[test]
+fn pending_page_with_only_student_answer_has_no_result() {
+    let parsed = hw_result::parse_hw_result(SYNTHETIC_PENDING_WITH_STUDENT_ANSWER)
+        .expect("待批阅页不应报解析漂移");
+    assert!(parsed.is_none(), "学生答案不是批阅标记，不能输出成功结果");
+}
+
+/// 顶层满分取 `div.infoHead` 的 `满分` 字段，与分区一样保留小数。
+const SYNTHETIC_DECIMAL_FULL_SCORE: &str = r#"<html><body>
+<h2 class="mark_title">小数满分合成页</h2>
+<div class="infoHead"><span>题量: 1</span><span>满分：87.50</span>
+<p>作答时间: 10-01 08:00 至 10-08 23:59</p></div>
+<span class="resultNum"><i>80</i>分</span>
+<h2 class="type_tit">一. 单选题（共1题，87.50分）</h2>
+<div class="questionLi" id="question950101">
+  <h3 class="mark_name">1. <span class="colorShallow">(单选题)</span><p>题干</p></h3>
+  <ul class="mark_letter"><li>A. 甲</li><li>B. 乙</li></ul>
+  <span class="stuAnswerContent">A</span>
+  <span class="rightAnswerContent workTextWrap">A</span>
+  <div class="totalScore fr"><i>80</i>分</div>
+</div>
+</body></html>"#;
+
+#[test]
+fn top_level_full_score_keeps_decimal() {
+    let parsed = hw_result::parse_hw_result(SYNTHETIC_DECIMAL_FULL_SCORE)
+        .expect("小数满分页应能解析")
+        .expect("有批阅标记，属于已批阅页");
+    assert_eq!(parsed.full_score.as_deref(), Some("87.5"));
+    assert_eq!(parsed.sections[0].full_score.as_deref(), Some("87.5"));
+}
+
+#[test]
+fn parse_db1_result_keeps_decimal_section_scores() {
+    let parsed = hw_result::parse_hw_result(page("db1.html"))
+        .expect("db1 应能解析")
+        .expect("db1 是已批阅页");
+    assert_eq!(parsed.sections.len(), 2);
+    assert_eq!(parsed.sections[0].count, Some(7));
+    assert_eq!(parsed.sections[0].full_score.as_deref(), Some("87.5"));
+    assert_eq!(parsed.sections[1].count, Some(1));
+    assert_eq!(parsed.sections[1].full_score.as_deref(), Some("12.5"));
+}
+
+#[test]
+fn parse_hp1_collects_multi_blank_answers_and_inline_code_text() {
+    let parsed = hw_result::parse_hw_result(page("hp1.html"))
+        .expect("hp1 应能解析")
+        .expect("hp1 是已批阅页");
+    assert_eq!(parsed.score.as_deref(), Some("83.8"));
+    let first = parsed
+        .questions
+        .iter()
+        .find(|question| question.qid == "405242412")
+        .expect("应有 qid 405242412");
+    assert_eq!(first.kind, "填空题");
+    assert_eq!(first.score.as_deref(), Some("6.6"));
+    assert_eq!(
+        first.my_answer.as_deref(),
+        Some("(1) implements\n(2) ActionEvent\n(3) extendsFrame\n(4) quit\n(5) newMonitor()")
+    );
+    assert_eq!(
+        first.correct_answer.as_deref(),
+        Some("(1) implements\n(2) ActionEvent\n(3) extends Frame\n(4) quit\n(5) new Monitor()")
+    );
+    assert!(
+        first.stem.contains("import java.awt.event.*;"),
+        "行内标签不应被插入空格：{}",
+        first.stem
+    );
+    assert!(
+        first.stem.contains("class Monitor"),
+        "行内标签不应被插入空格：{}",
+        first.stem
+    );
+    assert!(!first.stem.contains("java.awt. event."), "{}", first.stem);
+    assert!(!first.stem.contains("M onitor"), "{}", first.stem);
+}
+
+/// 参考 hp1 真实结构：多空之间有空位时按行保留，不被合并。
+const SYNTHETIC_MULTI_BLANK: &str = r#"<html><body>
+<h2 class="mark_title">多空合成页</h2>
+<div class="infoHead"><span>题量: 1</span><span>满分: 10</span>
+<p>作答时间: 10-01 08:00 至 10-08 23:59</p></div>
+<span class="resultNum"><i>3</i>分</span>
+<h2 class="type_tit">一. 填空题（共1题，10分）</h2>
+<div class="questionLi" id="question900101">
+  <h3 class="mark_name">1. <span class="colorShallow">(填空题)</span><p>补全代码</p></h3>
+  <dl class="mark_fill colorDeep"><dt>我的答案：</dt>
+    <dd><span class="stuAnswerContent">(1) <p>A</p></span></dd>
+    <dd><span class="stuAnswerContent"></span></dd>
+    <dd><span class="stuAnswerContent">(3) <p>C</p></span></dd>
+  </dl>
+  <dl class="mark_fill colorGreen"><dt>正确答案：</dt>
+    <dd class="rightAnswerContent workTextWrap">(1) <p>A</p></dd>
+    <dd class="rightAnswerContent workTextWrap">(2) <p>B</p></dd>
+    <dd class="rightAnswerContent workTextWrap">(3) <p>C</p></dd>
+  </dl>
+  <div class="totalScore fr"><i>3</i>分</div>
+</div>
+</body></html>"#;
+
+#[test]
+fn multi_blank_answers_keep_empty_slots() {
+    let parsed = hw_result::parse_hw_result(SYNTHETIC_MULTI_BLANK)
+        .expect("合成多空页应能解析")
+        .expect("有逐题得分，属于已批阅页");
+    let question = &parsed.questions[0];
+    assert_eq!(question.my_answer.as_deref(), Some("(1) A\n\n(3) C"));
+    assert_eq!(
+        question.correct_answer.as_deref(),
+        Some("(1) A\n(2) B\n(3) C")
+    );
+    assert_eq!(question.score.as_deref(), Some("3"));
+}
+
+/// 参考 evalview 真实结构：简答题答案在 `dl.mark_fill dd`，没有 `.stuAnswerContent` /
+/// `.rightAnswerContent` class；已批阅时靠逐题得分判定，学生答案与正确答案都要取到。
+const SYNTHETIC_GRADED_ESSAY: &str = r#"<html><body>
+<h2 class="mark_title">简答合成页</h2>
+<div class="infoHead"><span>题量: 1</span><span>满分: 100</span>
+<p>作答时间: 10-01 08:00 至 10-08 23:59</p></div>
+<span class="resultNum"><i>40</i>分</span>
+<h2 class="type_tit">一. 简答题（共1题，40分）</h2>
+<div class="questionLi" id="question900201">
+  <h3 class="mark_name">1. <span class="colorShallow">(简答题)</span><p>说明 <span>import java.awt.</span><span>event.</span><span>*;</span> 的作用</p></h3>
+  <div class="mark_answer_key pad0">
+    <dl class="mark_fill colorDeep prohibitdl" id="markAttach900201">
+      <dt class="positionStyle"><i class="fontWeight custom-style">***的答案：</i></dt>
+      <dd><p>第一段</p><p>第二段</p></dd>
+    </dl>
+    <dl class="mark_fill colorGreen">
+      <dt><i class="fontWeight custom-style">正确答案：</i></dt>
+      <dd><p>标准答案</p></dd>
+    </dl>
+  </div>
+  <div class="totalScore fr"><i>40</i>分</div>
+</div>
+</body></html>"#;
+
+#[test]
+fn graded_essay_reads_mark_fill_dd_answers() {
+    let parsed = hw_result::parse_hw_result(SYNTHETIC_GRADED_ESSAY)
+        .expect("合成简答页应能解析")
+        .expect("有逐题得分，属于已批阅页");
+    let question = &parsed.questions[0];
+    assert_eq!(question.kind, "简答题");
+    assert_eq!(question.my_answer.as_deref(), Some("第一段 第二段"));
+    assert_eq!(question.correct_answer.as_deref(), Some("标准答案"));
+    assert_eq!(question.score.as_deref(), Some("40"));
+    assert!(
+        question.stem.contains("import java.awt.event.*;"),
+        "{}",
+        question.stem
+    );
+    assert!(
+        question.stem.contains("说明 import") && question.stem.contains("*; 的作用"),
+        "块级边界仍要补空格：{}",
+        question.stem
+    );
+}
+
+/// 参考 db1/hp1 的选项结构：行内 span 直接相连，块级 p 之间补空格。
+const SYNTHETIC_CODE_OPTIONS: &str = r#"<html><body>
+<h2 class="mark_title">代码选项合成页</h2>
+<div class="infoHead"><span>题量: 1</span><span>满分: 5</span>
+<p>作答时间: 10-01 08:00 至 10-08 23:59</p></div>
+<span class="resultNum"><i>5</i>分</span>
+<h2 class="type_tit">一. 单选题（共1题，5分）</h2>
+<div class="questionLi" id="question900301">
+  <h3 class="mark_name">1. <span class="colorShallow">(单选题)</span><p><span>import java.awt.</span><span>event.</span><span>*;</span></p><p>class <span>M</span><span>onitor</span> {}</p></h3>
+  <ul class="mark_letter colorDeep qtDetail">
+    <li>A. <p><span>new</span><span>Monitor</span>()</p></li>
+    <li>B. <p>new Monitor()</p></li>
+  </ul>
+  <span class="stuAnswerContent">A</span>
+  <span class="rightAnswerContent workTextWrap">A</span>
+  <div class="totalScore fr"><i>5</i>分</div>
+</div>
+</body></html>"#;
+
+#[test]
+fn inline_code_text_is_not_split_by_tag_boundaries() {
+    let parsed = hw_result::parse_hw_result(SYNTHETIC_CODE_OPTIONS)
+        .expect("合成代码页应能解析")
+        .expect("已批阅页");
+    let question = &parsed.questions[0];
+    assert!(
+        question
+            .stem
+            .contains("import java.awt.event.*; class Monitor {}"),
+        "{}",
+        question.stem
+    );
+    assert_eq!(question.options.len(), 2);
+    assert_eq!(question.options[0].key, "A");
+    assert_eq!(question.options[0].text, "newMonitor()");
+    assert_eq!(question.options[1].text, "new Monitor()");
 }
 
 #[test]

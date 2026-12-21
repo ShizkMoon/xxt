@@ -367,6 +367,60 @@ pub const ALL: [&Endpoint; 29] = [
     &CHECKIN_SUBMIT,
 ];
 
+// ---- 通用返爬（antispider / 9010）----
+//
+// 协议来自公开参考实现（未在现网实测）：取图 `GET <host>/processVerifyPng.ac?t=<epoch_ms>`，
+// 交码 `POST <api-host>/html/processVerify.ac` 表单 `app=0&ucode=<code>`（较新参考）或
+// `GET <host>/html/processVerify.ac?ucode=<code>&app=0`（较早参考）。交码不跟随重定向：
+// 302 = 成功，202 = 失败。三个端点不加入 `ALL`：节奏表保持 29 条不变，Gate 对未登记 URL
+// 按 base URL 建 scope，并给默认 class（取图 Binary、交码 POST Write / GET Page）。
+
+/// 通用返爬图形验证码图片路径。
+pub const ANTISPIDER_IMAGE_PATH: &str = "/processVerifyPng.ac";
+/// 通用返爬图形验证码交码路径。
+pub const ANTISPIDER_VERIFY_PATH: &str = "/html/processVerify.ac";
+/// 主 host：课程/作答同域，与 profile cookie 同会话。
+pub const ANTISPIDER_PRIMARY_HOST: &str = "https://mooc1.chaoxing.com";
+/// 备用 host：另一份参考实现使用的 API 域名。
+pub const ANTISPIDER_API_HOST: &str = "https://mooc1-api.chaoxing.com";
+/// 取图主备 host，按顺序有限尝试（最多两项）。
+pub const ANTISPIDER_IMAGE_HOSTS: [&str; 2] = [ANTISPIDER_PRIMARY_HOST, ANTISPIDER_API_HOST];
+/// 取图与交码的 Referer（同域首页）。
+pub const ANTISPIDER_REFERER: &str = "https://mooc1.chaoxing.com/";
+/// 取图大小上限（字节）：2 MiB。
+pub const ANTISPIDER_IMAGE_MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// 交码成功状态：302。
+pub const ANTISPIDER_VERIFY_ACCEPTED_STATUS: u16 = 302;
+/// 交码失败状态：202。
+pub const ANTISPIDER_VERIFY_REJECTED_STATUS: u16 = 202;
+
+/// 交码端点描述（method + URL）；`id` 用于错误 details 与日志。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AntispiderVerifyEndpoint {
+    pub id: &'static str,
+    pub method: Method,
+    pub url: &'static str,
+}
+
+/// 交码主备端点：主 POST（较新参考），备 GET（较早参考）。
+pub const ANTISPIDER_VERIFY_ENDPOINTS: [AntispiderVerifyEndpoint; 2] = [
+    AntispiderVerifyEndpoint {
+        id: "antispider/html/processVerify",
+        method: Method::Post,
+        url: "https://mooc1-api.chaoxing.com/html/processVerify.ac",
+    },
+    AntispiderVerifyEndpoint {
+        id: "antispider/html/processVerify-get",
+        method: Method::Get,
+        url: "https://mooc1.chaoxing.com/html/processVerify.ac",
+    },
+];
+
+/// 取图 URL：`<host>/processVerifyPng.ac?t=<epoch_ms>`。
+pub fn antispider_captcha_url(host: &str, stamp_ms: u128) -> String {
+    format!("{host}{ANTISPIDER_IMAGE_PATH}?t={stamp_ms}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::MediaLogPrefix;

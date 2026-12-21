@@ -95,6 +95,8 @@ pub struct RecordedCall {
     pub url: String,
     pub query: Vec<(String, String)>,
     pub form: Vec<(String, String)>,
+    pub referer: Option<String>,
+    pub cookies: Vec<(String, String)>,
     pub binary: bool,
 }
 
@@ -177,6 +179,8 @@ impl AuthorizedTransport for ReplayTransport {
                 url: request.request().url.clone(),
                 query: request.request().query.clone(),
                 form: request.request().form.clone(),
+                referer: request.request().referer.clone(),
+                cookies: request.request().cookies.clone(),
                 binary: false,
             };
             self.record(call);
@@ -208,6 +212,8 @@ impl AuthorizedTransport for ReplayTransport {
                 url: request.request().url.clone(),
                 query: Vec::new(),
                 form: Vec::new(),
+                referer: request.request().referer.clone(),
+                cookies: request.request().cookies.clone(),
                 binary: true,
             };
             self.record(call);

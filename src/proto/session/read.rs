@@ -20,8 +20,8 @@ use crate::proto::endpoints::{
 };
 use crate::proto::error::ProtoError;
 use crate::proto::model::{
-    ChapterTree, Course, CoursePageKeys, ExamRow, HomeworkList, HomeworkMeta, Material, Notice,
-    PanListing, Schedule,
+    ChapterTree, Course, CoursePageKeys, ExamRow, HomeworkList, HomeworkMeta, HwResultPage,
+    Material, Notice, PanListing, Schedule,
 };
 use crate::proto::parse;
 use crate::proto::transport::{BinaryRequest, Method, Transport};
@@ -171,6 +171,28 @@ impl<T: Transport> Session<T> {
     pub async fn homework_meta(&mut self, url: &str) -> Result<HomeworkMeta, ProtoError> {
         let response = self.get_url_following(url.to_owned(), None).await?;
         parse::hw_meta::parse_homework_meta(&response.body)
+    }
+
+    /// 已批阅作业的结果页。未批阅、待批阅或只读查看页没有批阅标记，按 `Ok(None)` 返回；
+    /// 有题目块或得分却解析失败时照常报漂移。
+    pub async fn homework_result(&mut self, url: &str) -> Result<Option<HwResultPage>, ProtoError> {
+        let response = self.get_url_following(url.to_owned(), None).await?;
+        // 302 到作答页时不能把作答页题干当成结果页：没有交卷结果就不报成功。
+        if response.body.contains("submitForm") {
+            return Ok(None);
+        }
+        match parse::hw_result::parse_hw_result(&response.body) {
+            Ok(page) => Ok(page),
+            Err(err) => {
+                if response.body.contains("questionLi") {
+                    return Err(err);
+                }
+                match parse::hw_meta::parse_homework_meta(&response.body) {
+                    Ok(meta) if meta.score.is_none() => Ok(None),
+                    _ => Err(err),
+                }
+            }
+        }
     }
 
     pub async fn chapters(&mut self, course: &Course) -> Result<ChapterTree, ProtoError> {
@@ -353,6 +375,7 @@ impl<T: Transport> Session<T> {
                 // CDN 与下载入口共享同一个会话，cookie 从 jar 取（旧读侧同 Session）。
                 cookies: self.jar.pairs(),
                 path: path.to_path_buf(),
+                max_bytes: None,
             })
             .await?;
         // 202 = CDN 还在准备文件，隔 1.5s 再取一次（旧读侧同策略）。
@@ -365,6 +388,7 @@ impl<T: Transport> Session<T> {
                     referer: Some(CDN_REFERER.to_owned()),
                     cookies: self.jar.pairs(),
                     path: path.to_path_buf(),
+                    max_bytes: None,
                 })
                 .await?;
         }

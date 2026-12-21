@@ -8,6 +8,7 @@ pub mod agent;
 pub mod chaoxing;
 pub mod cli;
 pub mod kernel;
+pub mod mcp;
 pub mod packs;
 pub mod proto;
 pub mod serve;

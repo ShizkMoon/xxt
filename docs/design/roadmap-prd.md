@@ -8,7 +8,7 @@
 - 施工图：docs/design/implementation-plan.md（ticket 拆分、wave 排期、文件所有权矩阵）。
 - 本文只回答三件事：先做哪个、做完怎么验、验不过退到哪。架构取舍归 architecture.md，理由归 decisions.md。
 
-> **实现后变更（2026-12-21）：** 当前实现为 29 条 Agent 命令、9 张表（schema v2 新增 `checkin_locations`）；Document / Reading 完成上报、quiz 类型 19 组合题、Agent 音频转写与 `checkin.list/answer/location` 已落地，产品边界改为手机只做手机专属签到、位置上传与向服务器派发 / 查看任务，刷课 worker 只运行在电脑或服务器。以下 R3 路线与验收命令保留作追溯；现行结构见 [architecture.md](architecture.md)，进度见 [implementation-status.md](implementation-status.md)。
+> **实现后变更（2026-12-22）：** 当前实现为 30 条 Agent 命令（含 `homework.result`）、9 张表（schema v2 新增 `checkin_locations`）、33 个错误码；Document / Reading 完成上报、quiz 类型 19 组合题、Agent 音频转写、通用 antispider / 9010 图形挑战、`homework.result` 只读结果页、`xxt mcp` stdio 服务端与 `checkin.list/answer/location` 已落地，产品边界改为手机只做手机专属签到、位置上传与向服务器派发 / 查看任务，刷课 worker 只运行在电脑或服务器。以下 R3 路线与验收命令保留作追溯；现行结构见 [architecture.md](architecture.md)，进度见 [implementation-status.md](implementation-status.md)。
 
 ## 0. 里程碑总览
 
@@ -944,4 +944,5 @@ pan OK
 | 2026-12-08 | 修订 R4：命令面改全词资源前缀形态（D67），`hw`→`homework`、`brush`→`study`、`hw assets`→`homework files`、`hw answer`→`homework submit`、`auth challenge`/`auth verify`→`captcha image`/`captcha answer`、`tmp gc`→`temp clean`；schema 清单定到十一份（补 `captcha-result`、`job-status`、`operation-result`）；write-preview 键集以架构 §8.5 为唯一权威，旧九键不承诺兼容；captcha 图片不随命令删除；M3 补命令迁移与 alias 退役节奏，M3 交七份 schema |
 | 2026-12-08 | 修订 R3：xxt 改为协议适配层（D52），schema 成为一等交付物（D53），stdout/stderr 契约（D54），退出码重定（D55），临时文件与 asset 物化（D56），三份契约字段级（D57-D59），上传与两段式（D60、D61），刷课改外部答案注入（D62），验证码交接（D63），考试复用契约（D64），存储七表与模块（D65），AI 实践只取证（D66）；M3 改为作业 Agent 契约与写侧，M5 由 TUI 改为契约硬化，M8 缩为取证；TUI、ZError、内置 ASR/OCR、内置模型 API 的承诺全部废止 |
 | 2026-12-08 | 修订 R2：AI/ZError 接入（D42-D45）、草稿与两段式（D46）、风控改五步与端点退避（D47、D49）、退出码 8 改义（D50）、写集与命令面补 AI（D51）；M3、M4、M7、M8 交付物与验收补 AI；M5 由三屏改单屏三列（D39）并加 `a` 键；§12.4 退出码表按 D40、D50 重写 |
-| 2026-12-21 | 实现后变更：29 条 Agent 命令 + 隐藏 `__worker`；9 张表（schema v2 增 `checkin_locations`）与 33 个错误码；Document / Reading 完成上报并严格确认响应；quiz 类型 19 组合题与 `CompositeAnswer`；Agent 音频 `audio_mode = "transcribe"`，可选外部 `http` / `command` 转写，`native` 拒绝；新增 `checkin.list` / `checkin.answer` / `checkin.location`，仅点击与定位签到，手机专属类型返回 `PhoneOnly`；当前测试 494 passed（另 1 ignored 性能基线）。历史 R3 原文保留，现行事实见 [architecture.md](architecture.md) 与 [implementation-status.md](implementation-status.md) |
+| 2026-12-21 | 实现后变更（历史记录，最新状态见下一行）：29 条 Agent 命令 + 隐藏 `__worker`；9 张表（schema v2 增 `checkin_locations`）与 33 个错误码；Document / Reading 完成上报并严格确认响应；quiz 类型 19 组合题与 `CompositeAnswer`；Agent 音频 `audio_mode = "transcribe"`，可选外部 `http` / `command` 转写，`native` 拒绝；新增 `checkin.list` / `checkin.answer` / `checkin.location`，仅点击与定位签到，手机专属类型返回 `PhoneOnly`；当前测试 494 passed（另 1 ignored 性能基线）。历史 R3 原文保留，现行事实见 [architecture.md](architecture.md) 与 [implementation-status.md](implementation-status.md) |
+| 2026-12-22 | 文档同步：当前 30 条 Agent 命令（新增 `homework.result` 只读批阅结果，`xxt.homework-result/v1`）、`xxt mcp` stdio 服务端（30 个 `xxt_<id>` 工具）、通用 antispider / 9010 图形挑战、旧 quiz checkpoint 题干迁移 CAS、worker 租约重新观察；测试 27 个目标合计 545 passed / 0 failed / 1 ignored。以上为现行状态补充，R3 原文保留 |

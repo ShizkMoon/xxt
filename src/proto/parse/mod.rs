@@ -36,6 +36,70 @@ pub(crate) fn text(node: ElementRef<'_>) -> String {
     collapse(node.text().collect::<Vec<_>>().join(" "))
 }
 
+/// 行内节点直接相连，只在块级元素边界补空格：`import java.awt.` + `event.` + `*;`
+/// 保持为一个标识符，而 `<p>a</p><p>b</p>` 之间仍有空格。
+/// 用于题干、选项与答案等代码可能被行内标签切开的场景；元信息仍用 `text`。
+pub(crate) fn inline_text(node: ElementRef<'_>) -> String {
+    let mut raw = String::new();
+    for descendant in node.descendants() {
+        match descendant.value() {
+            scraper::node::Node::Text(text) => raw.push_str(text),
+            scraper::node::Node::Element(element) if is_block_element(element.name()) => {
+                raw.push(' ');
+            }
+            _ => {}
+        }
+    }
+    collapse(raw)
+}
+
+/// 块级元素：相邻文本之间需要空格分隔。
+fn is_block_element(tag: &str) -> bool {
+    matches!(
+        tag,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "br"
+            | "dd"
+            | "details"
+            | "dialog"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "li"
+            | "main"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "section"
+            | "table"
+            | "tbody"
+            | "td"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "tr"
+            | "ul"
+    )
+}
+
 /// 首个命中元素的文本。
 pub(crate) fn first_text(root: ElementRef<'_>, css: &'static str) -> Option<String> {
     root.select(&selector(css)).next().map(text)
@@ -94,8 +158,9 @@ pub(crate) fn number_after(text: &str, label: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-/// 结果页分区标题 `一. 单选题（共23题，100分）` → (23, 100)。
-pub(crate) fn section_numbers(title: &str) -> (Option<u32>, Option<u32>) {
+/// 结果页分区标题 `一. 单选题（共23题，100分）` → (23, "100")；
+/// `共7题，87.5分` 保留小数并规范成 `"87.5"`，不经浮点数。
+pub(crate) fn section_numbers(title: &str) -> (Option<u32>, Option<String>) {
     let count = title.split_once('共').and_then(|(_, rest)| {
         rest.chars()
             .take_while(|c| c.is_ascii_digit())
@@ -107,13 +172,59 @@ pub(crate) fn section_numbers(title: &str) -> (Option<u32>, Option<u32>) {
         .rsplit_once('，')
         .or_else(|| title.rsplit_once(','))
         .and_then(|(_, rest)| {
-            rest.chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .parse()
-                .ok()
+            let raw: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            normalize_decimal(&raw)
         });
     (count, score)
+}
+
+/// 从 `满分: 100`、`满分：87.5` 这类整段文本里取规范化十进制串，保留小数。
+pub(crate) fn decimal_after(text: &str, label: &str) -> Option<String> {
+    let rest = text.split_once(label)?.1;
+    let raw: String = rest
+        .trim_start_matches(|c: char| c == ':' || c == '：' || c.is_whitespace())
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    normalize_decimal(&raw)
+}
+
+/// 十进制数字串规范化：去整数前导零与小数尾零，保留原精度。
+fn normalize_decimal(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty()
+        || !raw.chars().any(|c| c.is_ascii_digit())
+        || !raw.chars().all(|c| c.is_ascii_digit() || c == '.')
+    {
+        return None;
+    }
+    let mut parts = raw.split('.');
+    let int_part = parts.next().unwrap_or_default();
+    let frac_part = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let int_trimmed = int_part.trim_start_matches('0');
+    let int_norm = if int_trimmed.is_empty() {
+        "0"
+    } else {
+        int_trimmed
+    };
+    match frac_part {
+        Some(frac) => {
+            let frac_trimmed = frac.trim_end_matches('0');
+            if frac_trimmed.is_empty() {
+                Some(int_norm.to_owned())
+            } else {
+                Some(format!("{int_norm}.{frac_trimmed}"))
+            }
+        }
+        None => Some(int_norm.to_owned()),
+    }
 }
 
 /// 页面正文文本（用于「本试卷考后不允许查看」这类整页标记）。

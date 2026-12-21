@@ -15,11 +15,14 @@ use xxt_core::contract::v2::{
 };
 
 use crate::chaoxing::Platform;
+use crate::kernel::cas::Cas;
 use crate::kernel::dispatcher::Context;
 use crate::kernel::error::KernelError;
 use crate::kernel::events::{append_in_tx, EventPayload};
 use crate::kernel::runs::{has_valid_lease, Runs, WORKER_LEASE_SECS};
-use crate::kernel::store::runs::{run_for_profile_in, run_in, update_run_if_leased_in, RunUpdate};
+use crate::kernel::store::runs::{
+    run_for_profile_in, run_in, update_run_if_leased_in, update_run_if_state_in, RunUpdate,
+};
 use crate::kernel::store::{
     NewWriteIntent, RunKind, RunState as StoreRunState, WaitingReason,
     WriteIntentState as StoreIntentState,
@@ -104,24 +107,36 @@ pub(crate) async fn submit_study_answer(
     {
         Ok(ValidationStatus::Ok | ValidationStatus::Warning | ValidationStatus::Skipped) => {}
         Ok(ValidationStatus::NeedCaptcha) => {
-            return wait_prepared(
-                ctx,
-                profile_id,
-                run_id,
-                &prepared,
-                PauseKind::Captcha,
-                None,
-                None,
-                StudyPhase::QuizCaptcha,
-                Some((StoreIntentState::Failed, Some("validate:captcha"))),
-            );
+            let point_key = prepared
+                .state
+                .current_task()
+                .map(|point| point.key.clone())
+                .unwrap_or_default();
+            return match plan_captcha_challenge(ctx, &platform, profile_id, run_id, &point_key)
+                .await
+            {
+                Ok(plan) => wait_prepared(
+                    ctx,
+                    profile_id,
+                    run_id,
+                    &prepared,
+                    PauseKind::Captcha,
+                    None,
+                    None,
+                    StudyPhase::QuizCaptcha,
+                    Some((StoreIntentState::Failed, Some("validate:captcha"))),
+                    Some(&plan),
+                ),
+                Err(err) => wait_captcha_plan_error(ctx, profile_id, run_id, &prepared, err),
+            };
         }
         Ok(ValidationStatus::AccountAbnormal) => {
             let err = KernelError::new(ErrorCode::Auth, "平台校验提示账号异常，未提交");
             return fail_prepared_status(ctx, profile_id, run_id, &prepared, err);
         }
         Err(err) => {
-            return handle_pre_submit_error(ctx, profile_id, run_id, &prepared, err);
+            return handle_pre_submit_error(ctx, &platform, profile_id, run_id, &prepared, err)
+                .await;
         }
     }
 
@@ -160,6 +175,7 @@ pub(crate) async fn submit_study_answer(
                     Some(WaitingCause::Rejected),
                     StudyPhase::QuizWait,
                     Some((StoreIntentState::Failed, Some("platform:submit_rejected"))),
+                    None,
                 )
             }
         }
@@ -197,6 +213,8 @@ fn prepare_answer(
         )));
     }
     let mut state = StudyState::decode(&run.checkpoint)?;
+    let cas = Cas::new(ctx.temp.clone());
+    state.migrate_legacy_quiz(&cas, profile_id)?;
     let index = state.current;
     let point = state
         .task_points
@@ -277,7 +295,7 @@ fn prepare_answer(
         }
     }
 
-    let question_set = quiz.question_set()?;
+    let question_set = quiz.question_set(&cas, profile_id)?;
     let validated = validate_answers(&question_set, answers).map_err(answer_error)?;
     let set_digest = question_set_digest(&question_set);
     let prefix = business_key_prefix(&state.course.course_id, &quiz.task_point_key);
@@ -442,6 +460,7 @@ async fn finish_after_submit(
             Some(WaitingCause::Rejected),
             StudyPhase::QuizWait,
             Some((StoreIntentState::Failed, Some("recheck:cards_not_passed"))),
+            None,
         ),
         None => {
             let err = KernelError::new(
@@ -529,10 +548,13 @@ fn wait_prepared(
     cause: Option<WaitingCause>,
     phase: StudyPhase,
     intent: Option<(StoreIntentState, Option<&str>)>,
+    challenge: Option<&super::tx::AntispiderPlan>,
 ) -> Result<JobStatus, KernelError> {
     let mut state = prepared.state.clone();
     state.phase = phase;
     let text = state.encode()?;
+    let services = ctx.require_services()?;
+    let secrets = Arc::clone(&services.secrets);
     let now = ctx.now();
     let tx = ctx.store.begin_immediate()?;
     let run = run_in(&tx, run_id)?.ok_or_else(|| KernelError::internal("找不到 run"))?;
@@ -552,6 +574,13 @@ fn wait_prepared(
             now,
         )?;
     }
+    let pending_challenge = if reason == PauseKind::Captcha {
+        super::tx::ensure_bound_challenge_in_tx(
+            &ctx.store, &tx, &secrets, profile_id, run_id, challenge, now,
+        )?
+    } else {
+        None
+    };
     let mut values = RunUpdate::from_run(&run);
     values.state = StoreRunState::Waiting;
     values.waiting_reason = Some(crate::packs::study::tx::reason_to_store(reason));
@@ -583,6 +612,17 @@ fn wait_prepared(
         &ctx.config.notify,
         now,
     )?;
+    if let Some(challenge) = pending_challenge {
+        let event = super::tx::challenge_pending_event(&challenge);
+        append_in_tx(
+            &tx,
+            profile_id,
+            Some(run_id),
+            &event,
+            &ctx.config.notify,
+            now,
+        )?;
+    }
     tx.commit().map_err(crate::packs::study::tx::db_err)?;
     crate::kernel::events::notify_event_written();
     job_status(ctx, profile_id, run_id)
@@ -596,7 +636,20 @@ fn heartbeat_runs(ctx: &mut Context, run_id: &str, owner: &str) -> Result<(), Ke
     Ok(())
 }
 
-fn handle_pre_submit_error(
+/// 取图入 CAS 并规划 challenge；错误由调用方按分类路由，不在这里吞掉。
+async fn plan_captcha_challenge(
+    ctx: &mut Context,
+    platform: &Platform,
+    profile_id: i64,
+    run_id: &str,
+    task_point_key: &str,
+) -> Result<super::tx::AntispiderPlan, KernelError> {
+    super::tx::plan_antispider_challenge(ctx, platform, profile_id, run_id, task_point_key).await
+}
+
+/// 取图失败按错误分类路由：Auth 等待认证，风控/限流进入 rate 等待，其余可恢复错误
+/// 保持 waiting(captcha) 并记录诊断信息，已开放的 challenge 不动。
+fn wait_captcha_plan_error(
     ctx: &mut Context,
     profile_id: i64,
     run_id: &str,
@@ -604,17 +657,87 @@ fn handle_pre_submit_error(
     err: KernelError,
 ) -> Result<JobStatus, KernelError> {
     match err.code() {
-        ErrorCode::Captcha => wait_prepared(
+        ErrorCode::Auth => wait_prepared(
             ctx,
             profile_id,
             run_id,
             prepared,
-            PauseKind::Captcha,
+            PauseKind::Auth,
             None,
             None,
-            StudyPhase::QuizCaptcha,
-            Some((StoreIntentState::Failed, Some("validate:captcha"))),
+            StudyPhase::QuizWait,
+            Some((StoreIntentState::Failed, Some("validate:auth"))),
+            None,
         ),
+        ErrorCode::RiskControl | ErrorCode::RateLimited => {
+            let not_before = risk_not_before(&err, ctx.now());
+            wait_prepared(
+                ctx,
+                profile_id,
+                run_id,
+                prepared,
+                PauseKind::Rate,
+                Some(not_before),
+                None,
+                StudyPhase::QuizWait,
+                Some((StoreIntentState::Failed, Some("validate:risk"))),
+                None,
+            )
+        }
+        _ => {
+            tracing::warn!(
+                run_id = %run_id,
+                code = err.code().as_str(),
+                error = %err,
+                "平台安全校验图片获取失败，保持 waiting(captcha) 并保留已开放 challenge"
+            );
+            wait_prepared(
+                ctx,
+                profile_id,
+                run_id,
+                prepared,
+                PauseKind::Captcha,
+                None,
+                None,
+                StudyPhase::QuizCaptcha,
+                Some((StoreIntentState::Failed, Some("validate:captcha"))),
+                None,
+            )
+        }
+    }
+}
+
+async fn handle_pre_submit_error(
+    ctx: &mut Context,
+    platform: &Platform,
+    profile_id: i64,
+    run_id: &str,
+    prepared: &PreparedAnswer,
+    err: KernelError,
+) -> Result<JobStatus, KernelError> {
+    match err.code() {
+        ErrorCode::Captcha => {
+            let point_key = prepared
+                .state
+                .current_task()
+                .map(|point| point.key.clone())
+                .unwrap_or_default();
+            match plan_captcha_challenge(ctx, platform, profile_id, run_id, &point_key).await {
+                Ok(plan) => wait_prepared(
+                    ctx,
+                    profile_id,
+                    run_id,
+                    prepared,
+                    PauseKind::Captcha,
+                    None,
+                    None,
+                    StudyPhase::QuizCaptcha,
+                    Some((StoreIntentState::Failed, Some("validate:captcha"))),
+                    Some(&plan),
+                ),
+                Err(err) => wait_captcha_plan_error(ctx, profile_id, run_id, prepared, err),
+            }
+        }
         ErrorCode::RiskControl | ErrorCode::RateLimited => {
             let now = ctx.now();
             let not_before = risk_not_before(&err, now);
@@ -628,6 +751,7 @@ fn handle_pre_submit_error(
                 None,
                 StudyPhase::QuizWait,
                 Some((StoreIntentState::Failed, Some("validate:risk"))),
+                None,
             )
         }
         ErrorCode::Auth => wait_prepared(
@@ -640,6 +764,7 @@ fn handle_pre_submit_error(
             None,
             StudyPhase::QuizWait,
             Some((StoreIntentState::Failed, Some("validate:auth"))),
+            None,
         ),
         _ => fail_prepared_status(ctx, profile_id, run_id, prepared, err),
     }
@@ -653,6 +778,8 @@ fn handle_submit_error(
     err: KernelError,
 ) -> Result<JobStatus, KernelError> {
     match err.code() {
+        // 提交 POST 已发出：结果不确定，不重放也不建新 challenge，维持 unknown 意图与
+        // waiting(captcha)；后续只能走只读回查。
         ErrorCode::Captcha => wait_prepared(
             ctx,
             profile_id,
@@ -663,6 +790,7 @@ fn handle_submit_error(
             None,
             StudyPhase::QuizCaptcha,
             Some((StoreIntentState::Unknown, Some("submit:captcha"))),
+            None,
         ),
         ErrorCode::RiskControl | ErrorCode::RateLimited => {
             let now = ctx.now();
@@ -677,6 +805,7 @@ fn handle_submit_error(
                 None,
                 StudyPhase::QuizWait,
                 Some((StoreIntentState::Unknown, Some("submit:risk"))),
+                None,
             )
         }
         ErrorCode::Auth => wait_prepared(
@@ -689,6 +818,7 @@ fn handle_submit_error(
             None,
             StudyPhase::QuizWait,
             Some((StoreIntentState::Unknown, Some("submit:auth"))),
+            None,
         ),
         ErrorCode::Unsupported => fail_prepared_status(ctx, profile_id, run_id, prepared, err),
         _ => {
@@ -860,6 +990,31 @@ async fn run_study_with_resume(
     super::worker::run_study_with(ctx, profile_id, run_id, &owner, &StudyOptions::default()).await
 }
 
+fn persist_migrated_checkpoint(
+    ctx: &mut Context,
+    profile_id: i64,
+    run_id: &str,
+    original_checkpoint: &str,
+    state: &StudyState,
+) -> Result<(), KernelError> {
+    let text = state.encode()?;
+    let now = ctx.now();
+    let tx = ctx.store.begin_immediate()?;
+    let current = run_for_profile_in(&tx, profile_id, run_id)?
+        .ok_or_else(|| KernelError::internal("找不到 run"))?;
+    if current.checkpoint != original_checkpoint {
+        return Ok(());
+    }
+    let mut values = RunUpdate::from_run(&current);
+    values.checkpoint = &text;
+    let changed = update_run_if_state_in(&tx, run_id, current.state, &values, now)?;
+    if !changed {
+        return Ok(());
+    }
+    tx.commit().map_err(crate::packs::study::tx::db_err)?;
+    Ok(())
+}
+
 async fn reconcile_failed_study(
     ctx: &mut Context,
     profile_id: i64,
@@ -871,6 +1026,19 @@ async fn reconcile_failed_study(
             .map_err(map_run_error)?
     };
     let mut state = StudyState::from_run(&run)?;
+    let migrated_legacy = state
+        .quiz
+        .as_ref()
+        .is_some_and(|quiz| quiz.legacy_question_set.is_some());
+    let cas = Cas::new(ctx.temp.clone());
+    state.migrate_legacy_quiz(&cas, profile_id)?;
+    if migrated_legacy {
+        if let Some(quiz) = state.quiz.as_ref() {
+            quiz.question_set(&cas, profile_id)?;
+        }
+        // CAS/摘要校验通过后先落库，后续服务获取或出网查询失败也不会残留旧明文。
+        persist_migrated_checkpoint(ctx, profile_id, run_id, &run.checkpoint, &state)?;
+    }
     let Some(quiz) = state.quiz.clone() else {
         return job_status(ctx, profile_id, run_id);
     };

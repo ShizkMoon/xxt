@@ -30,7 +30,8 @@ pub struct DoworkPage {
 pub struct HwResultPage {
     pub title: String,
     pub declared_count: Option<u32>,
-    pub full_score: Option<u32>,
+    /// 满分，规范化十进制字符串（`100`、`87.5`），不截断小数。
+    pub full_score: Option<String>,
     pub window: Option<String>,
     /// 智能分析给出的得分，字符串保留页面原样（`65.1`）。
     pub score: Option<String>,
@@ -43,7 +44,7 @@ pub struct HwResultPage {
 pub struct Section {
     pub title: String,
     pub count: Option<u32>,
-    pub full_score: Option<u32>,
+    pub full_score: Option<String>,
 }
 
 /// 结果页的一道题：我的答案、正确答案、得分。

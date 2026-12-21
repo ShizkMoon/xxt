@@ -11,7 +11,8 @@
 //! - 释放租约：持有未过期租约的调用方主动放回 `pending`，不计一次错答。
 //!
 //! `context_enc` 只在持有有效租约的 `solving` 行上经 [`Challenges::open_context`] 解密；
-//! 调用方拿到的明文字节只在内存使用，不得写库或日志。
+//! 调用方拿到的明文字节只在内存使用，不得写库或日志。登录 challenge 存续跑上下文，
+//! 平台 antispider challenge 存验证器标记（如 `{"verifier":"antispider"}`）。
 
 use std::fmt;
 
@@ -111,7 +112,8 @@ impl From<ChallengeError> for KernelError {
     }
 }
 
-/// 新建一条 challenge 的入参。`context` 仅 `purpose=login` 可用，明文只在内存停留到加密。
+/// 新建一条 challenge 的入参。`context` 明文只在内存停留到加密；登录 challenge 存续跑上下文，
+/// 平台 antispider challenge 存验证器标记。
 pub struct NewChallenge {
     pub profile_id: Option<i64>,
     pub run_id: Option<String>,
@@ -229,59 +231,8 @@ impl<'a> Challenges<'a> {
 
     /// 创建一条 `pending` challenge，返回安全视图。id 为 128 位随机小写 hex。
     pub fn create(&mut self, new: NewChallenge, now: i64) -> Result<Challenge, ChallengeError> {
-        if new.kind.trim().is_empty() {
-            return Err(ChallengeError::InvalidInput("kind 不能为空".to_string()));
-        }
-        if new.scope.trim().is_empty() {
-            return Err(ChallengeError::InvalidInput("scope 不能为空".to_string()));
-        }
-        if let Some(profile_id) = new.profile_id {
-            if profile_id <= 0 {
-                return Err(ChallengeError::InvalidInput(format!(
-                    "profile_id 必须为正整数：{profile_id}"
-                )));
-            }
-        }
-        if matches!(new.purpose, ChallengePurpose::Platform) && new.profile_id.is_none() {
-            return Err(ChallengeError::InvalidInput(
-                "platform challenge 必须绑定 profile_id".to_string(),
-            ));
-        }
-        if matches!(new.purpose, ChallengePurpose::Platform) && new.context.is_some() {
-            return Err(ChallengeError::InvalidInput(
-                "platform challenge 不接受登录上下文".to_string(),
-            ));
-        }
-        if new.expires_at <= now {
-            return Err(ChallengeError::InvalidInput(
-                "expires_at 必须晚于创建时间".to_string(),
-            ));
-        }
-        let id = crate::kernel::random_hex(16);
-        let context_enc = match (&new.context, new.purpose) {
-            (Some(plaintext), ChallengePurpose::Login) => {
-                let aad = context_aad(&id, new.purpose);
-                Some(self.secrets.encrypt(plaintext, aad.as_bytes())?)
-            }
-            (None, _) => None,
-            (Some(_), ChallengePurpose::Platform) => unreachable!("已在上方拒绝"),
-        };
-        let payload = serde_json::to_string(&new.payload)
-            .map_err(|err| ChallengeError::InvalidInput(format!("payload 无法序列化：{err}")))?;
-        let row = self.store.create_captcha(
-            NewCaptcha {
-                id: id.clone(),
-                profile_id: new.profile_id,
-                run_id: new.run_id,
-                purpose: purpose_to_store(new.purpose),
-                kind: new.kind,
-                scope: new.scope,
-                payload,
-                context_enc,
-                expires_at: new.expires_at,
-            },
-            now,
-        )?;
+        let prepared = prepare_new_challenge(self.secrets, new, now)?;
+        let row = self.store.create_captcha(prepared, now)?;
         row_to_view(row)
     }
 
@@ -468,7 +419,7 @@ impl<'a> Challenges<'a> {
         Ok(ReapReport { expired, reclaimed })
     }
 
-    /// 在持有有效租约时解密 `context_enc`（仅登录挑战）。没有上下文返回 `None`。
+    /// 在持有有效租约时解密 `context_enc`。没有上下文返回 `None`。
     pub fn open_context(
         &self,
         id: &str,
@@ -515,7 +466,85 @@ impl<'a> Challenges<'a> {
     }
 }
 
-/// 登录上下文加密的 AAD：绑定 challenge id 与 purpose，换行或换用途都解不开。
+/// 校验参数、生成 id 并把 `context` 加密成待入库行；`create` 与事务内建行共用。
+fn prepare_new_challenge(
+    secrets: &Secrets,
+    new: NewChallenge,
+    now: i64,
+) -> Result<NewCaptcha, ChallengeError> {
+    if new.kind.trim().is_empty() {
+        return Err(ChallengeError::InvalidInput("kind 不能为空".to_string()));
+    }
+    if new.scope.trim().is_empty() {
+        return Err(ChallengeError::InvalidInput("scope 不能为空".to_string()));
+    }
+    if let Some(profile_id) = new.profile_id {
+        if profile_id <= 0 {
+            return Err(ChallengeError::InvalidInput(format!(
+                "profile_id 必须为正整数：{profile_id}"
+            )));
+        }
+    }
+    if matches!(new.purpose, ChallengePurpose::Platform) && new.profile_id.is_none() {
+        return Err(ChallengeError::InvalidInput(
+            "platform challenge 必须绑定 profile_id".to_string(),
+        ));
+    }
+    if new.expires_at <= now {
+        return Err(ChallengeError::InvalidInput(
+            "expires_at 必须晚于创建时间".to_string(),
+        ));
+    }
+    let id = crate::kernel::random_hex(16);
+    let context_enc = match &new.context {
+        Some(plaintext) => {
+            let aad = context_aad(&id, new.purpose);
+            Some(secrets.encrypt(plaintext, aad.as_bytes())?)
+        }
+        None => None,
+    };
+    let payload = serde_json::to_string(&new.payload)
+        .map_err(|err| ChallengeError::InvalidInput(format!("payload 无法序列化：{err}")))?;
+    Ok(NewCaptcha {
+        id,
+        profile_id: new.profile_id,
+        run_id: new.run_id,
+        purpose: purpose_to_store(new.purpose),
+        kind: new.kind,
+        scope: new.scope,
+        payload,
+        context_enc,
+        expires_at: new.expires_at,
+    })
+}
+
+/// 在调用方已开启的事务里创建 challenge（study 写路径用同一事务把 challenge 与
+/// `challenge.pending` 事件、run `waiting(captcha)` 一起提交）。
+pub(crate) fn create_challenge_in_tx(
+    tx: &Transaction<'_>,
+    store: &Store,
+    secrets: &Secrets,
+    new: NewChallenge,
+    now: i64,
+) -> Result<Challenge, ChallengeError> {
+    let prepared = prepare_new_challenge(secrets, new, now)?;
+    let row = store.insert_captcha_in(tx, prepared, now)?;
+    row_to_view(row)
+}
+
+/// 在调用方事务里查该 run 最早一条仍开放的 challenge（pending/solving 且未过期）。
+pub(crate) fn open_challenge_for_run_in_tx(
+    store: &Store,
+    tx: &Transaction<'_>,
+    profile_id: i64,
+    run_id: &str,
+    now: i64,
+) -> Result<Option<Challenge>, ChallengeError> {
+    let row = store.open_captcha_for_run_in(tx, profile_id, run_id, now)?;
+    row.map(row_to_view).transpose()
+}
+
+/// 上下文加密的 AAD：绑定 challenge id 与 purpose，换行或换用途都解不开。
 fn context_aad(id: &str, purpose: ChallengePurpose) -> String {
     format!("xxt.challenge.context/v1/{}/{id}", purpose.as_str())
 }
@@ -712,11 +741,15 @@ mod tests {
             .any(|window| window == b"cookie=login-state"));
 
         let mut with_context = platform_challenge(profile);
-        with_context.context = Some(b"nope".to_vec());
-        assert!(matches!(
-            challenges.create(with_context, 1_000),
-            Err(ChallengeError::InvalidInput(_))
-        ));
+        with_context.context = Some(b"{\"verifier\":\"antispider\"}".to_vec());
+        let marked = challenges
+            .create(with_context, 1_000)
+            .expect("平台挑战可使用加密 context 存验证器标记");
+        let raw_marked = env.raw_captcha(&marked.id);
+        let marked_enc = raw_marked.context_enc.expect("平台验证器标记必须加密入库");
+        assert!(!marked_enc
+            .windows(b"antispider".len())
+            .any(|window| window == b"antispider"));
         let mut no_profile = platform_challenge(profile);
         no_profile.profile_id = None;
         assert!(matches!(

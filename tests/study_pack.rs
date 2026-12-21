@@ -4,14 +4,17 @@
 //! 全部使用离线 fixture 与 `ReplayTransport`，不访问真实网络。
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::PathBuf;
 use std::process;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
-use xxt::chaoxing::{encode_cookies, Platform, ReplayReply, ReplayTransport};
+use xxt::chaoxing::{encode_cookies, Platform, ReplayReply, ReplayTransport, VerifyDecision};
+use xxt::kernel::cas::Cas;
 use xxt::kernel::config::Config;
 use xxt::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
 use xxt::kernel::error::KernelError;
@@ -20,18 +23,19 @@ use xxt::kernel::registry::Registry;
 use xxt::kernel::secrets::Secrets;
 use xxt::kernel::services::RuntimeServices;
 use xxt::kernel::solver::SolverChain;
-use xxt::kernel::store::{NewProfile, NewRun, Profile, RunKind, RunState, Store};
+use xxt::kernel::store::{NewProfile, NewRun, Profile, RunKind, RunState, Store, WaitingReason};
 use xxt::kernel::temp::TempRoot;
 use xxt::kernel::FixedClock;
 use xxt::packs;
 use xxt::packs::study::state::{StudyState, TaskStatus};
 use xxt::packs::study::{resume_study_run, run_study_with, RecordingSleeper, StudyOptions};
 use xxt::proto::media::Report;
-use xxt::proto::transport::{BinaryResponse, Response};
+use xxt::proto::transport::{BinaryResponse, Method, Response};
 use xxt::proto::ProtoError;
 use xxt_core::contract::v2::{
     AgentClaim, AssetManifest, BlockedReason, JobStatus, PauseKind, QuestionResponse,
-    RunState as ContractRunState, StudyPauseOutput, StudyPending, StudyStartOutput,
+    RunState as ContractRunState, SolverAnswerVersion, StudyPauseOutput, StudyPending,
+    StudyStartOutput,
 };
 
 const VIDEO_OBJECT: &str = "a0b1c2d3e4f5061728394a5b6c7d8e9f";
@@ -2230,13 +2234,593 @@ async fn study_files_materializes_cas_and_never_leaks_objectid_or_signed_url() {
             "asset-manifest 不应泄漏 {forbidden}：{serialized}"
         );
     }
-    // 题集与 checkpoint 中的题目集 JSON 也不含 objectid。
+    // 题目集只入 CAS，checkpoint 只留 sha256/摘要；CAS 里的题目集 JSON 不含 objectid。
     let run = env.open_store().run(&run_id).unwrap().unwrap();
     let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
-    let qs_text = checkpoint["quiz"]["question_set"].as_str().unwrap();
+    assert!(checkpoint["quiz"].get("question_set").is_none());
+    assert!(checkpoint["quiz"]["question_set_sha256"]
+        .as_str()
+        .is_some_and(|sha| !sha.is_empty()));
+    assert!(checkpoint["quiz"]["question_set_digest"]
+        .as_str()
+        .is_some_and(|digest| !digest.is_empty()));
+    let state = StudyState::decode(&run.checkpoint).unwrap();
+    let cas = Cas::new(TempRoot::new());
+    let set = state
+        .quiz
+        .as_ref()
+        .unwrap()
+        .question_set(&cas, profile.id)
+        .unwrap();
+    let qs_text = serde_json::to_string(&set).unwrap();
     assert!(!qs_text.contains(AUDIO_OBJECT));
     assert!(!qs_text.contains("chaoxing"));
     assert!(!qs_text.contains("http"));
+}
+
+#[tokio::test]
+async fn quiz_question_set_stored_in_cas_and_legacy_checkpoint_migrates_on_claim() {
+    let env = Env::new("quiz-cas-checkpoint");
+    let profile = env.create_profile("13800002099", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_choice_html()).await;
+
+    // 新 checkpoint 只在 CAS 存题干/选项，DB 里不出现题干或选项文本。
+    let store = env.open_store();
+    let run = store.run(&run_id).unwrap().unwrap();
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert!(checkpoint["quiz"].get("question_set").is_none());
+    let sha256 = checkpoint["quiz"]["question_set_sha256"]
+        .as_str()
+        .expect("应记录题目集 CAS sha256")
+        .to_string();
+    assert!(!sha256.is_empty());
+    assert!(checkpoint["quiz"]["question_set_digest"]
+        .as_str()
+        .is_some_and(|digest| !digest.is_empty()));
+    assert!(!run.checkpoint.contains("测试题干"));
+    assert!(!run.checkpoint.contains("甲"));
+    assert!(!env.scan_db_for("测试题干"), "题干不得落库");
+    assert!(!env.scan_db_for("甲"), "选项文本不得落库");
+
+    let cas = Cas::new(TempRoot::new());
+    let blob = cas.verify(Some(profile.id), &sha256).unwrap();
+    let set_text = String::from_utf8(std::fs::read(&blob.path).unwrap()).unwrap();
+    assert!(set_text.contains("测试题干"));
+
+    // 构造旧版明文 checkpoint：解码可读，但 encode 拒绝重新写出。
+    let mut legacy = checkpoint;
+    let quiz_obj = legacy["quiz"].as_object_mut().unwrap();
+    quiz_obj.remove("question_set_sha256");
+    quiz_obj.remove("question_set_digest");
+    quiz_obj.insert("question_set".to_string(), Value::String(set_text));
+    let legacy_text = serde_json::to_string(&legacy).unwrap();
+    let decoded = StudyState::decode(&legacy_text).unwrap();
+    assert!(decoded.encode().is_err(), "未迁移旧明文不得重新写回");
+    {
+        let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+        conn.execute(
+            "UPDATE runs SET checkpoint=?1 WHERE id=?2",
+            rusqlite::params![legacy_text, run_id],
+        )
+        .unwrap();
+    }
+    assert!(env.scan_db_for("测试题干"));
+
+    // 只读 pending 可从旧 checkpoint 兼容解码出题目集。
+    let pending = invoke(&env, profile.id, "study.pending", json!({}))
+        .await
+        .unwrap();
+    let pending: StudyPending = serde_json::from_value(pending).unwrap();
+    assert_eq!(pending.runs[0].question_set.questions[0].qid, "501");
+
+    // claim 将旧明文迁入 CAS 并重写 checkpoint，DB 不再保留题干/选项。
+    let claimed = invoke(
+        &env,
+        profile.id,
+        "study.claim",
+        json!({"run": run_id, "lease": 60}),
+    )
+    .await
+    .unwrap();
+    let claimed: AgentClaim = serde_json::from_value(claimed).unwrap();
+    let claim = claimed.claim.expect("应认领成功");
+    assert_eq!(claim.question_set.questions[0].qid, "501");
+    let run = env.open_store().run(&run_id).unwrap().unwrap();
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert!(checkpoint["quiz"].get("question_set").is_none());
+    let migrated_sha = checkpoint["quiz"]["question_set_sha256"].as_str().unwrap();
+    assert!(!migrated_sha.is_empty());
+    assert!(!run.checkpoint.contains("测试题干"));
+    assert!(!run.checkpoint.contains("甲"));
+    assert!(!env.scan_db_for("测试题干"));
+    assert!(!env.scan_db_for("甲"));
+    let state = StudyState::decode(&run.checkpoint).unwrap();
+    let set = state
+        .quiz
+        .as_ref()
+        .unwrap()
+        .question_set(&cas, profile.id)
+        .unwrap();
+    assert_eq!(set.questions[0].qid, "501");
+}
+
+fn install_legacy_checkpoint(env: &Env, profile_id: i64, run_id: &str) -> (String, String) {
+    let run = env.open_store().run(run_id).unwrap().unwrap();
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    let sha = checkpoint["quiz"]["question_set_sha256"]
+        .as_str()
+        .expect("应记录题目集 CAS sha256")
+        .to_string();
+    let digest = checkpoint["quiz"]["question_set_digest"]
+        .as_str()
+        .expect("应记录题目集摘要")
+        .to_string();
+    let cas = Cas::new(TempRoot::new());
+    let blob = cas.verify(Some(profile_id), &sha).unwrap();
+    let set_text = String::from_utf8(std::fs::read(&blob.path).unwrap()).unwrap();
+    let mut legacy = checkpoint;
+    let quiz_obj = legacy["quiz"].as_object_mut().unwrap();
+    quiz_obj.remove("question_set_sha256");
+    quiz_obj.remove("question_set_digest");
+    quiz_obj.insert("question_set".to_string(), Value::String(set_text));
+    let legacy_text = serde_json::to_string(&legacy).unwrap();
+    let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+    conn.execute(
+        "UPDATE runs SET checkpoint=?1 WHERE id=?2",
+        rusqlite::params![legacy_text, run_id],
+    )
+    .unwrap();
+    (sha, digest)
+}
+
+fn assert_migrated_checkpoint(
+    env: &Env,
+    profile_id: i64,
+    run_id: &str,
+    sha: &str,
+    digest: &str,
+    forbidden: &[&str],
+) {
+    let run = env.open_store().run(run_id).unwrap().unwrap();
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert!(checkpoint["quiz"].get("question_set").is_none());
+    assert_eq!(checkpoint["quiz"]["question_set_sha256"], sha);
+    assert_eq!(checkpoint["quiz"]["question_set_digest"], digest);
+    for needle in forbidden {
+        assert!(
+            !run.checkpoint.contains(needle),
+            "checkpoint 仍残留 {needle}"
+        );
+        assert!(!env.scan_db_for(needle), "DB 仍残留 {needle}");
+    }
+    let state = StudyState::decode(&run.checkpoint).unwrap();
+    let cas = Cas::new(TempRoot::new());
+    let set = state
+        .quiz
+        .as_ref()
+        .unwrap()
+        .question_set(&cas, profile_id)
+        .unwrap();
+    assert!(!set.questions.is_empty());
+}
+
+#[tokio::test]
+async fn legacy_checkpoint_migrates_when_claim_skips_unsupported_block() {
+    let env = Env::new("legacy-unsupported");
+    let profile = env.create_profile("13800002091", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &unsupported_quiz_html()).await;
+    let (sha, digest) = install_legacy_checkpoint(&env, profile.id, &run_id);
+    assert!(env.scan_db_for("未取证听力复合题"));
+
+    let claim = invoke(
+        &env,
+        profile.id,
+        "study.claim",
+        json!({"run": run_id, "lease": 60}),
+    )
+    .await
+    .unwrap();
+    let claim: AgentClaim = serde_json::from_value(claim).unwrap();
+    assert!(claim.claim.is_none());
+    assert_migrated_checkpoint(
+        &env,
+        profile.id,
+        &run_id,
+        &sha,
+        &digest,
+        &["未取证听力复合题"],
+    );
+}
+
+#[tokio::test]
+async fn legacy_checkpoint_migrates_when_claim_skips_listening_auto_disabled() {
+    let env = Env::new("legacy-listening-blocked");
+    let profile = env.create_profile("13800002092", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_audio_html()).await;
+    let (sha, digest) = install_legacy_checkpoint(&env, profile.id, &run_id);
+    assert!(env.scan_db_for("听音选择"));
+
+    let claim = invoke(
+        &env,
+        profile.id,
+        "study.claim",
+        json!({"run": run_id, "lease": 60}),
+    )
+    .await
+    .unwrap();
+    let claim: AgentClaim = serde_json::from_value(claim).unwrap();
+    assert!(claim.claim.is_none());
+    assert_migrated_checkpoint(
+        &env,
+        profile.id,
+        &run_id,
+        &sha,
+        &digest,
+        &["听音选择", "alpha", "beta"],
+    );
+}
+
+#[tokio::test]
+async fn legacy_checkpoint_migrates_when_reconcile_has_no_verdict() {
+    let env = Env::new("legacy-reconcile-indeterminate");
+    let profile = env.create_profile("13800002093", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_choice_html()).await;
+    env.push_ok(&quiz_choice_html());
+    env.push_ok(r#"{"status":3}"#);
+    env.push_ok("oops not json");
+    let out = invoke(
+        &env,
+        profile.id,
+        "study.answer",
+        json!({"run": run_id, "answers": choice_answers()}),
+    )
+    .await
+    .unwrap();
+    let failed: JobStatus = serde_json::from_value(out).unwrap();
+    assert_eq!(failed.state, ContractRunState::Failed);
+    let (sha, digest) = install_legacy_checkpoint(&env, profile.id, &run_id);
+    assert!(env.scan_db_for("测试题干"));
+
+    env.push_ok(&cards_html(
+        r#"{"jobid":"5001","property":{"module":"work"}}"#,
+    ));
+    let mut ctx = env.context(1_760_000_010);
+    let still = resume_study_run(&mut ctx, profile.id, &run_id)
+        .await
+        .unwrap();
+    assert_eq!(still.state, ContractRunState::Failed);
+    let events = env
+        .open_store()
+        .events_after(profile.id, 0, Some(&run_id), 50)
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events.last().unwrap().event_type, "run.failed");
+    let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+    let state: String = conn
+        .query_row("SELECT state FROM write_intents", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(state, "unknown");
+    assert_migrated_checkpoint(
+        &env,
+        profile.id,
+        &run_id,
+        &sha,
+        &digest,
+        &["测试题干", "甲"],
+    );
+}
+
+#[tokio::test]
+async fn legacy_checkpoint_migrates_when_claim_reports_exhausted_first_time() {
+    let mut config = Config::default();
+    config.agent.max_attempts = 1;
+    let env = Env::with_config("legacy-exhausted-first", config);
+    let profile = env.create_profile("13800002094", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_choice_html()).await;
+    let claim = invoke(
+        &env,
+        profile.id,
+        "study.claim",
+        json!({"run": run_id, "lease": 60}),
+    )
+    .await
+    .unwrap();
+    let claim: AgentClaim = serde_json::from_value(claim).unwrap();
+    let claim = claim.claim.unwrap();
+    invoke(
+        &env,
+        profile.id,
+        "study.claim",
+        json!({"run": run_id, "release": claim.claim_token}),
+    )
+    .await
+    .unwrap();
+
+    let (sha, digest) = install_legacy_checkpoint(&env, profile.id, &run_id);
+    assert!(env.scan_db_for("测试题干"));
+    let before = env.open_store().run(&run_id).unwrap().unwrap();
+    assert_eq!(before.state, RunState::Waiting);
+    assert_eq!(before.waiting_reason, Some(WaitingReason::Answer));
+    let events_before = env
+        .open_store()
+        .events_after(profile.id, 0, Some(&run_id), 50)
+        .unwrap()
+        .len();
+
+    let exhausted = invoke(&env, profile.id, "study.claim", json!({"run": run_id}))
+        .await
+        .unwrap();
+    let exhausted: AgentClaim = serde_json::from_value(exhausted).unwrap();
+    assert!(exhausted.claim.is_none());
+
+    let after = env.open_store().run(&run_id).unwrap().unwrap();
+    assert_eq!(after.state, before.state);
+    assert_eq!(after.waiting_reason, before.waiting_reason);
+    assert_eq!(after.lease_owner, None);
+    assert_eq!(after.lease_until, None);
+    let state = StudyState::decode(&after.checkpoint).unwrap();
+    let quiz = state.quiz.unwrap();
+    assert!(quiz.exhausted_notified);
+    assert_eq!(quiz.auto_attempts, 1);
+    assert_eq!(quiz.auto_attempts_limit, Some(1));
+    let events = env
+        .open_store()
+        .events_after(profile.id, 0, Some(&run_id), 50)
+        .unwrap();
+    assert_eq!(events.len(), events_before + 1);
+    assert_eq!(events.last().unwrap().event_type, "study.claim_exhausted");
+    let payload: Value = serde_json::from_str(&events.last().unwrap().payload).unwrap();
+    assert_eq!(payload["attempts"], 1);
+    assert_eq!(payload["limit"], 1);
+    assert_migrated_checkpoint(
+        &env,
+        profile.id,
+        &run_id,
+        &sha,
+        &digest,
+        &["测试题干", "甲"],
+    );
+
+    let again = invoke(&env, profile.id, "study.claim", json!({"run": run_id}))
+        .await
+        .unwrap();
+    let again: AgentClaim = serde_json::from_value(again).unwrap();
+    assert!(again.claim.is_none());
+    let events_again = env
+        .open_store()
+        .events_after(profile.id, 0, Some(&run_id), 50)
+        .unwrap();
+    assert_eq!(events_again.len(), events_before + 1);
+    assert_eq!(
+        events_again
+            .iter()
+            .filter(|event| event.event_type == "study.claim_exhausted")
+            .count(),
+        1
+    );
+    let pending = invoke(&env, profile.id, "study.pending", json!({}))
+        .await
+        .unwrap();
+    let pending: StudyPending = serde_json::from_value(pending).unwrap();
+    assert_eq!(
+        pending.runs[0].blocked_reason,
+        Some(BlockedReason::Exhausted)
+    );
+}
+
+#[tokio::test]
+async fn legacy_checkpoint_migrates_when_exhausted_already_notified() {
+    let mut config = Config::default();
+    config.agent.max_attempts = 1;
+    let env = Env::with_config("legacy-exhausted-notified", config);
+    let profile = env.create_profile("13800002095", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_choice_html()).await;
+    let claim = invoke(
+        &env,
+        profile.id,
+        "study.claim",
+        json!({"run": run_id, "lease": 60}),
+    )
+    .await
+    .unwrap();
+    let claim: AgentClaim = serde_json::from_value(claim).unwrap();
+    let claim = claim.claim.unwrap();
+    invoke(
+        &env,
+        profile.id,
+        "study.claim",
+        json!({"run": run_id, "release": claim.claim_token}),
+    )
+    .await
+    .unwrap();
+    let notified = invoke(&env, profile.id, "study.claim", json!({"run": run_id}))
+        .await
+        .unwrap();
+    let notified: AgentClaim = serde_json::from_value(notified).unwrap();
+    assert!(notified.claim.is_none());
+
+    let (sha, digest) = install_legacy_checkpoint(&env, profile.id, &run_id);
+    assert!(env.scan_db_for("测试题干"));
+    let before = env.open_store().run(&run_id).unwrap().unwrap();
+    assert_eq!(before.state, RunState::Waiting);
+    assert_eq!(before.waiting_reason, Some(WaitingReason::Answer));
+    let events_before = env
+        .open_store()
+        .events_after(profile.id, 0, Some(&run_id), 50)
+        .unwrap();
+    assert_eq!(
+        events_before
+            .iter()
+            .filter(|event| event.event_type == "study.claim_exhausted")
+            .count(),
+        1
+    );
+
+    let again = invoke(&env, profile.id, "study.claim", json!({"run": run_id}))
+        .await
+        .unwrap();
+    let again: AgentClaim = serde_json::from_value(again).unwrap();
+    assert!(again.claim.is_none());
+    assert_eq!(again.events_cursor, notified.events_cursor);
+
+    let after = env.open_store().run(&run_id).unwrap().unwrap();
+    assert_eq!(after.state, before.state);
+    assert_eq!(after.waiting_reason, before.waiting_reason);
+    assert_eq!(after.lease_owner, None);
+    assert_eq!(after.lease_until, None);
+    let state = StudyState::decode(&after.checkpoint).unwrap();
+    let quiz = state.quiz.unwrap();
+    assert!(quiz.exhausted_notified);
+    assert_eq!(quiz.auto_attempts, 1);
+    assert_eq!(quiz.auto_attempts_limit, Some(1));
+    let events_after = env
+        .open_store()
+        .events_after(profile.id, 0, Some(&run_id), 50)
+        .unwrap();
+    assert_eq!(events_after.len(), events_before.len());
+    assert_migrated_checkpoint(
+        &env,
+        profile.id,
+        &run_id,
+        &sha,
+        &digest,
+        &["测试题干", "甲"],
+    );
+    let pending = invoke(&env, profile.id, "study.pending", json!({}))
+        .await
+        .unwrap();
+    let pending: StudyPending = serde_json::from_value(pending).unwrap();
+    assert_eq!(
+        pending.runs[0].blocked_reason,
+        Some(BlockedReason::Exhausted)
+    );
+}
+
+#[tokio::test]
+async fn legacy_checkpoint_migrates_when_claim_sees_valid_lease() {
+    let env = Env::new("legacy-valid-lease");
+    let profile = env.create_profile("13800002098", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_choice_html()).await;
+    let claim = invoke(
+        &env,
+        profile.id,
+        "study.claim",
+        json!({"run": run_id, "lease": 60}),
+    )
+    .await
+    .unwrap();
+    let claim: AgentClaim = serde_json::from_value(claim).unwrap();
+    assert!(claim.claim.is_some());
+
+    let (sha, digest) = install_legacy_checkpoint(&env, profile.id, &run_id);
+    assert!(env.scan_db_for("测试题干"));
+    let before = env.open_store().run(&run_id).unwrap().unwrap();
+    assert!(before.lease_owner.is_some());
+    assert!(before
+        .lease_until
+        .is_some_and(|until| until > 1_760_000_000));
+
+    let again = invoke(&env, profile.id, "study.claim", json!({"run": run_id}))
+        .await
+        .unwrap();
+    let again: AgentClaim = serde_json::from_value(again).unwrap();
+    assert!(again.claim.is_none());
+
+    let after = env.open_store().run(&run_id).unwrap().unwrap();
+    assert_eq!(after.state, before.state);
+    assert_eq!(after.waiting_reason, before.waiting_reason);
+    assert_eq!(after.lease_owner, before.lease_owner);
+    assert_eq!(after.lease_until, before.lease_until);
+    assert_migrated_checkpoint(
+        &env,
+        profile.id,
+        &run_id,
+        &sha,
+        &digest,
+        &["测试题干", "甲"],
+    );
+}
+
+#[tokio::test]
+async fn claim_rejects_corrupt_cas_blob_without_rewriting_checkpoint() {
+    let env = Env::new("claim-cas-corrupt");
+    let profile = env.create_profile("13800002096", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_choice_html()).await;
+    let before = env.open_store().run(&run_id).unwrap().unwrap();
+    let checkpoint: Value = serde_json::from_str(&before.checkpoint).unwrap();
+    let sha = checkpoint["quiz"]["question_set_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let blob = Cas::new(TempRoot::new())
+        .verify(Some(profile.id), &sha)
+        .unwrap();
+    std::fs::write(&blob.path, b"corrupted question set").unwrap();
+    let events_before = env
+        .open_store()
+        .events_after(profile.id, 0, Some(&run_id), 50)
+        .unwrap()
+        .len();
+
+    let err = invoke(&env, profile.id, "study.claim", json!({"run": run_id}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::BlobCorrupt);
+    let after = env.open_store().run(&run_id).unwrap().unwrap();
+    assert_eq!(after.checkpoint, before.checkpoint);
+    assert_eq!(after.state, before.state);
+    assert_eq!(after.waiting_reason, before.waiting_reason);
+    assert_eq!(after.lease_owner, None);
+    assert_eq!(
+        env.open_store()
+            .events_after(profile.id, 0, Some(&run_id), 50)
+            .unwrap()
+            .len(),
+        events_before
+    );
+}
+
+#[tokio::test]
+async fn claim_rejects_digest_mismatch_without_rewriting_checkpoint() {
+    let env = Env::new("claim-digest-mismatch");
+    let profile = env.create_profile("13800002097", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_choice_html()).await;
+    let tampered = {
+        let run = env.open_store().run(&run_id).unwrap().unwrap();
+        let mut checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+        checkpoint["quiz"]["question_set_digest"] = Value::String("0".repeat(64));
+        serde_json::to_string(&checkpoint).unwrap()
+    };
+    {
+        let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+        conn.execute(
+            "UPDATE runs SET checkpoint=?1 WHERE id=?2",
+            rusqlite::params![tampered, run_id],
+        )
+        .unwrap();
+    }
+    let events_before = env
+        .open_store()
+        .events_after(profile.id, 0, Some(&run_id), 50)
+        .unwrap()
+        .len();
+
+    let err = invoke(&env, profile.id, "study.claim", json!({"run": run_id}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::BlobCorrupt);
+    let after = env.open_store().run(&run_id).unwrap().unwrap();
+    assert_eq!(after.checkpoint, tampered);
+    assert_eq!(after.state, RunState::Waiting);
+    assert_eq!(after.waiting_reason, Some(WaitingReason::Answer));
+    assert_eq!(after.lease_owner, None);
+    assert_eq!(
+        env.open_store()
+            .events_after(profile.id, 0, Some(&run_id), 50)
+            .unwrap()
+            .len(),
+        events_before
+    );
 }
 
 #[tokio::test]
@@ -2658,7 +3242,9 @@ async fn answer_success_writes_intent_never_persists_answers_and_done_only_when_
     let run = store.run(&run_id).unwrap().unwrap();
     assert_eq!(run.state, RunState::Done);
     assert!(!run.checkpoint.contains(secret));
+    assert!(!run.checkpoint.contains("请简述本章要点"));
     assert!(!env.scan_db_for(secret), "答案字节不得落库");
+    assert!(!env.scan_db_for("请简述本章要点"), "题干不得落库");
     let events = store
         .events_after(profile.id, 0, Some(&run_id), 50)
         .unwrap();
@@ -2909,6 +3495,16 @@ async fn captcha_and_unknown_submit_outcomes_never_replay_old_write() {
         .filter(|call| call.url.contains("addStudentWorkNewWeb"))
         .count();
     assert_eq!(post_count, post_count_after);
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM captchas"),
+        0,
+        "提交已发出后的 captcha 不建新 challenge"
+    );
+    assert_eq!(
+        env.replay.calls().iter().filter(|call| call.binary).count(),
+        0,
+        "提交后 9010 不回头取图重放"
+    );
 
     // 提交前校验要验证码 → waiting(captcha)，intent=failed，从未 POST。
     let env2 = Env::new("quiz-validate-captcha");
@@ -3594,4 +4190,1044 @@ async fn study_pause_commit_notifies_global_event_notify() {
         .await
         .expect("通知应在 100 ms 内到达")
         .expect("通知通道应保持打开");
+}
+
+// ---- 通用返爬（antispider / 9010）challenge 闭环 ----
+
+fn antispider_png() -> Vec<u8> {
+    let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    bytes.extend_from_slice(b"\x00\x00\x00\rIHDRantispider-test-body");
+    bytes
+}
+
+fn captcha_answer_args(id: &str, answer: &str) -> Value {
+    json!({
+        "id": id,
+        "input": {
+            "schema_version": SolverAnswerVersion::AS_STR,
+            "challenge_id": id,
+            "answer": answer,
+        }
+    })
+}
+
+#[tokio::test]
+async fn antispider_platform_image_and_verify_fail_closed_with_same_profile_cookies() {
+    let env = Env::new("antispider-platform");
+    let profile = env.create_profile("13800002090", 1_760_000_000);
+    let mut store = env.open_store();
+    let platform = env.services.platform.clone();
+    let temp = TempRoot::new();
+    let path = temp
+        .staging_path(profile.id, "antispider-test.png")
+        .unwrap();
+    let png = antispider_png();
+
+    // 取图成功 + 主 endpoint POST 302 → Accepted。
+    env.push_binary(png.clone(), None);
+    env.push(env.status(302, ""));
+    let bytes = platform
+        .antispider_captcha_image(&mut store, profile.id, &path)
+        .await
+        .unwrap();
+    assert_eq!(bytes, png);
+    let decision = platform
+        .antispider_verify(&mut store, profile.id, "ab12")
+        .await
+        .unwrap();
+    assert_eq!(decision, VerifyDecision::Accepted);
+
+    let calls = env.replay.calls();
+    let image_call = calls.iter().find(|call| call.binary).unwrap();
+    assert_eq!(image_call.profile_id, profile.id);
+    assert!(image_call
+        .url
+        .starts_with("https://mooc1.chaoxing.com/processVerifyPng.ac?t="));
+    assert_eq!(
+        image_call.referer.as_deref(),
+        Some("https://mooc1.chaoxing.com/")
+    );
+    assert!(image_call
+        .cookies
+        .contains(&("_uid".to_string(), "uid-study".to_string())));
+    assert!(image_call
+        .cookies
+        .contains(&("uf".to_string(), "token-study".to_string())));
+
+    let verify_call = calls
+        .iter()
+        .find(|call| call.url.contains("processVerify.ac"))
+        .unwrap();
+    assert_eq!(verify_call.profile_id, profile.id);
+    assert_eq!(verify_call.method, Method::Post);
+    assert_eq!(
+        verify_call.url,
+        "https://mooc1-api.chaoxing.com/html/processVerify.ac"
+    );
+    assert_eq!(
+        verify_call.form,
+        vec![
+            ("app".to_string(), "0".to_string()),
+            ("ucode".to_string(), "ab12".to_string())
+        ]
+    );
+    assert!(verify_call.query.is_empty());
+    assert_eq!(
+        verify_call.referer.as_deref(),
+        Some("https://mooc1.chaoxing.com/")
+    );
+    assert!(verify_call
+        .cookies
+        .contains(&("_uid".to_string(), "uid-study".to_string())));
+
+    // 202 → Rejected。
+    env.push(env.status(202, ""));
+    let decision = platform
+        .antispider_verify(&mut store, profile.id, "cd34")
+        .await
+        .unwrap();
+    assert_eq!(decision, VerifyDecision::Rejected);
+
+    // 非 302/202 → Err(Captcha)，绝不视为通过，也不回退重发同一 ucode。
+    env.push(env.status(200, "ok"));
+    let err = platform
+        .antispider_verify(&mut store, profile.id, "ef56")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::Captcha);
+    assert_eq!(
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.contains("processVerify.ac"))
+            .count(),
+        3
+    );
+
+    // 主 500 + 备 GET 302 → Accepted（有限回退，GET 带 query）。
+    env.push(env.status(500, "busy"));
+    env.push(env.status(302, ""));
+    let decision = platform
+        .antispider_verify(&mut store, profile.id, "gh78")
+        .await
+        .unwrap();
+    assert_eq!(decision, VerifyDecision::Accepted);
+    let calls = env.replay.calls();
+    let fallback = calls.last().unwrap();
+    assert_eq!(fallback.method, Method::Get);
+    assert_eq!(
+        fallback.url,
+        "https://mooc1.chaoxing.com/html/processVerify.ac"
+    );
+    assert_eq!(
+        fallback.query,
+        vec![
+            ("ucode".to_string(), "gh78".to_string()),
+            ("app".to_string(), "0".to_string())
+        ]
+    );
+    assert!(fallback.form.is_empty());
+    assert!(fallback
+        .cookies
+        .contains(&("uf".to_string(), "token-study".to_string())));
+
+    // 401 → Auth，且不再尝试备用端点。
+    let before = env.replay.call_count();
+    env.push(env.status(401, "login"));
+    let err = platform
+        .antispider_verify(&mut store, profile.id, "ij90")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::Auth);
+    assert_eq!(env.replay.call_count(), before + 1);
+
+    // 图片 200 但非 PNG → Err(Captcha)，不返回空 bytes。
+    env.push(env.status(200, "<html>not png</html>"));
+    let err = platform
+        .antispider_captcha_image(&mut store, profile.id, &path)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::Captcha);
+
+    // 图片 302 → Err(Captcha)，不跟随 location。
+    env.push(ReplayReply::Response(Response {
+        status: 302,
+        location: Some("https://evil.example/redirect".to_string()),
+        body: String::new(),
+        set_cookies: Vec::new(),
+    }));
+    let before = env.replay.call_count();
+    let err = platform
+        .antispider_captcha_image(&mut store, profile.id, &path)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::Captcha);
+    assert_eq!(env.replay.call_count(), before + 1);
+    assert!(env
+        .replay
+        .calls()
+        .iter()
+        .all(|call| !call.url.contains("evil.example")));
+
+    // 图片超限 → Err(Captcha)。
+    env.push(ReplayReply::Binary(BinaryResponse {
+        status: 200,
+        location: None,
+        content_disposition: None,
+        bytes: xxt::proto::endpoints::ANTISPIDER_IMAGE_MAX_BYTES + 1,
+    }));
+    let err = platform
+        .antispider_captcha_image(&mut store, profile.id, &path)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::Captcha);
+
+    // 图片空文件 → Err(Captcha)。
+    env.push(ReplayReply::Binary(BinaryResponse {
+        status: 200,
+        location: None,
+        content_disposition: None,
+        bytes: 0,
+    }));
+    let err = platform
+        .antispider_captcha_image(&mut store, profile.id, &path)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::Captcha);
+
+    // 主 host 500 + 备用 host 200 PNG → 成功。
+    env.push(env.status(500, "busy"));
+    env.push_binary(png.clone(), None);
+    let bytes = platform
+        .antispider_captcha_image(&mut store, profile.id, &path)
+        .await
+        .unwrap();
+    assert_eq!(bytes, png);
+
+    // 脚本耗尽（传输失败）→ Err(Transport)，绝不返回空 bytes。
+    let err = platform
+        .antispider_captcha_image(&mut store, profile.id, &path)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::Transport);
+}
+
+#[tokio::test]
+async fn antispider_verify_redirects_classified_and_transport_error_never_retries_backup() {
+    let env = Env::new("antispider-verify-classify");
+    let profile = env.create_profile("13800002095", 1_760_000_000);
+    let mut store = env.open_store();
+    let platform = env.services.platform.clone();
+
+    // 302 正文是登录页 → Auth，不试备用端点。
+    let before = env.replay.call_count();
+    env.push(ReplayReply::Response(Response {
+        status: 302,
+        location: None,
+        body: "<!doctype html><title>用户登录</title>".to_string(),
+        set_cookies: Vec::new(),
+    }));
+    let err = platform
+        .antispider_verify(&mut store, profile.id, "body-login")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::Auth);
+    assert_eq!(env.replay.call_count(), before + 1);
+
+    // 302 跳回验证码页 → Captcha，不视为通过，不试备用端点。
+    let before = env.replay.call_count();
+    env.push(ReplayReply::Response(Response {
+        status: 302,
+        location: Some("https://mooc1.chaoxing.com/mooc-ans/antispider".to_string()),
+        body: String::new(),
+        set_cookies: Vec::new(),
+    }));
+    let err = platform
+        .antispider_verify(&mut store, profile.id, "to-antispider")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::Captcha);
+    assert_eq!(env.replay.call_count(), before + 1);
+
+    // 主端点传输错误可能发生在请求送达之后：直接返回错误，备用端点请求计数为 0。
+    let before = env.replay.call_count();
+    env.push(ReplayReply::Error(ProtoError::Transport(
+        "请求超时".to_string(),
+    )));
+    let err = platform
+        .antispider_verify(&mut store, profile.id, "transport-timeout")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::Transport);
+    assert_eq!(env.replay.call_count(), before + 1);
+
+    // 主端点缺失（405，可确认未发送）→ 允许回退到备用 GET 端点。
+    let before = env.replay.call_count();
+    env.push(env.status(405, "method not allowed"));
+    env.push(env.status(302, ""));
+    let decision = platform
+        .antispider_verify(&mut store, profile.id, "fallback-405")
+        .await
+        .unwrap();
+    assert_eq!(decision, VerifyDecision::Accepted);
+    assert_eq!(env.replay.call_count(), before + 2);
+    let calls = env.replay.calls();
+    let backup = calls.last().unwrap();
+    assert_eq!(backup.method, Method::Get);
+    assert_eq!(
+        backup.url,
+        "https://mooc1.chaoxing.com/html/processVerify.ac"
+    );
+}
+
+#[tokio::test]
+async fn media_9010_creates_bound_challenge_and_resumes_after_captcha_answer() {
+    let env = Env::new("media-antispider-flow");
+    let profile = env.create_profile("13800002091", 1_760_000_000);
+    push_course_and_chapter(&env);
+    env.push_ok(&cards_html(&video_card(VIDEO_OBJECT, VIDEO_JOB, 60)));
+    env.push_ok(&media_status_json(60));
+    env.push_ok("<html><body>错误码 9010 请完成验证码</body></html>");
+    let png = antispider_png();
+    env.push_binary(png.clone(), None);
+
+    let out = invoke(
+        &env,
+        profile.id,
+        "study.start",
+        json!({"course": "数据结构"}),
+    )
+    .await
+    .unwrap();
+    let status: JobStatus = serde_json::from_value(out).unwrap();
+    assert_eq!(status.state, ContractRunState::Waiting);
+    assert_eq!(status.waiting_reason, Some(PauseKind::Captcha));
+    let run_id = status.run_id.clone();
+
+    // run 置 waiting(captcha)、租约释放、checkpoint 仍 pending。
+    let run = env.open_store().run(&run_id).unwrap().unwrap();
+    assert_eq!(run.state, RunState::Waiting);
+    assert_eq!(run.lease_owner, None);
+    assert_eq!(run.lease_until, None);
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert_eq!(checkpoint["task_points"][0]["status"], "pending");
+
+    // 唯一开放 challenge + challenge.pending 事件。
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 1);
+    let events = env
+        .open_store()
+        .events_after(profile.id, 0, Some(&run_id), 50)
+        .unwrap();
+    let waiting_index = events
+        .iter()
+        .position(|event| event.event_type == "run.waiting")
+        .expect("应写 run.waiting");
+    let pending_index = events
+        .iter()
+        .position(|event| event.event_type == "challenge.pending")
+        .expect("应写 challenge.pending");
+    assert!(pending_index > waiting_index);
+    let pending_payload: Value = serde_json::from_str(&events[pending_index].payload).unwrap();
+    assert_eq!(pending_payload["purpose"], "platform");
+    assert_eq!(pending_payload["kind"], "image");
+
+    // captcha.pending 交付资产引用；不含 URL / cookie / 用户标识。
+    let pending = invoke(&env, profile.id, "captcha.pending", json!({"run": run_id}))
+        .await
+        .unwrap();
+    let challenges = pending["challenges"].as_array().unwrap();
+    assert_eq!(challenges.len(), 1);
+    let challenge = &challenges[0];
+    let challenge_id = challenge["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        pending_payload["challenge_id"].as_str().unwrap(),
+        challenge_id
+    );
+    assert_eq!(challenge["purpose"], "platform");
+    assert_eq!(challenge["kind"], "image");
+    assert!(challenge["scope"]
+        .as_str()
+        .unwrap()
+        .starts_with("study.antispider:"));
+    let asset = &challenge["payload"]["assets"][0];
+    let sha256 = sha256_hex(&png);
+    assert_eq!(asset["sha256"], sha256);
+    assert_eq!(asset["mime"], "image/png");
+    assert_eq!(asset["bytes"], png.len() as u64);
+    assert_eq!(asset["role"], "image");
+    assert!(!challenge["payload"]["context"].is_object());
+    let serialized = serde_json::to_string(&pending).unwrap();
+    assert!(!serialized.contains("http"));
+    assert!(!serialized.contains("uid-study"));
+    assert!(!serialized.contains("token-study"));
+
+    // CAS 里可读回原始 PNG。
+    let cas = Cas::new(TempRoot::new());
+    let (blob, mut file) = cas.open(Some(profile.id), &sha256).unwrap();
+    let mut stored = Vec::new();
+    file.read_to_end(&mut stored).unwrap();
+    assert_eq!(stored, png);
+    assert_eq!(blob.mime, "image/png");
+
+    // 取图请求用同一 profile cookie + 合法 Referer。
+    let image_call = env
+        .replay
+        .calls()
+        .into_iter()
+        .find(|call| call.binary)
+        .unwrap();
+    assert_eq!(image_call.profile_id, profile.id);
+    assert_eq!(
+        image_call.referer.as_deref(),
+        Some("https://mooc1.chaoxing.com/")
+    );
+    assert!(image_call
+        .cookies
+        .contains(&("_uid".to_string(), "uid-study".to_string())));
+
+    // 错答 202：attempts+1，保持 pending，run 仍不可 resume，不消耗 run。
+    env.push(env.status(202, ""));
+    let wrong = invoke_at(
+        &env,
+        Some(profile.id),
+        "captcha.answer",
+        captcha_answer_args(&challenge_id, "W3X8"),
+        1_760_000_001,
+    )
+    .await
+    .unwrap();
+    assert_eq!(wrong["state"], "pending");
+    assert_eq!(wrong["attempts"], 1);
+    // 验证响应异常（200 非 302/202）→ Err(Captcha)，租约释放（不把传输/协议异常计作错答），
+    // 不回退重发同一 ucode，不消耗 run。
+    env.push(env.status(200, "html"));
+    let err = invoke_at(
+        &env,
+        Some(profile.id),
+        "captcha.answer",
+        captcha_answer_args(&challenge_id, "W3X8"),
+        1_760_000_002,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::Captcha);
+    let row = env.open_store().captcha(&challenge_id).unwrap().unwrap();
+    assert_eq!(row.state, xxt::kernel::store::CaptchaState::Pending);
+    assert_eq!(row.attempts, 1);
+    assert_eq!(row.solver, "");
+    assert_eq!(row.lease_until, None);
+    assert_eq!(
+        env.open_store().run(&run_id).unwrap().unwrap().state,
+        RunState::Waiting
+    );
+    let conflict = invoke_at(
+        &env,
+        Some(profile.id),
+        "run.resume",
+        json!({"run": run_id}),
+        1_760_000_003,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(conflict.code(), xxt_core::contract::v2::ErrorCode::Conflict);
+    assert_eq!(
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.contains("multimedia/log"))
+            .count(),
+        1
+    );
+
+    // 302 跳登录页：映射 Auth，不消耗 challenge、不增加 attempts，不回退备用端点。
+    let before_login = env.replay.call_count();
+    env.push(ReplayReply::Response(Response {
+        status: 302,
+        location: Some("https://passport2.chaoxing.com/login?fid=&refer=".to_string()),
+        body: String::new(),
+        set_cookies: Vec::new(),
+    }));
+    let login_err = invoke_at(
+        &env,
+        Some(profile.id),
+        "captcha.answer",
+        captcha_answer_args(&challenge_id, "L0G1N"),
+        1_760_000_003,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(login_err.code(), xxt_core::contract::v2::ErrorCode::Auth);
+    assert_eq!(env.replay.call_count(), before_login + 1);
+    let row = env.open_store().captcha(&challenge_id).unwrap().unwrap();
+    assert_eq!(row.state, xxt::kernel::store::CaptchaState::Pending);
+    assert_eq!(row.attempts, 1);
+    assert_eq!(row.solver, "");
+    assert_eq!(row.lease_until, None);
+
+    // 对答 302：一次性消费，不跟随 Location。
+    env.push(ReplayReply::Response(Response {
+        status: 302,
+        location: Some("https://mooc1.chaoxing.com/after-verify".to_string()),
+        body: String::new(),
+        set_cookies: Vec::new(),
+    }));
+    let accepted = invoke_at(
+        &env,
+        Some(profile.id),
+        "captcha.answer",
+        captcha_answer_args(&challenge_id, "Z9Q7"),
+        1_760_000_004,
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepted["state"], "consumed");
+    assert_eq!(
+        accepted["next"]["command"],
+        json!(["run", "resume", run_id])
+    );
+    let verify_calls: Vec<_> = env
+        .replay
+        .calls()
+        .into_iter()
+        .filter(|call| call.url.contains("processVerify.ac"))
+        .collect();
+    assert_eq!(verify_calls.len(), 4);
+    for call in &verify_calls {
+        assert_eq!(call.profile_id, profile.id);
+        assert_eq!(call.referer.as_deref(), Some("https://mooc1.chaoxing.com/"));
+        assert!(call
+            .cookies
+            .contains(&("_uid".to_string(), "uid-study".to_string())));
+    }
+    // 错答、异常尝试、跳登录页与对答都只打主 POST（不回退重发同一 ucode）。
+    for call in &verify_calls {
+        assert_eq!(call.method, Method::Post);
+        assert_eq!(
+            call.url,
+            "https://mooc1-api.chaoxing.com/html/processVerify.ac"
+        );
+    }
+    assert_eq!(
+        verify_calls[3].form,
+        vec![
+            ("app".to_string(), "0".to_string()),
+            ("ucode".to_string(), "Z9Q7".to_string())
+        ]
+    );
+    assert!(env
+        .replay
+        .calls()
+        .iter()
+        .all(|call| !call.url.contains("after-verify")));
+
+    // 已消费 challenge 不能再次认领/提交。
+    let again = invoke_at(
+        &env,
+        Some(profile.id),
+        "captcha.answer",
+        captcha_answer_args(&challenge_id, "Z9Q7"),
+        1_760_000_005,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(again.code(), xxt_core::contract::v2::ErrorCode::Conflict);
+
+    // resume 重新规划并继续：只新发一次 media report，不重放旧的 9010 失败历史。
+    env.push_ok(&media_status_json(60));
+    env.push_ok(r#"{"isPassed":true,"playTime":60,"duration":60}"#);
+    let resumed = invoke_at(
+        &env,
+        Some(profile.id),
+        "run.resume",
+        json!({"run": run_id}),
+        1_760_000_006,
+    )
+    .await
+    .unwrap();
+    let resumed: JobStatus = serde_json::from_value(resumed).unwrap();
+    assert_eq!(resumed.state, ContractRunState::Done);
+    assert_eq!(resumed.result.as_ref().unwrap()["passed"], 1);
+    assert_eq!(
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.contains("multimedia/log"))
+            .count(),
+        2
+    );
+
+    // 答案不进入数据库、事件或 checkpoint。
+    assert!(!env.scan_db_for("Z9Q7"));
+    assert!(!env.scan_db_for("W3X8"));
+}
+
+#[tokio::test]
+async fn duplicate_worker_never_duplicates_bound_open_challenge() {
+    let env = Env::new("antispider-duplicate");
+    let profile = env.create_profile("13800002092", 1_760_000_000);
+    push_course_and_chapter(&env);
+    env.push_ok(&cards_html(&video_card(VIDEO_OBJECT, VIDEO_JOB, 60)));
+    env.push_ok(&media_status_json(60));
+    env.push_ok("<html><body>9010 请完成验证码</body></html>");
+    env.push_binary(antispider_png(), None);
+    let out = invoke(
+        &env,
+        profile.id,
+        "study.start",
+        json!({"course": "数据结构"}),
+    )
+    .await
+    .unwrap();
+    let status: JobStatus = serde_json::from_value(out).unwrap();
+    let run_id = status.run_id.clone();
+    assert_eq!(status.waiting_reason, Some(PauseKind::Captcha));
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 1);
+
+    let sleeper = Arc::new(RecordingSleeper::new());
+    let mut ctx = env.context(1_760_000_002);
+    let again = run_study_with(
+        &mut ctx,
+        profile.id,
+        &run_id,
+        "duplicate-worker",
+        &wait_options(sleeper, Some(1)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again.state, ContractRunState::Waiting);
+    assert_eq!(again.waiting_reason, Some(PauseKind::Captcha));
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 1);
+    assert_eq!(
+        env.replay.calls().iter().filter(|call| call.binary).count(),
+        1
+    );
+    assert_eq!(
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.contains("multimedia/log"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_workers_create_exactly_one_bound_open_challenge() {
+    let env = Arc::new(Env::new("antispider-concurrent"));
+    let profile = env.create_profile("13800002098", 1_760_000_000);
+    let run_id =
+        start_detached_cards(&env, profile.id, &video_card(VIDEO_OBJECT, VIDEO_JOB, 60)).await;
+    env.push_ok(&media_status_json(60));
+    env.push_ok("<html><body>9010 请完成验证码</body></html>");
+    env.push_binary(antispider_png(), None);
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    for owner in ["race-worker-a", "race-worker-b"] {
+        let env = Arc::clone(&env);
+        let barrier = Arc::clone(&barrier);
+        let sender = sender.clone();
+        let run_id = run_id.clone();
+        std::thread::spawn(move || {
+            barrier.wait();
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let result = runtime.block_on(async {
+                let mut ctx = env.context(1_760_000_000);
+                run_study_with(
+                    &mut ctx,
+                    profile.id,
+                    &run_id,
+                    owner,
+                    &StudyOptions::default(),
+                )
+                .await
+            });
+            let _ = sender.send((owner, result));
+        });
+    }
+
+    let mut completed = 0;
+    for _ in 0..2 {
+        let (owner, result) = receiver
+            .recv_timeout(Duration::from_secs(30))
+            .expect("并发 worker 不应死锁");
+        match result {
+            Ok(status) => {
+                completed += 1;
+                assert_eq!(status.state, ContractRunState::Waiting, "{owner}");
+                assert_eq!(status.waiting_reason, Some(PauseKind::Captcha), "{owner}");
+            }
+            Err(err) => {
+                assert_eq!(
+                    err.code(),
+                    xxt_core::contract::v2::ErrorCode::RunBusy,
+                    "{owner}: 只允许抢租约失败"
+                );
+            }
+        }
+    }
+    assert!(completed >= 1, "至少一个 worker 应完成暂停");
+
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 1);
+    let events = env
+        .open_store()
+        .events_after(profile.id, 0, Some(&run_id), 100)
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "challenge.pending")
+            .count(),
+        1,
+        "challenge.pending 不得重复"
+    );
+    assert_eq!(
+        env.replay.calls().iter().filter(|call| call.binary).count(),
+        1,
+        "验证码图片只应取一次"
+    );
+    assert_eq!(
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.contains("multimedia/log"))
+            .count(),
+        1,
+        "上报探针不应被两个 worker 重复发出"
+    );
+    let run = env.open_store().run(&run_id).unwrap().unwrap();
+    assert_eq!(run.state, RunState::Waiting);
+    assert_eq!(run.lease_owner, None);
+    assert_eq!(run.lease_until, None);
+}
+
+#[tokio::test]
+async fn antispider_image_fetch_failure_creates_no_challenge_and_never_passes() {
+    for (tag, reply) in [
+        ("non-png", ok("<html>not png</html>")),
+        (
+            "redirect",
+            ReplayReply::Response(Response {
+                status: 302,
+                location: Some("https://mooc1.chaoxing.com/redirected".to_string()),
+                body: String::new(),
+                set_cookies: Vec::new(),
+            }),
+        ),
+        (
+            "oversized",
+            ReplayReply::Binary(BinaryResponse {
+                status: 200,
+                location: None,
+                content_disposition: None,
+                bytes: xxt::proto::endpoints::ANTISPIDER_IMAGE_MAX_BYTES + 1,
+            }),
+        ),
+    ] {
+        let env = Env::new(&format!("antispider-image-fail-{tag}"));
+        let profile = env.create_profile("13800002093", 1_760_000_000);
+        push_course_and_chapter(&env);
+        env.push_ok(&cards_html(&video_card(VIDEO_OBJECT, VIDEO_JOB, 60)));
+        env.push_ok(&media_status_json(60));
+        env.push_ok("<html><body>9010 请完成验证码</body></html>");
+        env.push(reply);
+        let out = invoke(
+            &env,
+            profile.id,
+            "study.start",
+            json!({"course": "数据结构"}),
+        )
+        .await
+        .unwrap();
+        let status: JobStatus = serde_json::from_value(out).unwrap();
+        assert_eq!(status.state, ContractRunState::Waiting, "{tag}");
+        assert_eq!(status.waiting_reason, Some(PauseKind::Captcha), "{tag}");
+        assert_eq!(
+            env.count("SELECT COUNT(*) FROM captchas"),
+            0,
+            "{tag}: 取图失败不得建空 challenge"
+        );
+        let events = env
+            .open_store()
+            .events_after(profile.id, 0, Some(&status.run_id), 50)
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .all(|event| event.event_type != "challenge.pending"),
+            "{tag}"
+        );
+        let pending = invoke(
+            &env,
+            profile.id,
+            "captcha.pending",
+            json!({"run": status.run_id}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pending["challenges"].as_array().unwrap().len(), 0);
+    }
+}
+
+#[tokio::test]
+async fn study_image_fetch_auth_and_gate_risk_pause_with_matching_semantics() {
+    // 取图 401 → waiting(auth)，不建空 challenge，不落 challenge.pending。
+    let env = Env::new("antispider-image-401");
+    let profile = env.create_profile("13800002096", 1_760_000_000);
+    push_course_and_chapter(&env);
+    env.push_ok(&cards_html(&video_card(VIDEO_OBJECT, VIDEO_JOB, 60)));
+    env.push_ok(&media_status_json(60));
+    env.push_ok("<html><body>9010 请完成验证码</body></html>");
+    env.push(env.status(401, "login required"));
+    let out = invoke(
+        &env,
+        profile.id,
+        "study.start",
+        json!({"course": "数据结构"}),
+    )
+    .await
+    .unwrap();
+    let status: JobStatus = serde_json::from_value(out).unwrap();
+    assert_eq!(status.state, ContractRunState::Waiting);
+    assert_eq!(status.waiting_reason, Some(PauseKind::Auth));
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 0);
+    let events = env
+        .open_store()
+        .events_after(profile.id, 0, Some(&status.run_id), 50)
+        .unwrap();
+    assert!(events
+        .iter()
+        .all(|event| event.event_type != "challenge.pending"));
+    let run = env.open_store().run(&status.run_id).unwrap().unwrap();
+    assert_eq!(run.lease_owner, None);
+    assert_eq!(run.lease_until, None);
+
+    // 取图遇 Gate 风控退避 → waiting(rate)，not_before 取 until 秒级向上取整。
+    let env = Env::new("antispider-image-risk");
+    let profile = env.create_profile("13800002097", 1_760_000_000);
+    push_course_and_chapter(&env);
+    env.push_ok(&cards_html(&video_card(VIDEO_OBJECT, VIDEO_JOB, 60)));
+    env.push_ok(&media_status_json(60));
+    env.push_ok("<html><body>9010 请完成验证码</body></html>");
+    let until_ms = (1_760_000_000i64 + 120) * 1_000;
+    env.push(ReplayReply::Error(ProtoError::Risk {
+        endpoint: "antispider".to_string(),
+        until: Some(until_ms),
+    }));
+    let out = invoke(
+        &env,
+        profile.id,
+        "study.start",
+        json!({"course": "数据结构"}),
+    )
+    .await
+    .unwrap();
+    let status: JobStatus = serde_json::from_value(out).unwrap();
+    assert_eq!(status.state, ContractRunState::Waiting);
+    assert_eq!(status.waiting_reason, Some(PauseKind::Rate));
+    assert_eq!(status.not_before, Some(1_760_000_120));
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 0);
+    let events = env
+        .open_store()
+        .events_after(profile.id, 0, Some(&status.run_id), 50)
+        .unwrap();
+    assert!(events
+        .iter()
+        .all(|event| event.event_type != "challenge.pending"));
+    let run = env.open_store().run(&status.run_id).unwrap().unwrap();
+    assert_eq!(run.not_before, Some(1_760_000_120));
+    assert_eq!(run.lease_owner, None);
+    assert_eq!(run.lease_until, None);
+}
+
+#[tokio::test]
+async fn exhausted_challenge_blocks_resume_until_expiry_then_resumes() {
+    let env = Env::new("antispider-exhausted");
+    let profile = env.create_profile("13800002094", 1_760_000_000);
+    push_course_and_chapter(&env);
+    env.push_ok(&cards_html(&video_card(VIDEO_OBJECT, VIDEO_JOB, 60)));
+    env.push_ok(&media_status_json(60));
+    env.push_ok("<html><body>9010 请完成验证码</body></html>");
+    env.push_binary(antispider_png(), None);
+    let out = invoke(
+        &env,
+        profile.id,
+        "study.start",
+        json!({"course": "数据结构"}),
+    )
+    .await
+    .unwrap();
+    let status: JobStatus = serde_json::from_value(out).unwrap();
+    let run_id = status.run_id.clone();
+    let pending = invoke(&env, profile.id, "captcha.pending", json!({"run": run_id}))
+        .await
+        .unwrap();
+    let challenge_id = pending["challenges"][0]["id"].as_str().unwrap().to_string();
+
+    for attempt in 1..=3 {
+        env.push(env.status(202, ""));
+        let rejected = invoke_at(
+            &env,
+            Some(profile.id),
+            "captcha.answer",
+            captcha_answer_args(&challenge_id, "W3X8"),
+            1_760_000_000 + attempt,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rejected["attempts"], attempt);
+        assert_eq!(
+            rejected["state"],
+            if attempt == 3 { "failed" } else { "pending" }
+        );
+    }
+    let pending = invoke_at(
+        &env,
+        Some(profile.id),
+        "captcha.pending",
+        json!({"run": run_id}),
+        1_760_000_004,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending["challenges"].as_array().unwrap().len(), 0);
+
+    // 耗尽后、过期前不可 resume，且不重发 media report。
+    let err = invoke_at(
+        &env,
+        Some(profile.id),
+        "run.resume",
+        json!({"run": run_id}),
+        1_760_000_004,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::Conflict);
+    assert_eq!(
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.contains("multimedia/log"))
+            .count(),
+        1
+    );
+
+    // TTL 到期后按设计可 resume。
+    env.push_ok(&media_status_json(60));
+    env.push_ok(r#"{"isPassed":true,"playTime":60,"duration":60}"#);
+    let resumed = invoke_at(
+        &env,
+        Some(profile.id),
+        "run.resume",
+        json!({"run": run_id}),
+        1_760_000_305,
+    )
+    .await
+    .unwrap();
+    let resumed: JobStatus = serde_json::from_value(resumed).unwrap();
+    assert_eq!(resumed.state, ContractRunState::Done);
+    assert_eq!(resumed.result.as_ref().unwrap()["passed"], 1);
+}
+
+#[tokio::test]
+async fn quiz_validate_captcha_binds_challenge_without_submit_and_resumes_to_submit() {
+    let env = Env::new("quiz-validate-antispider");
+    let profile = env.create_profile("13800002095", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_choice_html()).await;
+    env.push_ok(&quiz_choice_html());
+    env.push_ok(r#"{"status":2}"#);
+    env.push_binary(antispider_png(), None);
+
+    let out = invoke(
+        &env,
+        profile.id,
+        "study.answer",
+        json!({"run": run_id, "answers": choice_answers()}),
+    )
+    .await
+    .unwrap();
+    let status: JobStatus = serde_json::from_value(out).unwrap();
+    assert_eq!(status.state, ContractRunState::Waiting);
+    assert_eq!(status.waiting_reason, Some(PauseKind::Captcha));
+    assert_eq!(
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.contains("addStudentWorkNewWeb"))
+            .count(),
+        0,
+        "validate 返回 NeedCaptcha 时尚未交卷，不得 POST 提交"
+    );
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 1);
+    let run = env.open_store().run(&run_id).unwrap().unwrap();
+    assert_eq!(run.state, RunState::Waiting);
+    assert_eq!(run.lease_owner, None);
+    let events = env
+        .open_store()
+        .events_after(profile.id, 0, Some(&run_id), 50)
+        .unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "challenge.pending"));
+    let pending = invoke(&env, profile.id, "captcha.pending", json!({"run": run_id}))
+        .await
+        .unwrap();
+    let challenge_id = pending["challenges"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        pending["challenges"][0]["payload"]["assets"][0]["role"],
+        "image"
+    );
+
+    // 验证通过后 resume → waiting(answer)；答案未落库，重新 study.answer 才 validate+submit。
+    env.push(env.status(302, ""));
+    let accepted = invoke_at(
+        &env,
+        Some(profile.id),
+        "captcha.answer",
+        captcha_answer_args(&challenge_id, "Z9Q7"),
+        1_760_000_001,
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepted["state"], "consumed");
+    let resumed = invoke_at(
+        &env,
+        Some(profile.id),
+        "run.resume",
+        json!({"run": run_id}),
+        1_760_000_002,
+    )
+    .await
+    .unwrap();
+    let resumed: JobStatus = serde_json::from_value(resumed).unwrap();
+    assert_eq!(resumed.state, ContractRunState::Waiting);
+    assert_eq!(resumed.waiting_reason, Some(PauseKind::Answer));
+
+    env.push_ok(&quiz_choice_html());
+    env.push_ok(r#"{"status":3}"#);
+    env.push_ok(r#"{"status":true}"#);
+    env.push_ok(&cards_html(
+        r#"{"jobid":"5001","isPassed":true,"property":{"module":"work"}}"#,
+    ));
+    let done = invoke_at(
+        &env,
+        Some(profile.id),
+        "study.answer",
+        json!({"run": run_id, "answers": choice_answers()}),
+        1_760_000_003,
+    )
+    .await
+    .unwrap();
+    let done: JobStatus = serde_json::from_value(done).unwrap();
+    assert_eq!(done.state, ContractRunState::Done);
+    assert_eq!(
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.contains("addStudentWorkNewWeb"))
+            .count(),
+        1,
+        "整条链路只在新生成号上提交一次"
+    );
+    assert!(!env.scan_db_for("Z9Q7"));
 }

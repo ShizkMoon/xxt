@@ -25,7 +25,9 @@ fn main() -> ExitCode {
         Ok(runtime) => runtime,
         Err(err) => {
             let error = KernelError::internal(format!("构造 tokio 运行时失败：{err}"));
-            if let Err(failure) = output::emit(&error.envelope()) {
+            if is_mcp_command(&cli.command) {
+                eprintln!("xxt mcp 启动失败：{}", error.message());
+            } else if let Err(failure) = output::emit(&error.envelope()) {
                 eprintln!("错误信封写 stdout 失败：{failure}");
             }
             return ExitCode::from(error.exit_code());
@@ -34,7 +36,10 @@ fn main() -> ExitCode {
     match runtime.block_on(xxt::cli::run(&cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(CliError::Kernel(error)) => {
-            if let Err(failure) = output::emit(&error.envelope()) {
+            if is_mcp_command(&cli.command) {
+                // `xxt mcp` 启动失败也不写 stdout：MCP 客户端只应看到 JSON-RPC 行。
+                eprintln!("xxt mcp 启动失败：{}", error.message());
+            } else if let Err(failure) = output::emit(&error.envelope()) {
                 eprintln!(
                     "错误信封写 stdout 失败：{failure}；原始错误：{}",
                     error.message()
@@ -44,6 +49,10 @@ fn main() -> ExitCode {
         }
         Err(CliError::Silent(code)) => ExitCode::from(code),
     }
+}
+
+fn is_mcp_command(command: &xxt::cli::Command) -> bool {
+    matches!(command, xxt::cli::Command::Mcp)
 }
 
 /// argv 解析失败：`--json` 时 stdout 给一个 `xxt.error/v1` 用法错误信封，其余保持
@@ -59,13 +68,38 @@ fn argument_error(error: &clap::Error) -> ExitCode {
     if let Err(failure) = error.print() {
         eprintln!("写用法失败：{failure}");
     }
-    if json_requested() {
+    if json_requested() && !mcp_invocation() {
         let usage = KernelError::usage(clap_message(error));
         if let Err(failure) = output::emit(&usage.envelope()) {
             eprintln!("错误信封写 stdout 失败：{failure}");
         }
     }
     ExitCode::from(USAGE_EXIT_CODE)
+}
+
+/// argv 指向 `xxt ... mcp` 子命令时，参数错误也不向 stdout 写 xxt.error/v1 信封。
+fn mcp_invocation() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        let Some(text) = arg.to_str() else {
+            return false;
+        };
+        if text == "--" {
+            break;
+        }
+        if matches!(
+            text,
+            "--profile" | "--data-dir" | "--config" | "--server" | "--key-file"
+        ) {
+            let _ = args.next();
+            continue;
+        }
+        if text.starts_with('-') {
+            continue;
+        }
+        return text == "mcp";
+    }
+    false
 }
 
 fn json_requested() -> bool {

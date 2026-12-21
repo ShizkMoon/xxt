@@ -169,19 +169,19 @@ fn asset_sha256() -> String {
 }
 
 #[test]
-fn manifest_lists_29_commands_without_worker_or_old_aliases() {
+fn manifest_lists_30_commands_without_worker_or_old_aliases() {
     let home = TempHome::new("manifest");
     let manifest = assert_ok(&home.run(&["manifest"]));
     assert_eq!(manifest["schema_version"], "xxt.manifest/v1");
     let commands = manifest["commands"].as_array().expect("commands 数组");
-    assert_eq!(commands.len(), 29);
+    assert_eq!(commands.len(), 30);
     let mut ids: Vec<&str> = commands
         .iter()
         .map(|command| command["id"].as_str().expect("id"))
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    assert_eq!(ids.len(), 29);
+    assert_eq!(ids.len(), 30);
     for required in [
         "account.login",
         "account.status",
@@ -192,6 +192,7 @@ fn manifest_lists_29_commands_without_worker_or_old_aliases() {
         "course.download",
         "homework.list",
         "homework.show",
+        "homework.result",
         "homework.questions",
         "homework.files",
         "homework.submit",
@@ -228,6 +229,17 @@ fn manifest_lists_29_commands_without_worker_or_old_aliases() {
     let help = home.run(&["--help"]);
     assert_eq!(help.status.code(), Some(0));
     let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_text.contains("homework"),
+        "help 缺少 homework 分组：{help_text}"
+    );
+    let homework_help = home.run(&["homework", "--help"]);
+    assert_eq!(homework_help.status.code(), Some(0));
+    let homework_help = String::from_utf8_lossy(&homework_help.stdout);
+    assert!(
+        homework_help.contains("result"),
+        "homework --help 缺少 result 子命令：{homework_help}"
+    );
     for old in [
         "whoami", "__worker", "courses", "progress", "chapters", "hw-ls", "brush", "xxt ui",
         "--json",
@@ -252,6 +264,7 @@ fn schema_returns_valid_json_and_unknown_command_is_v2_error() {
 
     assert_error(&home.run(&["schema", "__worker"]), "UnknownCommand", 2);
     assert_error(&home.run(&["schema", "nope"]), "UnknownCommand", 2);
+    // 远程 schema 不再用本地白名单拦截：缺 key 时在请求 manifest 前返回 InputMissing。
     assert_error(
         &home.run(&[
             "--server",
@@ -261,7 +274,7 @@ fn schema_returns_valid_json_and_unknown_command_is_v2_error() {
             "schema",
             "__worker",
         ]),
-        "UnknownCommand",
+        "InputMissing",
         2,
     );
 }
@@ -589,7 +602,7 @@ fn serve_remote_end_to_end_manifest_status_events_schema_and_auth() {
 
     let manifest = assert_ok(&remote(&["manifest"]));
     assert_eq!(manifest["schema_version"], "xxt.manifest/v1");
-    assert_eq!(manifest["commands"].as_array().expect("commands").len(), 29);
+    assert_eq!(manifest["commands"].as_array().expect("commands").len(), 30);
     assert!(!manifest.to_string().contains("__worker"));
 
     let status = assert_ok(&remote(&["account", "status"]));
@@ -639,7 +652,7 @@ fn serve_remote_end_to_end_manifest_status_events_schema_and_auth() {
         "manifest",
     ]));
     let ro_commands = ro_manifest["commands"].as_array().expect("commands");
-    assert!(ro_commands.len() < 29);
+    assert!(ro_commands.len() < 30);
     assert!(
         ro_commands
             .iter()
@@ -858,7 +871,7 @@ fn remote_routes_and_asset_localization_download_blobs() {
 
     let manifest = assert_ok(&remote(&["manifest"]));
     assert_eq!(manifest["schema_version"], "xxt.manifest/v1");
-    assert_eq!(manifest["commands"].as_array().expect("commands").len(), 29);
+    assert_eq!(manifest["commands"].as_array().expect("commands").len(), 30);
 
     let schema = assert_ok(&remote(&["schema", "homework.files"]));
     assert_eq!(schema["schema_version"], "xxt.schema/v1");
@@ -919,6 +932,11 @@ fn remote_routes_and_asset_localization_download_blobs() {
     assert!(!files_text.contains("http://"));
     assert!(!files_text.contains("https://"));
 
+    let result = assert_ok(&remote(&["homework", "result", "1", "1"]));
+    assert_eq!(result["schema_version"], "xxt.homework-result/v1");
+    assert_eq!(result["questions"][0]["qid"], "9001");
+    assert!(!result.to_string().contains("secret-cookie-value"));
+
     let log = server.log();
     assert!(log
         .iter()
@@ -937,7 +955,12 @@ fn remote_routes_and_asset_localization_download_blobs() {
             .any(|request| request.method == "POST"
                 && request.target == "/v1/commands/homework.files")
     );
-    for id in ["checkin.list", "checkin.answer", "checkin.location"] {
+    for id in [
+        "homework.result",
+        "checkin.list",
+        "checkin.answer",
+        "checkin.location",
+    ] {
         assert!(
             log.iter().any(|request| request.method == "POST"
                 && request.target == format!("/v1/commands/{id}")),
@@ -1991,6 +2014,38 @@ fn route(
                         }),
                     )
                 }
+                "homework.result" => json_response(
+                    200,
+                    &json!({
+                        "schema_version": "xxt.homework-result/v1",
+                        "course": "数据结构",
+                        "index": 1,
+                        "status": "已完成",
+                        "title": "第一章 函数与极限 作业",
+                        "declared_count": 1,
+                        "full_score": "100",
+                        "window": null,
+                        "score": "88",
+                        "sections": [{
+                            "title": "一. 单选题（共1题，100分）",
+                            "count": 1,
+                            "full_score": "100"
+                        }],
+                        "questions": [{
+                            "number": 1,
+                            "qid": "9001",
+                            "kind": "单选题",
+                            "stem": "测试题",
+                            "options": [
+                                {"key": "A", "label": "A", "text": "甲"},
+                                {"key": "B", "label": "B", "text": "乙"}
+                            ],
+                            "my_answer": "A",
+                            "correct_answer": "A",
+                            "score": "100"
+                        }]
+                    }),
+                ),
                 "homework.show" => json_response(
                     200,
                     &json!({

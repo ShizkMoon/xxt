@@ -4,7 +4,7 @@ expression: hw_result_digest(&parsed)
 ---
 {
   "declared_count": 23,
-  "full_score": 100,
+  "full_score": "100",
   "question_count": 23,
   "questions": [
     {
@@ -242,7 +242,7 @@ expression: hw_result_digest(&parsed)
   "sections": [
     {
       "count": 23,
-      "full_score": 100,
+      "full_score": "100",
       "title": "一. 单选题（共23题，100分）"
     }
   ],

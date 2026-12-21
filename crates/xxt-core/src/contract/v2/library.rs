@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     CourseDetailVersion, CourseListVersion, HomeworkDetailVersion, HomeworkListVersion,
-    MaterialListVersion,
+    HomeworkResultVersion, MaterialListVersion,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
@@ -154,4 +154,54 @@ pub struct HomeworkDetail {
     pub start_time: Option<String>,
     pub deadline: Option<String>,
     pub score: Option<String>,
+}
+
+/// `xxt.homework-result/v1`：已批阅作业的结果页，含逐题作答、正确答案与得分。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HomeworkResult {
+    pub schema_version: HomeworkResultVersion,
+    pub course: String,
+    pub index: u32,
+    pub status: String,
+    pub title: String,
+    pub declared_count: Option<u32>,
+    /// 满分，规范化十进制字符串（如 `"100"`、`"87.5"`），不截断小数。
+    pub full_score: Option<String>,
+    pub window: Option<String>,
+    pub score: Option<String>,
+    pub sections: Vec<HomeworkResultSection>,
+    pub questions: Vec<HomeworkResultQuestion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HomeworkResultSection {
+    pub title: String,
+    pub count: Option<u32>,
+    /// 分区满分，规范化十进制字符串（如 `"87.5"`），不截断小数。
+    pub full_score: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HomeworkResultQuestion {
+    pub number: u32,
+    pub qid: String,
+    pub kind: String,
+    pub stem: String,
+    pub options: Vec<HomeworkResultOption>,
+    /// 我的答案；多空以 `\n` 分隔并保留空位，无答案为 `None`。
+    pub my_answer: Option<String>,
+    /// 正确答案；多空以 `\n` 分隔并保留空位，无正确答案为 `None`。
+    pub correct_answer: Option<String>,
+    pub score: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HomeworkResultOption {
+    pub key: String,
+    pub label: String,
+    pub text: String,
 }

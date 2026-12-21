@@ -47,36 +47,69 @@ fn load(conn: &Connection, id: &str) -> rusqlite::Result<Option<Captcha>> {
 impl Store {
     /// 新建一条 `pending` 的 challenge。`payload` 必须是 JSON（不含答案）。
     pub fn create_captcha(&mut self, new: NewCaptcha, now: i64) -> Result<Captcha, StoreError> {
+        self.insert_captcha_in(self.conn(), new, now)
+    }
+
+    /// 在给定连接（含已开启事务）里插入 challenge 行；校验口径与 `create_captcha` 相同。
+    pub(crate) fn insert_captcha_in(
+        &self,
+        conn: &Connection,
+        new: NewCaptcha,
+        now: i64,
+    ) -> Result<Captcha, StoreError> {
         ensure_json("captchas.payload", &new.payload)?;
         if new.expires_at <= now {
             return Err(StoreError::InvalidInput(
                 "captchas.expires_at 必须晚于创建时间".to_string(),
             ));
         }
-        self.conn()
-            .execute(
-                "INSERT INTO captchas (id, profile_id, run_id, purpose, kind, scope, state, payload,
-                                       context_enc, solver, attempts, expires_at, lease_until,
-                                       created_at, consumed_at, failed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8, '', 0, ?9, NULL, ?10, NULL, NULL)",
-                params![
-                    new.id,
-                    new.profile_id,
-                    new.run_id,
-                    new.purpose,
-                    new.kind,
-                    new.scope,
-                    new.payload,
-                    new.context_enc,
-                    new.expires_at,
-                    now
-                ],
-            )
-            .map_err(|err| map_write_error("captchas", err))?;
-        self.captcha(&new.id)?.ok_or_else(|| StoreError::NotFound {
+        let id = new.id.clone();
+        conn.execute(
+            "INSERT INTO captchas (id, profile_id, run_id, purpose, kind, scope, state, payload,
+                                   context_enc, solver, attempts, expires_at, lease_until,
+                                   created_at, consumed_at, failed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8, '', 0, ?9, NULL, ?10, NULL, NULL)",
+            params![
+                new.id,
+                new.profile_id,
+                new.run_id,
+                new.purpose,
+                new.kind,
+                new.scope,
+                new.payload,
+                new.context_enc,
+                new.expires_at,
+                now
+            ],
+        )
+        .map_err(|err| map_write_error("captchas", err))?;
+        load(conn, &id)?.ok_or_else(|| StoreError::NotFound {
             entity: "captchas",
-            id: new.id,
+            id,
         })
+    }
+
+    /// 给定连接（含已开启事务）里查该 run 最早一条仍开放（pending/solving 且未过期）
+    /// 的 challenge；用于保证同一 run 至多一条开放 challenge。
+    pub(crate) fn open_captcha_for_run_in(
+        &self,
+        conn: &Connection,
+        profile_id: i64,
+        run_id: &str,
+        now: i64,
+    ) -> Result<Option<Captcha>, StoreError> {
+        Ok(conn
+            .query_row(
+                &format!(
+                    "SELECT {COLUMNS} FROM captchas
+                     WHERE profile_id = ?1 AND run_id = ?2
+                       AND state IN ('pending', 'solving') AND expires_at > ?3
+                     ORDER BY created_at ASC, id ASC LIMIT 1"
+                ),
+                params![profile_id, run_id, now],
+                captcha_row,
+            )
+            .optional()?)
     }
 
     /// 按 id 读；没有返回 `None`。

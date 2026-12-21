@@ -54,7 +54,8 @@ pub use events::{EventRecord, EventType, EventsPage};
 pub use job::{CheckpointSummary, JobStatus, RunKind, RunList, RunState, RunStatusOutput};
 pub use library::{
     ChapterNodeView, CourseDetail, CourseList, CoursePlan, CourseRow, CourseTally, CourseTaskPoint,
-    HomeworkDetail, HomeworkList, HomeworkListRow, ListView, MaterialList, MaterialRow,
+    HomeworkDetail, HomeworkList, HomeworkListRow, HomeworkResult, HomeworkResultOption,
+    HomeworkResultQuestion, HomeworkResultSection, ListView, MaterialList, MaterialRow,
     ProgressView,
 };
 pub use manifest::{Effect, Manifest, ManifestCommand, PauseKind, SchemaPart, SchemaRef, Scope};
@@ -171,6 +172,7 @@ fixed_version!(CourseDetailVersion, "xxt.course-detail/v1");
 fixed_version!(MaterialListVersion, "xxt.material-list/v1");
 fixed_version!(HomeworkListVersion, "xxt.homework-list/v1");
 fixed_version!(HomeworkDetailVersion, "xxt.homework-detail/v1");
+fixed_version!(HomeworkResultVersion, "xxt.homework-result/v1");
 fixed_version!(WritePreviewVersion, "xxt.write-preview/v1");
 fixed_version!(WriteResultVersion, "xxt.write-result/v1");
 fixed_version!(AssetManifestVersion, "xxt.asset-manifest/v1");

@@ -1,6 +1,6 @@
 # xxt 架构（v2 实现结构）
 
-- 日期：2026-12-21。状态：描述当前 v2 实现结构。设计契约见 [ai-core-architecture-proposal.md](ai-core-architecture-proposal.md)；本文描述已落地的模块、接口、存储与边界，两者不一致处以源码为准并记录在 [implementation-status.md](implementation-status.md)。
+- 日期：2026-12-22。状态：描述当前 v2 实现结构。设计契约见 [ai-core-architecture-proposal.md](ai-core-architecture-proposal.md)；本文描述已落地的模块、接口、存储与边界，两者不一致处以源码为准并记录在 [implementation-status.md](implementation-status.md)。
 - 取代 R3 的 `architecture.md`（Agent-first 单线 CLI）。R3 的旧模块已从 v2 路径移除；`src/proto` 保留为学习通协议层（端点常量、模型、解析器、会话与 transport，不持有业务状态或数据库）。
 
 ## 1 形态与模块
@@ -16,13 +16,15 @@
 | `packs` | `src/packs/` | account / library / answer / study / captcha / checkin / control 七个包的命令与推进逻辑 | 只经 `Context` 读写；互不 import |
 | `agent` | `src/agent/` | `xxt agent run` runner、端口、工作区、Pi / Codex / command driver | 不直连平台、不写库、不 import packs 内部 |
 | `serve` | `src/serve/` | HTTP 路由与连接管理、鉴权与限流、worker supervisor、GC、锁、远程客户端库 | 复用同一 dispatcher，无第二套命令实现 |
-| `cli` | `src/cli/` | clap 参数树、29 条 id / args 映射、本机 / 远程分发、管理面、唯一 stdout 出口 | 业务判断在 packs / kernel |
+| `mcp` | `src/mcp/` | MCP stdio 服务端：一行一条 JSON-RPC 2.0、`tools/list` / `tools/call`、本机 / 远程命令面、并发与队列上限 | 复用 Dispatcher / RemoteClient，无第二套命令实现；不新增 HTTP 路由 |
+| `cli` | `src/cli/` | clap 参数树、30 条 id / args 映射、本机 / 远程分发、管理面（含 `mcp`）、唯一 stdout 出口 | 业务判断在 packs / kernel |
 
 请求路径只有一条：
 
 - **本机 CLI**：`Cli` 解析（`src/cli/mod.rs:39`）→ `execute::run` 映射为命令 id + JSON args（`src/cli/execute.rs:9`）→ `local::invoke` 打开 `Locations`、Store、解析 profile、构造 `Registry::builtin_with(packs::commands())` 与 `Dispatcher`（`src/cli/local.rs:29`、`src/cli/local.rs:58`）→ `Dispatcher::invoke`。
 - **HTTP**：`serve/http.rs` 校验 Bearer key、限流、profile 与 scope（`src/serve/http.rs:387`、`src/serve/http.rs:648`）→ 同一 `Dispatcher::invoke`，参数先按派生 JSON Schema 校验（`src/kernel/dispatcher.rs:157`）。
 - **远程 CLI**：`--server` 时先取 `/v1/manifest` 判断命令是否对当前 key 可见，再走专用 GET 或 `POST /v1/commands/{id}`（`src/cli/remote.rs:18`、`src/cli/remote.rs:121`）；`xxt.asset-manifest/v1` 的 blob 下载到调用端 TempRoot 并本地化 `path`。
+- **MCP stdio**：`xxt mcp`（可选 `--server` 远程）从 stdin 每行读一条 JSON-RPC 2.0 请求，`tools/list` 来自本机 registry 或远程 `/v1/manifest`，`tools/call` 映射到同一 dispatcher / `RemoteClient`；stdout 只写协议响应，诊断走 stderr。
 
 `src/cli/output.rs` 是 CLI 唯一写 stdout 的地方；stderr 只放诊断。`xxt agent run` 的 stdout 只写 `xxt.agent-pass/v1` NDJSON（`src/agent/runner.rs:24`）。`--json` 是隐藏空操作，v2 始终输出 JSON；隐藏 `whoami` 只是旧脚本兼容占位，不在 manifest。
 
@@ -53,6 +55,7 @@ SQLite 单文件 `xxt.db`，WAL；连接级 PRAGMA：`journal_mode=WAL`、`synch
 - 答案、验证码答案、密码不写库；`write_intents.request_digest` 由题目集摘要与 gen 派生。
 - `run_waiting` / `run_done` 等事件载荷仅含 id、状态、计数与下一步命令，不含题干、选项、cookie、答案、令牌。
 - `checkin.list` / `checkin.answer` / `checkin.location` 不写 `events` / `outbox`；位置只存 `checkin_locations`，按 profile 隔离并随 profile 级联删除。
+- quiz checkpoint 不再保存题干 / 选项 / 答案文本：`QuizState.question_set_sha256` 指向 CAS，恢复时复核 `question_set_digest`；旧 checkpoint 的 `quiz.question_set` 明文仅在反序列化时读入 `legacy_question_set`（`skip_serializing`，永不回写），写路径先调用 `migrate_legacy_question_set` 写入 CAS 并清空旧字段，未迁移时拒绝写回（`src/packs/study/state.rs:231`、`src/packs/study/state.rs:270`）。
 
 ## 3 内核机制
 
@@ -74,6 +77,7 @@ SQLite 单文件 `xxt.db`，WAL；连接级 PRAGMA：`journal_mode=WAL`、`synch
 - worker 租约 15 秒，心跳每 5 秒（`src/kernel/runs.rs:34`、`src/kernel/runs.rs:36`）；`runs_active` 保证同一 `(profile, kind, input_digest)` 只有一个活跃 run，重复启动返回已有 run（`src/kernel/runs.rs:564`）。
 - `waiting(answer)` 的自动认领租约复用 `runs.lease_owner`（前缀 `claim:`）与 `lease_until`，不新增表或列；`--lease` 60–3600 秒，默认 600（`src/packs/study/commands.rs:333`）。有效 claim 必须匹配 token，否则 `ClaimExpired` / `ClaimHeld` / `RunBusy`（409）。
 - `failed` 唯一可 `run resume` 的情形是 `failed(WriteUnknown)`：只读回查平台，不重发旧写；`waiting(window/rate/manual/auth)`、到点的 `waiting(captcha)` 与过期租约的 `running` 可续跑。
+- worker 推进 `running` run 前先 `acquire_worker_lease`；同一 owner 的有效租约沿用，若认领窗口内 run 已被其他 worker 置为 `waiting` 并清租约，则归还本次租约并重新观察，绝不把 `waiting` 的旧 checkpoint 当 `running` 推进（`src/packs/study/worker.rs:219`）。
 - study quiz 策略（`src/packs/study/state.rs:395`）：题集含 `unsupported` 题型时 `blocked_reason=unsupported`；含音频且 `[study] listening_auto=false` 时 `listening_auto_disabled`；自动尝试达到上限（首次认领写死 `auto_attempts_limit`）时 `exhausted`。`study pending` 仍返回题目集与原因；`question.unsupported` / `study.claim_exhausted` 每任务点发一次。
 - quiz 类型 19 组合题（`crates/xxt-core/src/contract/v2/question_set.rs:24`）：仅 children raw 0/1/3 且非空、子题 qid 唯一非空、无嵌套时启用；children 2/4、未知、空或重复一律整题 fail-closed 为 `unsupported`。答案契约 `CompositeAnswer`（`crates/xxt-core/src/contract/v2/answer_set.rs:361`），提交按页面子题顺序编码为原生 JSON 字符串（0 为提交值字符串，1 为排序后拼接字符串，3 为 bool，`src/packs/answer/mod.rs:436`）。
 
@@ -82,7 +86,8 @@ SQLite 单文件 `xxt.db`，WAL；连接级 PRAGMA：`journal_mode=WAL`、`synch
 - `Challenges`（`src/kernel/challenge.rs`）管理 `pending → solving → consumed`（失败 `failed`、到期 `expired`）；认领是条件 UPDATE，30 秒尝试租约，并发只有一个成功；默认错答上限 3。成功 / 失败 / 过期清空 `context_enc`。
 - `purpose=login` 的续跑上下文在入库前用主密钥 AES-256-GCM 加密，AAD 绑定 `challenge id + purpose`；`platform` challenge 不接受登录上下文（`src/kernel/challenge.rs:245`、`src/kernel/challenge.rs:519`）。
 - Solver 链（`src/kernel/solver.rs`）按 `solver.chain` 顺序尝试：`agent` 不自动解，交回 Agent / 人；`http:<name>` POST `xxt.solver-request/v1`、读 `xxt.solver-answer/v1`，资产 base64 内联总量 ≤ 1 MiB（`src/kernel/solver.rs:36`），非回环必须 HTTPS，超时 ≤ 20 s，不跟随重定向；`command:<name>` 无 shell，stdin/stdout JSON，超时 ≤ 60 s，输出 ≤ 8 MiB。`builtin:<name>` 在配置校验阶段即拒绝。答案只在内存经过，不写库或日志。
-- 已验证的校验协议只有作业图形验证码 `work/verify/code`；登录二次校验（短信 / 图形续跑）明确返回 `Unsupported`（`src/chaoxing/platform.rs:134`）。
+- 通用 antispider / 9010 图形挑战（协议来自公开参考实现，未在现网实测）：study 写路径遇 9010 / antispider 时规划绑定 run 的 platform challenge（scope `study.antispider:<run_id>:<task_point_key>`，TTL 300 秒，同一 run 至多一条开放 challenge 并复用已有）；取图 `GET <host>/processVerifyPng.ac?t=<epoch_ms>` 主 / 备 host 为 `https://mooc1.chaoxing.com` 与 `https://mooc1-api.chaoxing.com`，带固定 Referer，仅 HTTP 200、非空、≤2 MiB 且 PNG 签名匹配才入 CAS 以 `role=image` 返回；3xx 不跟随，401 归 `Auth`，5xx 或非 Auth / Risk 传输错误回退备用 host，其他状态直接失败（`src/chaoxing/platform.rs:849`、`src/proto/endpoints.rs:370`）。交码走 `/html/processVerify.ac` 主 POST / 备 GET 端点（错误注册表 id `antispider/html/processVerify` / `antispider/html/processVerify-get`）：302 仅在未指向登录页或风控页时记 `Accepted`（跳登录归 `Auth` 且不计 attempts，跳 antispider 归 `Captcha`）；202 记 `Rejected` 并 `attempts+1`（未达上限回 `pending`，达上限 `failed`）；404 / 405 / 5xx 才回退备用端点，传输错误 / `Auth` / `Risk` 直接返回，不重发同一 ucode；其他状态 fail-closed 为 `Captcha`。challenge 加密 context 为 `{"verifier":"antispider"}`（`src/kernel/challenge.rs:116`、`src/chaoxing/platform.rs:770`）。
+- 作业图形验证码 `work/verify/code` 沿用既有校验路径；登录二次校验（短信 / 图形续跑）明确返回 `Unsupported`（`src/chaoxing/platform.rs:134`）。
 
 ### 3.4 CAS、TempRoot 与主密钥
 
@@ -102,8 +107,14 @@ SQLite 单文件 `xxt.db`，WAL；连接级 PRAGMA：`journal_mode=WAL`、`synch
 ### 3.6 文档、阅读与签到
 
 - `document` / `reading` 任务点由 worker 单发完成上报 `ananas/job/document`、`ananas/job/readv2`（`src/packs/study/worker.rs:520`、`src/proto/endpoints.rs:278`），不重放；响应由 `parse_job_response` 严格分类（`src/proto/parse/cards.rs:78`）：仅 `status` / `success` / `isPassed` 为真或 `code` 为成功码（数字 0 / 200 或字符串 `0` / `200` / `success` / `ok`）才记通过；`error` 非空或任一成功标志为假按平台拒绝；空响应、非 JSON 对象、无可判定真假的值或缺少显式正向标志（包括仅 `msg` / `message`）报 `ParseDrift`。
-- 签到只有三类服务端动作：`checkin.list` 实时拉取 `activelist` 不缓存，只保留签到类且 `status` 活跃的活动（`src/proto/parse/checkin.rs:111`）；`checkin.answer` 重新拉列表校验 `active_id`，只允许（a）`otherId=0` 且签到信息严格确认 `ifphoto=0` 的直接点击签到，（b）`otherId=4` 使用当前 profile 已保存位置的定位签到；人脸 / 拍照（`ifphoto=1` 或无法确认）、二维码 2、手势 3、密码 5、未知类型一律返回 `PhoneOnly` 不提交；定位未保存返回 `LocationRequired`。
-- 签到写请求单发不重放，超时或 5xx 为 `WriteUnknown`；`PhoneOnly` / `LocationRequired` 归入 `InputInvalid`（HTTP 422）。位置由 `checkin.location` 按 profile 保存或读取，经纬度范围校验、地址 ≤200 字符。
+- 签到只有三类服务端动作：`checkin.list` 实时拉取 `activelist` 不缓存，只保留签到类且 `status` 活跃的活动（`src/proto/parse/checkin.rs:111`）；`checkin.answer` 重新拉列表校验 `active_id`，只允许（a）`otherId=0` 且签到信息严格确认 `ifphoto=0`（存在 `ifNeedVCode` / `openCheckFaceFlag` / `ifopenAddress` 时也须为 0）的直接点击签到，（b）`otherId=4` 使用当前 profile 已保存位置的定位签到；`otherId` 2 / 3 / 5 / 未知、`ifphoto=1` 或无法确认、人脸 / 拍照 / 二维码 / 手势 / 密码一律返回 `PhoneOnly` 不提交；定位未保存返回 `LocationRequired`。
+- 签到写请求单发不重放，超时或 5xx 为 `WriteUnknown`；`PhoneOnly` / `LocationRequired` 归入 `InputInvalid`（HTTP 422）。位置由 `checkin.location` 按 profile 保存或读取，经纬度范围校验、地址 ≤200 字符非空且不含控制字符；位置不回显到事件、日志或错误，随 profile 级联删除。
+
+### 3.7 homework.result（只读结果页）
+
+- `homework.result` 只读，不写库，契约 `xxt.homework-result/v1`（`crates/xxt-core/src/contract/v2/library.rs:159`）：顶层字段 `schema_version`、`course`、`index`、`status`、`title`、`declared_count`、`full_score`、`window`、`score`、`sections`（`title`、`count`、`full_score`）、`questions`（`number`、`qid`、`kind`、`stem`、`options`（`key`、`label`、`text`）、`my_answer`、`correct_answer`、`score`）。
+- 满分与得分为规范化十进制字符串（如 `"100"`、`"87.5"`），不截断小数；多空答案以 `\n` 分隔并保留空位，无答案为 `null`。
+- 作业未提交返回 `Conflict`（`作业 N 尚未提交，不能查看批阅结果`）；待批阅页或旧版只读查看页（evalview / biz2）不提供评分标记时返回 `Conflict`（`作业 N 尚未批阅或页面不提供批阅结果（旧版查看页）`）。
 
 ## 4 本地 Agent 解题
 
@@ -112,13 +123,13 @@ SQLite 单文件 `xxt.db`，WAL；连接级 PRAGMA：`journal_mode=WAL`、`synch
 - 工作区边界：不写 `claim_token`、cookie、API key、`objectid`、签名 URL；`task.json` 只带 qid、资产 sha256、字节数、mime 与相对路径（`src/agent/workspace.rs:21`）；`out/answers.json` 上限 8 MiB（`src/agent/workspace.rs:23`）；工作区 RAII 在成功、失败或取消时删除，残留按 24 小时 TTL 清。
 - 子进程边界（`src/agent/driver.rs`）：固定非交互参数并在启动前探测 driver `--help` 所需旗标；env 清空后只透传基础变量与显式 `pass_env`，`XXT_*` / `CHAOXING_*` 被配置校验拒绝（`src/agent/driver.rs:463`）；子进程截止时间为租约到期前 30 秒（`src/agent/driver.rs:18`）；Unix 独立进程组 SIGTERM→SIGKILL，Windows Job Object 杀整棵树。
 - 输出：每轮一条 `xxt.agent-pass/v1` NDJSON，仅含 `profile_id`、`run_id`、`outcome`、`error_code`；不含答案与令牌。
-- 音频转写（`src/agent/transcribe.rs:1`）：`[agent] audio_mode` 默认 `transcribe`，`native` 当前对所有驱动在配置与启动预检拒绝（Pi 1.10.0 只有 text/image 输入，`src/kernel/config.rs:78`、`src/kernel/config.rs:589`），保留 Pi 驱动接缝。`[agent.transcribe].provider` 默认 `none`，可选 `http` 或 `command`：`http` 为 OpenAI 兼容 multipart `POST /audio/transcriptions`（`response_format=text`，字段 `url` / `model` / `language` / `timeout_ms` / `max_output_bytes`，`api_key_env` 与 `api_key_file` 二选一，非回环必须 HTTPS，不跟重定向，失败 / 超时 / 超限 / 空输出失败，密钥不写工作区、日志或错误）；`command` 为无 shell argv（支持 `{audio}` / `{workspace}` 占位符，stdout 为转写文本）。`provider = "none"` 时非音频题照常，音频题在调用 driver 前失败、释放 claim 且不写答案；转写文本只写当前 attempt 工作区 `transcripts/<sha256>.txt`（`0600`，随工作区清理）并写入 `task.json` 的 `assets[].transcript` 与 prompt，不进 CAS、DB、事件或 `agent-pass` 输出；`listening_auto = true` 且 `provider = "none"` 在 Agent 启动预检失败。
+- 音频转写（`src/agent/transcribe.rs:1`）：`[agent] audio_mode` 默认 `transcribe`，`native` 当前对所有驱动在配置与启动预检拒绝（Pi 1.10.0 只有 text/image 输入，`src/kernel/config.rs:78`、`src/kernel/config.rs:589`），保留 Pi 驱动接缝。`[agent.transcribe].provider` 默认 `none`，可选 `http` 或 `command`：`http` 为 OpenAI 兼容 multipart `POST /audio/transcriptions`（`response_format=text`，字段 `url` / `model` / `language` / `timeout_ms` / `max_output_bytes`，`api_key_env` 与 `api_key_file` 二选一，非回环必须 HTTPS，不跟重定向，失败 / 超时 / 超限 / 空输出失败，密钥不写工作区、日志或错误）；`command` 为无 shell argv（必须含 `{audio}`，可选 `{workspace}`，stdout 为转写文本）。`provider = "none"` 时非音频题照常，音频题在调用 driver 前失败、释放 claim 且不写答案；转写文本只写当前 attempt 工作区 `transcripts/<sha256>.txt`（`0600`，随工作区清理）并写入 `task.json` 的 `assets[].transcript` 与 prompt，不进 CAS、DB、事件或 `agent-pass` 输出；`listening_auto = true` 且 `provider = "none"` 在 Agent 启动预检失败。
 - 提交状态机（`study answer`）：在单事务内校验 claim、answer-set 与限额，登记 `write_intents`、把 run 置回 `running` 并写 worker 租约，出网提交后回查平台 `isPassed`；答案字节不进入 checkpoint、`write_intents`、事件、错误或日志。答错回到 `waiting(answer)` 并递增自动尝试次数。
 - 人工与自动共用同一入口：`study answer` 不要求 claim token，但存在有效 claim 时必须匹配；含 `unsupported` / 未开启听力自动 / 次数耗尽的题目仍可由人提交。
 
 ## 5 CLI、HTTP 与错误契约
 
-### 5.1 29 条 Agent 命令（来自 `xxt manifest`，`scope` 按 manifest 精确匹配）
+### 5.1 30 条 Agent 命令（来自 `xxt manifest`，`scope` 按 manifest 精确匹配）
 
 | 命令 id | CLI | scope | effect | durable | pauses |
 |---|---|---|---|---|---|
@@ -132,6 +143,7 @@ SQLite 单文件 `xxt.db`，WAL；连接级 PRAGMA：`journal_mode=WAL`、`synch
 | `homework.list` | `homework list` | read | read | 否 | |
 | `homework.show` | `homework show` | read | read | 否 | |
 | `homework.questions` | `homework questions` | read | read | 否 | |
+| `homework.result` | `homework result <course> <n>` | read | read | 否 | |
 | `homework.files` | `homework files` | read | materialize | 是 | rate,captcha,window,auth |
 | `homework.submit` | `homework submit` | act | write | 是 | captcha |
 | `study.start` | `study start` | act | write | 是 | answer,captcha,rate,window,manual,auth |
@@ -152,7 +164,7 @@ SQLite 单文件 `xxt.db`，WAL；连接级 PRAGMA：`journal_mode=WAL`、`synch
 | `schema` | `schema <id>` | read | read | 否 | |
 | `temp.clean` | `temp clean` | act | write | 否 | |
 
-`requires_profile=false` 的命令：`account.doctor`、`account.login`、`captcha.pending`、`captcha.answer`、`manifest`、`schema`、`temp.clean`；其余必须解析出 profile。本机 `--profile` 接受数字 id、名称或手机号（`src/cli/input.rs:149`）；HTTP `X-XXT-Profile` 只接受数字 id 或名称（`src/serve/http.rs:583`）。本机 `login` 可为新手机号建 profile；HTTP 的 `account.login` 必须已解析 profile，`act` key 不能新建或接管手机号（`src/packs/account.rs:131`）。
+`requires_profile=false` 的命令：`account.doctor`、`account.login`、`captcha.pending`、`captcha.answer`、`manifest`、`schema`、`temp.clean`；其余必须解析出 profile。管理命令 `serve`、`key create/list/revoke`、`notify test`、`agent run` 与 `mcp` 以及隐藏 `__worker` 不在 manifest，HTTP `/v1/commands/{id}` 不提供。本机管理面示例见 README 与 [../operations.md](../operations.md)。本机 `--profile` 接受数字 id、名称或手机号（`src/cli/input.rs:149`）；HTTP `X-XXT-Profile` 只接受数字 id 或名称（`src/serve/http.rs:583`）。本机 `login` 可为新手机号建 profile；HTTP 的 `account.login` 必须已解析 profile，`act` key 不能新建或接管手机号（`src/packs/account.rs:131`）。
 
 ### 5.2 HTTP API
 
@@ -183,6 +195,15 @@ SQLite 单文件 `xxt.db`，WAL；连接级 PRAGMA：`journal_mode=WAL`、`synch
 - 仅 `Transport`、`RateLimited`、`RiskControl` 标记 `retryable=true`；`WriteUnknown` 不重试（`crates/xxt-core/src/contract/v2/error.rs:246`）。
 - 退出码沿用 12 个非零码（`crates/xxt-core/src/contract/v2/error.rs:83`）：1 传输 / 内部、2 用法 / 输入、3 鉴权、4 解析漂移、5 写不确定、6 目标歧义 / 冲突、7 部分结果、8 平台挑战、9 等外部答案、10 风控 / 限流、130 中断。
 
+### 5.4 MCP stdio 服务（`xxt mcp`）
+
+- 传输：stdin / stdout 每行一条 JSON-RPC 2.0，单行上限 8 MiB；stdout 只写协议响应，诊断与错误写 stderr。不是 HTTP 路由，管理命令不在 manifest，不暴露为工具。
+- 工具：`tools/list` 来自本机 registry 或远程 `/v1/manifest`；工具名 `xxt_<命令 id 中 . 换 _>`，共 30 个；`description` 保留命令 id，`inputSchema` 为命令 args schema，`annotations` 带 `readOnlyHint` / `destructiveHint` / `idempotentHint`。
+- 协议版本：支持 `2025-11-25`（最新，未知版本回退到此）、`2025-06-18`、`2025-03-26`、`2024-11-05`；方法含 `initialize`、`ping`、`tools/list`、`tools/call` 与空 notification。
+- 运行模式：本机复用同一 dispatcher / Store / RuntimeServices；`--server` 复用 `RemoteClient`，`--key-file` 只与 `--server` 搭配；全局选项（`--profile`、`--data-dir`、`--config`、`--server`、`--key-file`）启动时生效，工具 `arguments` 只是命令参数。
+- 并发与退出：在途 `tools/call` 上限 16，待调度顶层调用上限 256，超出返回 JSON-RPC `-32603`「服务繁忙：待处理的 tools/call 已达上限」；stdin EOF 后宽限 200 ms 再取消剩余任务；stdout 写失败中止并退出非零。
+- 错误：未知工具返回 `-32602`；命令错误以 `tools/call` result 的 `isError: true` + `xxt.error/v1` JSON 文本返回，不回显密码、手机号等敏感参数。
+
 ## 6 配置与运行目标
 
 | 节 | 字段与默认值 |
@@ -195,20 +216,22 @@ SQLite 单文件 `xxt.db`，WAL；连接级 PRAGMA：`journal_mode=WAL`、`synch
 | `[agent]` | `enabled=false`、`driver=pi`、`profile=default`、`max_attempts=3`（1–10）、`claim_lease_s=600`（60–3600）、`pass_env=[]`、`audio_mode=transcribe`、`command.argv` |
 | `[agent.transcribe]` | `provider=none`（`none` / `http` / `command`）；`http` 配 `url` / `model` / 可选 `language` / `timeout_ms=60000`（1–300000）/ `max_output_bytes=1048576`（1–8388608）/ `api_key_env` 或 `api_key_file`；`command` 配 `argv`（须含 `{audio}`） |
 
-配置加载拒绝未知字段（`#[serde(deny_unknown_fields)]`）并一次收集全部字段错误；`secret_file` 在 Unix 要求权限 `0600`（`src/kernel/config.rs:242`、`src/kernel/config.rs:804`）。数据目录解析顺序：`--data-dir` > `XXT_HOME` > `[server].data_dir` > 平台默认（`src/kernel/config.rs:901`）；配置文件路径：`--config` 否则 `<data_dir>/config.toml`，默认路径缺文件用默认配置，显式路径缺文件报错。数据目录只放 `xxt.db`、`master.key`、`config.toml`、`serve.lock`（`src/kernel/config.rs:28`）。
+`mcp`、签到与 `homework.result` 没有独立配置项；MCP 使用全局 CLI 选项与同一数据目录。配置加载拒绝未知字段（`#[serde(deny_unknown_fields)]`）并一次收集全部字段错误；`secret_file` 在 Unix 要求权限 `0600`（`src/kernel/config.rs:242`、`src/kernel/config.rs:804`）。数据目录解析顺序：`--data-dir` > `XXT_HOME` > `[server].data_dir` > 平台默认（`src/kernel/config.rs:901`）；配置文件路径：`--config` 否则 `<data_dir>/config.toml`，默认路径缺文件用默认配置，显式路径缺文件报错。数据目录只放 `xxt.db`、`master.key`、`config.toml`、`serve.lock`（`src/kernel/config.rs:28`）。
 
 运行目标与边界：单节点 SQLite（WAL + 事务 + 租约）允许本机 CLI 与 serve 并存，serve 自身由 `serve.lock` 单实例；HTTP 默认只监听回环；body 日志脱敏；答案与验证码答案只在内存；不提供多租户或跨机共享临时目录。产品边界：手机端只做手机专属签到、位置选择与上传、向服务器派发刷课任务 / 查看状态 / 处理人工与验证码；手机不在本地执行刷课，刷课 worker 只在电脑或服务器运行。
 
 ## 7 实现状态与未验证项
 
-已实现且有离线测试覆盖（fixture、fake / replay transport、脚本化 HTTP mock；具体数量与最近一次运行见 [implementation-status.md](implementation-status.md)）：9 表 schema 与 v1→v2 迁移、Gate 六类预算与退避、runs 租约 / checkpoint / 写幂等、challenge 生命周期与 Solver 链、CAS / TempRoot / 主密钥、events / outbox / Webhook 签名与重试、29 条命令与 manifest / schema、HTTP 鉴权 / 作用域 / 限流 / 长轮询 / blob Range 与上传、本机与远程 CLI、Agent runner 工作区、音频转写与 driver 进程树清理、文档 / 阅读完成上报、签到三类命令。
+已实现且有离线测试覆盖（fixture、fake / replay transport、脚本化 HTTP mock；具体数量与最近一次运行见 [implementation-status.md](implementation-status.md)）：9 表 schema 与 v1→v2 迁移、Gate 六类预算与退避、runs 租约 / checkpoint / 写幂等与 worker 租约重新观察、challenge 生命周期与 Solver 链、通用 antispider / 9010 挑战、CAS / TempRoot / 主密钥、旧 quiz checkpoint 题干迁移 CAS、events / outbox / Webhook 签名与重试、30 条命令与 manifest / schema、HTTP 鉴权 / 作用域 / 限流 / 长轮询 / blob Range 与上传、本机与远程 CLI、MCP stdio 服务端、Agent runner 工作区、音频转写与 driver 进程树清理、文档 / 阅读完成上报、签到三类命令、`homework.result`。最近一次全量：27 个测试目标合计 545 passed / 0 failed / 1 ignored（另 0 用例 doc-tests）；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 
 未验证或明确降级：
 
-- 真实学习通账号只做有限验证：Document 2 个任务点写后卡片 `job` 字段消失，`checkin list` 只读 8 个 course / class 均成功但当前无活动；`checkin answer` 未真实提交，其余写提交、验证码验证与风控退避只有 fixture / mock 证据。
-- 真实听力页 fixture 缺失，类型 19 组合题仅由合成 fixture 与页面 JS 覆盖；`listening_auto` 默认 `false`，带音频题不自动认领但可人工作答。真实外部转写服务与 Pi 原生音频未打通（Pi 1.10.0 只有 text/image，无音频附件通道）。
-- 登录二次校验协议未取证：`purpose=login` 的 challenge 校验返回 `Unsupported`，不能自动续跑登录。
+- 真实学习通账号只做有限验证：Document 2 个任务点写后卡片 `job` 字段消失，`checkin list` 只读 8 个 course / class 均成功但当前无活动；`checkin answer` 未真实提交，`homework.result` 未在真实已批阅作业上验证，其余写提交、验证码验证与风控退避只有 fixture / mock 证据。
+- 真实听力页 fixture 缺失，类型 19 组合题仅由合成 fixture 与页面 JS 覆盖；`listening_auto` 默认 `false`，带音频题不自动认领但可人工作答。真实外部转写服务与 Pi 原生音频未打通：Pi 1.10.0 只有 text/image，`audio_mode = "native"` 对所有驱动拒绝，`http` / `command` 转写只有离线 mock / helper 验证。
+- 通用 antispider / 9010 图形挑战的 302 通过、202 错答与 302 跳登录归 `Auth` 的现网交互未实测（仅离线 mock）；登录二次校验协议未取证：`purpose=login` 的 challenge 校验返回 `Unsupported`，不能自动续跑登录。
 - `document` / `reading` 完成上报已实现；Reading 只有离线 fixture，未在真实页验证；未知类型 fail closed（`src/packs/study/worker.rs:299`），完成响应无正向标志按 `ParseDrift`。
+- `xxt mcp` 仅由本机与脚本化 HTTP mock 测试覆盖；真实 MCP 客户端、真实账号与外网远程未验证。
+- 旧 quiz checkpoint 题干迁移 CAS 与明文清理有回归测试；未在真实旧库上执行迁移。
 - 历史 work/view 结果页题目未解析；考试、AI 实践等核心外项保持原状。
 - M1 上报协议未决：`isdrag=3` 不翻 `isPassed`，`isdrag` 最终取值与 `multimedia/log` 全部必需参数未完全实证；`MAX_MEDIA_REPORTS=64` 上报仍未通过即失败，不冒充完成。
 - Pi / Codex 真机端到端未验证：driver 探测参数与隔离有假 driver 测试，未在真实 Pi / Codex 上跑完整认领 → 作答 → 提交。

@@ -1,17 +1,18 @@
 //! `StudyState`：study run 的 durable checkpoint 形状、题目策略与不变量。
 //!
 //! checkpoint 只放恢复所需的任务点状态、当前步、quiz 摘要与内部素材定位；不含 cookie、
-//! 密码、答案、URL 或敏感字段。题目集以序列化 JSON 字符串存在 `quiz.question_set` 里
-//! （validate_checkpoint 只检查 JSON 键名，不进入字符串内容），所以 `stem`/`options`
-//! 这类键不会触发禁键校验，也不必放宽内核的禁键表。
+//! 密码、答案、URL 或敏感字段。题目集（含题干、选项、答案文本）只存在 CAS，checkpoint
+//! 仅保留 `question_set_sha256` 与 `question_set_digest`，恢复时从 CAS 重读并复算摘要；
+//! 旧版 checkpoint 里的 `quiz.question_set` 明文只在迁移到 CAS 前于内存中兼容读取。
 
 use serde::{Deserialize, Serialize};
 use xxt_core::contract::v2::{
-    unsupported_summary, AssetRole, BlockedReason, Question, QuestionSet,
+    question_set_digest, unsupported_summary, AssetRole, BlockedReason, Question, QuestionSet,
 };
 
+use crate::kernel::cas::Cas;
 use crate::kernel::config::Config;
-use crate::kernel::error::KernelError;
+use crate::kernel::error::{ErrorCode, KernelError};
 use crate::kernel::runs::validate_checkpoint;
 use crate::kernel::store::Run;
 use crate::proto::model::{CardAttachment, Course};
@@ -219,8 +220,15 @@ pub struct QuizAssetSource {
 #[serde(deny_unknown_fields)]
 pub struct QuizState {
     pub task_point_key: String,
-    /// 序列化后的 `QuestionSet`（JSON 字符串）。
-    pub question_set: String,
+    /// 题目集 JSON 在 CAS 中的 sha256；checkpoint 不存题干/选项/答案文本。
+    #[serde(default)]
+    pub question_set_sha256: String,
+    /// 题目集的契约摘要；恢复时用它复核 CAS 内容。
+    #[serde(default)]
+    pub question_set_digest: String,
+    /// 旧版 checkpoint 的明文题目集字段：兼容解码，永不重新写出。
+    #[serde(default, rename = "question_set", skip_serializing)]
+    pub legacy_question_set: Option<String>,
     #[serde(default)]
     pub assets: Vec<QuizAssetSource>,
     #[serde(default)]
@@ -235,10 +243,46 @@ pub struct QuizState {
 }
 
 impl QuizState {
-    pub fn question_set(&self) -> Result<QuestionSet, KernelError> {
-        serde_json::from_str(&self.question_set).map_err(|err| {
-            KernelError::internal(format!("StudyState 里的题目集不是合法 JSON：{err}"))
-        })
+    /// 从 CAS 重读题目集；旧 checkpoint 尚未迁移时回退到内存里的明文副本。
+    pub fn question_set(&self, cas: &Cas, profile_id: i64) -> Result<QuestionSet, KernelError> {
+        if let Some(raw) = &self.legacy_question_set {
+            return serde_json::from_str(raw).map_err(|err| {
+                KernelError::internal(format!("StudyState 里的题目集不是合法 JSON：{err}"))
+            });
+        }
+        let blob = cas.verify(Some(profile_id), &self.question_set_sha256)?;
+        let bytes = std::fs::read(&blob.path)
+            .map_err(|err| KernelError::internal(format!("读取题目集 CAS 文件失败：{err}")))?;
+        let set: QuestionSet = serde_json::from_slice(&bytes)
+            .map_err(|err| KernelError::internal(format!("CAS 里的题目集不是合法 JSON：{err}")))?;
+        if !self.question_set_digest.is_empty()
+            && question_set_digest(&set) != self.question_set_digest
+        {
+            return Err(KernelError::new(
+                ErrorCode::BlobCorrupt,
+                "CAS 里的题目集摘要与 checkpoint 不一致",
+            ));
+        }
+        Ok(set)
+    }
+
+    /// 旧 checkpoint 的明文题目集迁移到 CAS；已是新形态时无操作。
+    pub fn migrate_legacy_question_set(
+        &mut self,
+        cas: &Cas,
+        profile_id: i64,
+    ) -> Result<(), KernelError> {
+        let Some(raw) = self.legacy_question_set.clone() else {
+            return Ok(());
+        };
+        let set: QuestionSet = serde_json::from_str(&raw).map_err(|err| {
+            KernelError::internal(format!("旧 checkpoint 里的题目集不是合法 JSON：{err}"))
+        })?;
+        let outcome = cas.put_bytes(Some(profile_id), raw.as_bytes(), None)?;
+        self.question_set_sha256 = outcome.blob.sha256;
+        self.question_set_digest = question_set_digest(&set);
+        self.legacy_question_set = None;
+        Ok(())
     }
 
     pub fn effective_limit(&self, config: &Config) -> u32 {
@@ -340,7 +384,19 @@ impl StudyState {
     }
 
     /// 序列化并过内核 checkpoint 校验（大小、JSON、禁键）。
+    ///
+    /// 旧版明文题目集尚未迁移到 CAS 时拒绝写出，避免静默丢失题目集或重新落库题干。
     pub fn encode(&self) -> Result<String, KernelError> {
+        if self
+            .quiz
+            .as_ref()
+            .is_some_and(|quiz| quiz.legacy_question_set.is_some())
+        {
+            return Err(KernelError::new(
+                ErrorCode::Conflict,
+                "quiz 题目集仍是旧 checkpoint 明文，先迁移到 CAS 再写回",
+            ));
+        }
         let text = serde_json::to_string(self)
             .map_err(|err| KernelError::internal(format!("StudyState 序列化失败：{err}")))?;
         validate_checkpoint(&text).map_err(KernelError::from)?;
@@ -400,12 +456,27 @@ impl StudyState {
         })
     }
 
+    /// 旧 checkpoint 的明文题目集迁移到 CAS（幂等）；供各写路径加载后调用。
+    pub fn migrate_legacy_quiz(&mut self, cas: &Cas, profile_id: i64) -> Result<(), KernelError> {
+        let Some(quiz) = self.quiz.as_mut() else {
+            return Ok(());
+        };
+        quiz.migrate_legacy_question_set(cas, profile_id)
+    }
+
     /// quiz 任务点全部通过时必须已无 quiz 等待；返回结果里的摘要。
-    pub fn quiz_question_set(&self) -> Result<Option<(String, QuestionSet)>, KernelError> {
+    pub fn quiz_question_set(
+        &self,
+        cas: &Cas,
+        profile_id: i64,
+    ) -> Result<Option<(String, QuestionSet)>, KernelError> {
         let Some(quiz) = &self.quiz else {
             return Ok(None);
         };
-        Ok(Some((quiz.task_point_key.clone(), quiz.question_set()?)))
+        Ok(Some((
+            quiz.task_point_key.clone(),
+            quiz.question_set(cas, profile_id)?,
+        )))
     }
 }
 

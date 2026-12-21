@@ -1,7 +1,7 @@
 //! 本机命令执行：Locations + Store + RuntimeServices + Registry(packs::commands()+builtins)
 //! + Dispatcher；profile 在进入 pack 前经 Store 解析。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
@@ -31,9 +31,19 @@ pub fn dispatcher() -> Result<Dispatcher, KernelError> {
     Ok(Dispatcher::new(registry))
 }
 
+/// 并发打开同一 SQLite 文件时依次完成 pragma/迁移，避免多个连接在锁上互相重试。
+static STORE_OPEN_LOCK: Mutex<()> = Mutex::new(());
+
+fn open_store(path: &std::path::Path) -> Result<Store, KernelError> {
+    let _guard = STORE_OPEN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Store::open(path).map_err(KernelError::from)
+}
+
 /// 构造运行时服务：Gate 与 Context 各自持有独立 Store 连接，指向同一 SQLite 文件。
 pub fn services(locations: &Locations) -> Result<Arc<RuntimeServices>, KernelError> {
-    let gate_store = Store::open(locations.db_file()).map_err(KernelError::from)?;
+    let gate_store = open_store(&locations.db_file())?;
     let gate = Arc::new(Gate::new(gate_store));
     let secrets = Arc::new(Secrets::from_locations(locations)?);
     let solvers = Arc::new(SolverChain::from_global_config(&locations.config)?);
@@ -56,15 +66,55 @@ pub fn context(locations: &Locations, store: Store) -> Result<Context, KernelErr
 
 /// 执行一条本机命令。`profile` 为 `--profile` 原值；解析失败直接返回错误，不绕过 pack 校验。
 pub async fn invoke(cli: &Cli, id: &str, args: Value) -> Result<Value, KernelError> {
+    let dispatcher = dispatcher()?;
+    invoke_with_dispatcher(cli, id, args, &dispatcher).await
+}
+
+/// 复用已构造的 Dispatcher 执行本机命令（MCP 服务端启动时已构建一次）。
+pub async fn invoke_with_dispatcher(
+    cli: &Cli,
+    id: &str,
+    args: Value,
+    dispatcher: &Dispatcher,
+) -> Result<Value, KernelError> {
     let locations = locations(cli)?;
-    let store = Store::open(locations.db_file()).map_err(KernelError::from)?;
+    let services = services(&locations)?;
+    invoke_with_services(cli, id, args, dispatcher, &locations, services).await
+}
+
+/// 复用已构造的 Dispatcher 与 RuntimeServices（MCP 本机模式共享同一套服务）。
+pub async fn invoke_with_shared_services(
+    cli: &Cli,
+    id: &str,
+    args: Value,
+    dispatcher: &Dispatcher,
+    services: Arc<RuntimeServices>,
+) -> Result<Value, KernelError> {
+    let locations = locations(cli)?;
+    invoke_with_services(cli, id, args, dispatcher, &locations, services).await
+}
+
+async fn invoke_with_services(
+    cli: &Cli,
+    id: &str,
+    args: Value,
+    dispatcher: &Dispatcher,
+    locations: &Locations,
+    services: Arc<RuntimeServices>,
+) -> Result<Value, KernelError> {
+    let store = open_store(&locations.db_file())?;
     let profile_id = cli
         .profile
         .as_deref()
         .map(|raw| resolve_profile_id(&store, raw))
         .transpose()?;
-    let mut ctx = context(&locations, store)?;
-    let dispatcher = dispatcher()?;
+    let mut ctx = Context::new(
+        store,
+        TempRoot::new(),
+        Arc::new(SystemClock),
+        locations.config.clone(),
+    )
+    .with_services(services);
     let mut request = CommandRequest::new(id, args, InvocationSource::Local);
     if let Some(profile_id) = profile_id {
         request = request.with_profile(profile_id);
@@ -75,7 +125,7 @@ pub async fn invoke(cli: &Cli, id: &str, args: Value) -> Result<Value, KernelErr
 /// 隐藏 `__worker <run-id>`：直接复用 control pack 的公共 worker 入口。
 pub async fn worker(cli: &Cli, run_id: &str) -> Result<Value, KernelError> {
     let locations = locations(cli)?;
-    let store = Store::open(locations.db_file()).map_err(KernelError::from)?;
+    let store = open_store(&locations.db_file())?;
     let mut ctx = context(&locations, store)?;
     let status = crate::packs::control::run_worker(&mut ctx, run_id).await?;
     serde_json::to_value(status)

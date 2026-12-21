@@ -13,6 +13,7 @@ use xxt_core::contract::v2::{
     StudyPauseReason, StudyPauseVersion, StudyPending, StudyPendingVersion, StudyStartOutput,
 };
 
+use crate::kernel::cas::Cas;
 use crate::kernel::command::{BoxFuture, Command, CommandMeta, TypedCommand};
 use crate::kernel::dispatcher::{Context, InvocationSource};
 use crate::kernel::error::{ErrorCode, KernelError};
@@ -20,7 +21,9 @@ use crate::kernel::events::{append_in_tx, EventPayload};
 use crate::kernel::registry::Registry;
 use crate::kernel::runs::{input_digest, sha256_hex, CreateRun, Runs};
 use crate::kernel::store::runs::{run_for_profile_in, run_in, update_run_if_state_in, RunUpdate};
-use crate::kernel::store::{RunKind as StoreRunKind, RunState as StoreRunState, WaitingReason};
+use crate::kernel::store::{
+    Run, RunKind as StoreRunKind, RunState as StoreRunState, WaitingReason,
+};
 use crate::packs::library::common::resolve_course;
 
 use super::quiz::{resume_study_run, submit_study_answer};
@@ -250,7 +253,8 @@ async fn start_async(
             .get_for_profile(profile_id, &run_id)
             .map_err(map_run_error)?;
         let state = StudyState::from_run(&run)?;
-        if let Some((_, set)) = state.quiz_question_set()? {
+        let cas = Cas::new(ctx.temp.clone());
+        if let Some((_, set)) = state.quiz_question_set(&cas, profile_id)? {
             return Ok(StudyStartOutput::QuestionSet(set));
         }
     }
@@ -274,6 +278,7 @@ async fn pending_async(ctx: &mut Context) -> Result<StudyPending, KernelError> {
         .store
         .list_runs(profile_id, Some(StoreRunState::Waiting))?;
     let events_cursor = ctx.store.latest_event_seq(profile_id)?;
+    let cas = Cas::new(ctx.temp.clone());
     let mut items = Vec::new();
     for run in runs {
         if run.kind != StoreRunKind::Study || run.waiting_reason != Some(WaitingReason::Answer) {
@@ -289,7 +294,7 @@ async fn pending_async(ctx: &mut Context) -> Result<StudyPending, KernelError> {
         if point.kind != super::state::TaskKind::Quiz || point.key != quiz.task_point_key {
             continue;
         }
-        let set = quiz.question_set()?;
+        let set = quiz.question_set(&cas, profile_id)?;
         let policy = quiz_policy(quiz, &set, &ctx.config);
         let claimable = policy.claimable() && !has_valid_claim(&run, now);
         items.push(PendingQuiz {
@@ -384,6 +389,20 @@ fn release_claim(
     })
 }
 
+fn persist_migrated_waiting_checkpoint(
+    tx: &rusqlite::Connection,
+    run_id: &str,
+    run: &Run,
+    state: &StudyState,
+    now: i64,
+) -> Result<(), KernelError> {
+    let checkpoint = state.encode()?;
+    let mut values = RunUpdate::from_run(run);
+    values.checkpoint = &checkpoint;
+    update_run_if_state_in(tx, run_id, StoreRunState::Waiting, &values, now)?;
+    Ok(())
+}
+
 fn claim_next(
     ctx: &mut Context,
     profile_id: i64,
@@ -391,6 +410,7 @@ fn claim_next(
     lease_secs: u32,
 ) -> Result<AgentClaim, KernelError> {
     let now = ctx.now();
+    let cas = Cas::new(ctx.temp.clone());
     let tx = ctx.store.begin_immediate()?;
     let ids: Vec<String> = if let Some(run_id) = only_run {
         let run = run_for_profile_in(&tx, profile_id, run_id)?.ok_or_else(|| {
@@ -430,21 +450,45 @@ fn claim_next(
         {
             continue;
         }
-        let state = StudyState::from_run(&run)?;
+        let mut state = StudyState::from_run(&run)?;
+        let migrated_legacy = state
+            .quiz
+            .as_ref()
+            .is_some_and(|quiz| quiz.legacy_question_set.is_some());
+        state.migrate_legacy_quiz(&cas, profile_id)?;
         let Some(quiz) = state.quiz.as_ref() else {
+            if migrated_legacy {
+                persist_migrated_waiting_checkpoint(&tx, run_id, &run, &state, now)?;
+            }
             continue;
         };
         let Some(point) = state.current_task() else {
+            if migrated_legacy {
+                persist_migrated_waiting_checkpoint(&tx, run_id, &run, &state, now)?;
+            }
             continue;
         };
         if point.kind != super::state::TaskKind::Quiz || point.key != quiz.task_point_key {
+            if migrated_legacy {
+                persist_migrated_waiting_checkpoint(&tx, run_id, &run, &state, now)?;
+            }
             continue;
         }
-        let set = quiz.question_set()?;
+        let set = quiz.question_set(&cas, profile_id)?;
         let policy = quiz_policy(quiz, &set, &ctx.config);
         match policy.blocked_reason {
             Some(xxt_core::contract::v2::BlockedReason::Unsupported)
             | Some(xxt_core::contract::v2::BlockedReason::ListeningAutoDisabled) => {
+                if migrated_legacy {
+                    let checkpoint = state.encode()?;
+                    let mut values = RunUpdate::from_run(&run);
+                    values.checkpoint = &checkpoint;
+                    let changed =
+                        update_run_if_state_in(&tx, run_id, StoreRunState::Waiting, &values, now)?;
+                    if !changed {
+                        continue;
+                    }
+                }
                 continue;
             }
             Some(xxt_core::contract::v2::BlockedReason::Exhausted) => {
@@ -479,12 +523,24 @@ fn claim_next(
                         now,
                     )?;
                     wrote_event = true;
+                } else if migrated_legacy {
+                    let checkpoint = state.encode()?;
+                    let mut values = RunUpdate::from_run(&run);
+                    values.checkpoint = &checkpoint;
+                    let changed =
+                        update_run_if_state_in(&tx, run_id, StoreRunState::Waiting, &values, now)?;
+                    if !changed {
+                        continue;
+                    }
                 }
                 continue;
             }
             None => {}
         }
         if run.lease_owner.is_some() && run.lease_until.is_some_and(|until| until > now) {
+            if migrated_legacy {
+                persist_migrated_waiting_checkpoint(&tx, run_id, &run, &state, now)?;
+            }
             continue;
         }
         let limit = quiz.effective_limit(&ctx.config);

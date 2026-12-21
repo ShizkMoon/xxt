@@ -179,7 +179,59 @@ sudo rm -f /var/lib/xxt/xxt.db-wal /var/lib/xxt/xxt.db-shm
 sudo systemctl start xxt
 ```
 
-## 8 安全清单
+## 8 运行示例与边界
+
+### 8.1 serve 运行边界
+
+```bash
+XXT_HOME=/var/lib/xxt xxt --config /etc/xxt/xxt.toml serve
+```
+
+- `serve` 单实例（`serve.lock`），默认监听 `127.0.0.1:7777`；非回环监听必须显式 `--allow-insecure`，且进程不内置 TLS，由本机反代终止 TLS。生产只暴露 443 反代，不直接暴露 7777。
+- 管理命令 `serve`、`key create/list/revoke`、`notify test`、`agent run`、`mcp` 不在 manifest；HTTP `/v1/commands/{id}` 不提供这些命令。`/v1/manifest` 按 key scope 过滤。
+- 请求体上限 1 MiB，读取总超时 15 s，blob 上传 300 s，最多 64 并发连接（超出 503），每 key 默认 120 req/min；停机排空连接 2 s，整体停机等待上限 8 s。
+- 启动自检失败或后台角色异常退出时 `/readyz` 返回 503 并触发优雅停机；日志写 stderr，请求 body 不写日志。
+- 内嵌 Agent 仅在 `[agent] enabled = true` 时启动；`listening_auto = true` 且 `provider = "none"`、`audio_mode = "native"` 或 driver 不可用时，serve 在建监听前预检失败。
+
+### 8.2 签到
+
+```bash
+xxt --config /etc/xxt/xxt.toml checkin list <course_id> <class_id> --profile <profile>
+xxt --config /etc/xxt/xxt.toml checkin location --profile <profile>
+xxt --config /etc/xxt/xxt.toml checkin location --latitude <lat> --longitude <lon> --address '<地址>' --profile <profile>
+xxt --config /etc/xxt/xxt.toml checkin answer <course_id> <class_id> <active_id> --profile <profile>
+```
+
+- `checkin list` 只读实时拉取 `activelist`，不缓存；仅返回签到类且 `status=1` 的活动。
+- `checkin answer` 只允许 `otherId=0` 且签到信息严格确认 `ifphoto=0`（相关开关为 0）的直接点击，或 `otherId=4` 使用当前 profile 已保存位置；`otherId` 2 / 3 / 5 / 未知、`ifphoto=1` 或无法确认、人脸 / 拍照 / 二维码 / 手势 / 密码返回 `PhoneOnly`，未保存位置返回 `LocationRequired`。
+- 写请求单发不重放，超时或 5xx 为 `WriteUnknown`；不写 `events` / `outbox`。位置只存 `checkin_locations`，不回显、不进日志或事件，随 profile 级联删除。
+- 手机端仅做手机专属签到、位置选择与上传、向服务器派发刷课任务 / 查看状态 / 处理人工与验证码；手机不在本地执行刷课。
+
+### 8.3 音频转写
+
+默认 `[agent] audio_mode = "transcribe"`、`[agent.transcribe].provider = "none"`：非音频题照常处理，带音频题自动任务不调用 driver、释放 claim、不写答案；人工 `study answer` 仍可提交。`audio_mode = "native"` 当前对所有驱动在配置 / 启动预检拒绝（Pi 1.10.0 只有 text / image）。
+
+启用外部转写时按 [deploy/xxt.toml.example](../deploy/xxt.toml.example) 配置 `[agent.transcribe]`：
+
+- `http`：OpenAI 兼容 `POST /audio/transcriptions`（multipart，`response_format=text`），必填 `url` / `model`，可选 `language` / `timeout_ms`（默认 60000，1–300000）/ `max_output_bytes`（默认 1048576，1–8388608），`api_key_env` 与 `api_key_file` 二选一；非回环必须 HTTPS，不跟重定向，失败 / 超时 / 超限 / 空输出失败。
+- `command`：无 shell argv，必须包含 `{audio}`，可选 `{workspace}`；stdout 为转写文本。
+- `[study] listening_auto = true` 时自动认领带音频题；`provider = "none"` 时 `xxt agent run` 启动预检失败，内嵌 Agent 启用时 `xxt serve` 启动预检失败。
+- 转写文本只写当前 attempt 工作区 `transcripts/<sha256>.txt`（`0600`，随工作区清理），不进 CAS、DB、事件或 `agent-pass`；密钥不写工作区、日志或错误。
+
+### 8.4 MCP stdio
+
+```bash
+XXT_HOME=/var/lib/xxt xxt --config /etc/xxt/xxt.toml --profile <profile> mcp
+xxt --server https://xxt.example.invalid --key-file ~/.config/xxt/api.key --profile <profile> mcp
+```
+
+- 本机模式复用同一数据目录 / dispatcher；`--server` 复用 `RemoteClient`；`--key-file` 只与 `--server` 搭配。
+- stdin / stdout 每行一条 JSON-RPC 2.0，单行上限 8 MiB；stdout 只写协议响应，诊断与错误写 stderr；不是 HTTP 路由。
+- 工具来自 manifest（`xxt_<命令 id 中 . 换 _>`，共 30 个），管理命令不暴露；协议版本 2025-11-25 / 2025-06-18 / 2025-03-26 / 2024-11-05。
+- 在途 `tools/call` 上限 16，待调度顶层调用上限 256（超出返回 `-32603`「服务繁忙：待处理的 tools/call 已达上限」）；stdin EOF 后宽限 200 ms 再取消剩余任务；未知工具返回 `-32602`；命令错误以 `isError: true` + `xxt.error/v1` JSON 文本返回，不回显密码、手机号等敏感参数。
+- 不要把 `xxt mcp` 直接暴露到网络；远程访问走 HTTPS `xxt serve` + `--server`。
+
+## 9 安全清单
 
 - 配置与密钥：`xxt.toml` 不含明文密钥；`secret_file` 与 `master.key` 权限 `0600` 且属主为服务用户；systemd drop-in 里的环境变量文件 `0640`。
 - 网络：serve 监听 `127.0.0.1:7777`；公网只开 443 给反代；反代屏蔽 `/metrics` 或 `--metrics off`；不把 7777 直接暴露公网。
@@ -189,9 +241,11 @@ sudo systemctl start xxt
 - 账号：密码只经 TTY 或 stdin 进入，不落盘；日志与错误不含密码、cookie、答案、验证码答案与 key。
 - 临时目录：`/tmp/xxt` 目录 `0700`、文件 `0600`；同机共享时只给同一用户读写；不要用共享卷跨机挂载。
 - 签到位置与转写：`checkin_locations` 坐标与地址按 profile 隔离、随 profile 级联删除，不写入日志或事件；转写文本只写入当前 attempt 工作区 `transcripts/<sha256>.txt`（`0600`），随工作区清理，不进入 CAS、数据库、事件或 CLI 输出。
+- MCP：`xxt mcp` 只经本机 stdio 或 HTTPS `--server` 使用；远程 key 文件权限 `0600`；stdout 只写协议响应，诊断不输出敏感参数；管理命令不在 manifest，不暴露为工具。
+- 批阅结果与挑战：`homework.result` 只读不写库，结果可能含正确答案，按敏感数据对待；通用 antispider challenge context 加密存储，验证码答案只在内存经过，不写库或日志。
 - 升级：保留上一版二进制与升级前数据库备份。
 
-## 9 故障排查
+## 10 故障排查
 
 | 错误码 | 退出码 | HTTP | 常见原因与处理 |
 |---|---|---|---|
@@ -229,3 +283,7 @@ sudo systemctl start xxt
 - **`agent.pass_env` 校验失败**：禁止透传 `XXT_*`、`CHAOXING_*`；只列模型凭据变量名。
 - **同机 CLI 与 serve 看不到同一临时资产**：确认两者使用同一用户、同一系统临时目录，且 serve 未开 `PrivateTmp`。
 - **`xxt notify test` 退出码 1**：输出对象里 `delivered=false`，看 `status` 与 `error`；检查 URL、secret 与接收端。
+- **通用 antispider / 9010 挑战**：study 写路径遇 9010 时创建绑定 run 的 platform challenge（scope `study.antispider:<run_id>:<task_point_key>`，TTL 300 s）；`captcha pending` 取图，`captcha answer` 交码。302 跳登录归 `Auth` 且不计 attempts，跳 antispider 归 `Captcha`；202 错答使 `attempts+1`，未达上限回 `pending`，达上限 `failed`。现网交互未实测。
+- **`homework result` 返回 `Conflict`**：作业未提交，或待批阅 / 旧版只读查看页不提供评分标记；先用 `homework show` 查看状态，待教师批阅后再试。
+- **`xxt mcp` 返回 JSON-RPC 错误**：未知工具为 `-32602`；待调度 `tools/call` 超过 256 返回 `-32603`「服务繁忙：待处理的 tools/call 已达上限」，在途上限 16；stdout 只输出协议响应，诊断看 stderr。
+- **`xxt serve` 内嵌 Agent 启动预检失败**：`[agent] enabled = true` 且 `listening_auto = true` 但转写 `provider = "none"`、`audio_mode = "native"` 或 driver 不可用；修正转写 / driver 配置，或关闭 `listening_auto` / `enabled`。

@@ -2,6 +2,7 @@
 # 拷贝到 /etc/xxt/xxt.toml 或 <数据目录>/config.toml。所有字段都有默认值，未出现的节按默认值处理。
 # 未知字段与越界值在加载时直接报 ConfigInvalid；错误信息带点分字段路径。
 # 配置本身不放密钥：只写 secret_file / api_key_file（0600，属主为运行 xxt 的用户）或 secret_env / api_key_env（环境变量名）。
+# checkin 与 MCP 没有独立配置项：签到位置存数据库，MCP 使用 CLI 全局选项与同一数据目录；homework.result 只读无配置。
 
 [server]
 # 只监听回环，由本机 Caddy / Nginx 反代终止 TLS。

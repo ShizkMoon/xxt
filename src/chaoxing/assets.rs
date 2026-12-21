@@ -379,6 +379,7 @@ async fn fetch_once(
         referer: referer.map(str::to_owned),
         cookies: session.jar().pairs(),
         path: dest.to_path_buf(),
+        max_bytes: None,
     };
     let scope = binary_scope(url);
     platform
