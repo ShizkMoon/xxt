@@ -4,10 +4,13 @@
 //! 只服务 v2 内核与 surface，schema 版本字符串按设计保持 `xxt.*/v1`。所有 JSON Schema
 //! 由 `schemars` 从这些类型派生，不手写第二份。
 
+pub mod account;
 pub mod challenge;
+pub mod diagnostic;
 pub mod error;
 pub mod events;
 pub mod manifest;
+pub mod result;
 pub mod schema;
 
 use std::borrow::Cow;
@@ -18,13 +21,18 @@ use serde::de::{Deserializer, Error as DeError, Visitor};
 use serde::Serialize;
 use serde::{Deserialize, Serializer};
 
+pub use account::{
+    AccountGateStatus, AccountProbeStatus, AccountProfileStatus, AccountRunStatus, AccountStatus,
+};
 pub use challenge::{
     ChallengeAsset, ChallengeList, ChallengePayload, ChallengePending, ChallengePurpose,
     ChallengeResponse, ChallengeResult, ChallengeState, SolverAnswer, SolverAsset, SolverRequest,
 };
+pub use diagnostic::{Diagnostic, DiagnosticCheck};
 pub use error::{ErrorBody, ErrorCode, ErrorEnvelope, NextStep};
 pub use events::EventType;
 pub use manifest::{Effect, Manifest, ManifestCommand, PauseKind, SchemaPart, SchemaRef, Scope};
+pub use result::{AccountLoginOutput, CommandResult, ProfileSummary, SessionSummary};
 pub use schema::SchemaDoc;
 
 /// 只认一个固定字符串的版本字段：反序列化拒收别的版本号，JSON Schema 是 `const`。
@@ -104,3 +112,6 @@ fixed_version!(ChallengeListVersion, "xxt.challenge-list/v1");
 fixed_version!(ChallengeResultVersion, "xxt.challenge-result/v1");
 fixed_version!(SolverRequestVersion, "xxt.solver-request/v1");
 fixed_version!(SolverAnswerVersion, "xxt.solver-answer/v1");
+fixed_version!(ResultVersion, "xxt.result/v1");
+fixed_version!(AccountStatusVersion, "xxt.account-status/v1");
+fixed_version!(DiagnosticVersion, "xxt.diagnostic/v1");

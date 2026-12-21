@@ -57,6 +57,36 @@ pub enum StoreError {
     InvalidInput(String),
 }
 
+impl From<StoreError> for crate::kernel::error::KernelError {
+    fn from(err: StoreError) -> Self {
+        use crate::kernel::error::{ErrorCode, KernelError};
+        match err {
+            StoreError::NotFound { entity, id } => {
+                KernelError::new(ErrorCode::NotFound, format!("找不到 {entity}：{id}"))
+            }
+            StoreError::Conflict { entity, detail } => {
+                KernelError::new(ErrorCode::Conflict, format!("{entity} 冲突：{detail}"))
+            }
+            StoreError::CaptchaUnavailable { id, state } => KernelError::new(
+                ErrorCode::Conflict,
+                format!("验证码 {id} 当前不可操作（状态 {state}）"),
+            )
+            .with_details(serde_json::json!({ "state": state })),
+            StoreError::LeaseLost { entity, id } => {
+                KernelError::new(ErrorCode::Conflict, format!("{entity} 租约已失效：{id}"))
+            }
+            StoreError::InvalidInput(message) => KernelError::new(ErrorCode::InvalidArgs, message),
+            StoreError::SchemaTooNew { found, supported } => KernelError::internal(format!(
+                "库 schema 版本 {found} 高于程序支持的 {supported}：请升级 xxt"
+            )),
+            StoreError::Io { path, source } => {
+                KernelError::internal(format!("数据目录 IO 错误（{path}）：{source}"))
+            }
+            StoreError::Sqlite(err) => KernelError::internal(format!("数据库错误：{err}")),
+        }
+    }
+}
+
 /// 一个打开的库连接。`Connection` 不是 `Sync`，并发场景下每个线程各开一个 `Store`；
 /// WAL、`busy_timeout` 与 `IMMEDIATE` 事务负责跨连接协调。
 pub struct Store {
@@ -82,6 +112,22 @@ impl Store {
 
     pub(super) fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    /// 数据库健康检查：能读且 `user_version` 与当前支持版本一致（`account doctor` 用）。
+    pub fn check_health(&self) -> Result<(), StoreError> {
+        self.conn
+            .query_row("SELECT 1", [], |row| row.get::<_, i64>(0))?;
+        let version: i32 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version != schema::SCHEMA_VERSION {
+            return Err(StoreError::SchemaTooNew {
+                found: version,
+                supported: schema::SCHEMA_VERSION,
+            });
+        }
+        Ok(())
     }
 }
 

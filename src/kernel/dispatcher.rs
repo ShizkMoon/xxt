@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use crate::kernel::config::Config;
 use crate::kernel::error::KernelError;
 use crate::kernel::registry::{Registry, RegistryError};
+use crate::kernel::services::RuntimeServices;
 use crate::kernel::store::Store;
 use crate::kernel::temp::TempRoot;
 use crate::kernel::Clock;
@@ -23,6 +24,12 @@ pub struct Context {
     pub temp: TempRoot,
     pub clock: Arc<dyn Clock>,
     pub config: Config,
+    /// 共享运行时服务；内置命令不需要，能力包命令通过 [`Context::require_services`] 取用。
+    pub services: Option<Arc<RuntimeServices>>,
+    /// 本次调用的已解析 profile（由 dispatcher 从 `CommandRequest` 写入）。
+    profile_id: Option<i64>,
+    /// 本次调用来源（由 dispatcher 从 `CommandRequest` 写入；默认 `Local`）。
+    source: InvocationSource,
 }
 
 impl Context {
@@ -32,12 +39,38 @@ impl Context {
             temp,
             clock,
             config,
+            services: None,
+            profile_id: None,
+            source: InvocationSource::Local,
         }
+    }
+
+    /// 注入共享服务（组合根调用）。
+    pub fn with_services(mut self, services: Arc<RuntimeServices>) -> Self {
+        self.services = Some(services);
+        self
     }
 
     /// 当前 Unix 整秒（经注入的 `Clock`）。
     pub fn now(&self) -> i64 {
         self.clock.now_unix()
+    }
+
+    /// 本次调用的已解析 profile id。
+    pub fn profile_id(&self) -> Option<i64> {
+        self.profile_id
+    }
+
+    /// 本次调用来源。
+    pub fn source(&self) -> InvocationSource {
+        self.source
+    }
+
+    /// 取共享服务；未注入时返回内部错误（组合根漏装配）。
+    pub fn require_services(&self) -> Result<Arc<RuntimeServices>, KernelError> {
+        self.services.clone().ok_or_else(|| {
+            KernelError::internal("该命令需要运行时服务：请通过 Context::with_services 注入")
+        })
     }
 }
 
@@ -133,10 +166,17 @@ impl Dispatcher {
             return Err(KernelError::invalid_args(message).with_details(Value::Array(details)));
         }
 
-        entry
+        let previous_profile = ctx.profile_id;
+        let previous_source = ctx.source;
+        ctx.profile_id = request.profile_id;
+        ctx.source = request.source;
+        let outcome = entry
             .command
             .invoke(ctx, &self.registry, request.args)
-            .await
+            .await;
+        ctx.profile_id = previous_profile;
+        ctx.source = previous_source;
+        outcome
     }
 }
 

@@ -1,0 +1,14 @@
+//! Chaoxing 平台适配层（v2）：Gate 授权出网、加密会话池、挑战校验。
+
+pub mod platform;
+pub mod transport;
+
+pub use platform::{
+    decode_cookies, encode_cookies, mask_phone, ChallengeVerifier, LoginInput, Platform,
+    PlatformLogin, ProbeOutcome, ProtoChallengeVerifier, VerifyDecision, VerifyRequest,
+    COOKIE_AAD_PREFIX, LOGIN_GATE_PROFILE_ID,
+};
+pub use transport::{
+    AuthorizedTransport, GateTransport, HttpAuthorizedTransport, RecordedCall, ReplayReply,
+    ReplayTransport, MAX_INLINE_GATE_WAIT_MS,
+};

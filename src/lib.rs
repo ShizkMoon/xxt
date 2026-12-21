@@ -4,6 +4,7 @@
 //! 反向只通过 trait 注入（`Transport`、`CheckpointStore`/`EventSink`/`AnswerSource`）。
 
 pub mod app;
+pub mod chaoxing;
 pub mod cli;
 pub mod config;
 pub mod contract;
@@ -11,6 +12,7 @@ pub mod creds;
 pub mod doctor;
 pub mod engine;
 pub mod kernel;
+pub mod packs;
 pub mod proto;
 pub mod run;
 pub mod store;

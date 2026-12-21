@@ -48,6 +48,64 @@ impl Store {
             .optional()?)
     }
 
+    /// 列出全部 profile，按 id 升序（`account status` 无选中 profile 时用）。
+    pub fn list_profiles(&self) -> Result<Vec<Profile>, StoreError> {
+        let mut stmt = self
+            .conn()
+            .prepare(&format!("SELECT {COLUMNS} FROM profiles ORDER BY id ASC"))?;
+        let rows = stmt.query_map([], profile_row)?;
+        let mut profiles = Vec::new();
+        for row in rows {
+            profiles.push(row?);
+        }
+        Ok(profiles)
+    }
+
+    /// 新手机号首次登录成功时一次性写入，`last_login_at` 为本次登录时刻。
+    pub fn create_profile_logged_in(
+        &mut self,
+        new: NewProfile,
+        now: i64,
+    ) -> Result<Profile, StoreError> {
+        self.conn()
+            .execute(
+                "INSERT INTO profiles (phone, name, uid, fid, cookie_blob_enc, created_at, last_login_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                params![new.phone, new.name, new.uid, new.fid, new.cookie_blob_enc, now],
+            )
+            .map_err(|err| map_write_error("profiles", err))?;
+        let id = self.conn().last_insert_rowid();
+        self.profile(id)?.ok_or_else(|| StoreError::NotFound {
+            entity: "profiles",
+            id: id.to_string(),
+        })
+    }
+
+    /// 会话探测 / 校验后 cookie 轮换：只替换密文，不改 `last_login_at` 与其他字段。
+    pub fn update_profile_cookies(
+        &mut self,
+        id: i64,
+        cookie_blob_enc: &[u8],
+    ) -> Result<Profile, StoreError> {
+        let changed = self
+            .conn()
+            .execute(
+                "UPDATE profiles SET cookie_blob_enc = ?2 WHERE id = ?1",
+                params![id, cookie_blob_enc],
+            )
+            .map_err(|err| map_write_error("profiles", err))?;
+        if changed == 0 {
+            return Err(StoreError::NotFound {
+                entity: "profiles",
+                id: id.to_string(),
+            });
+        }
+        self.profile(id)?.ok_or_else(|| StoreError::NotFound {
+            entity: "profiles",
+            id: id.to_string(),
+        })
+    }
+
     /// 按手机号读；没有返回 `None`。
     pub fn profile_by_phone(&self, phone: &str) -> Result<Option<Profile>, StoreError> {
         Ok(self

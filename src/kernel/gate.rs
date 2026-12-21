@@ -213,7 +213,9 @@ pub struct GateSnapshot {
 
 /// 账号闸门。一个实例持有一个 `Store` 连接，跨进程共享由 SQLite 事务保证。
 pub struct Gate {
-    store: Store,
+    // Gate 经 Arc 跨线程/跨请求共享，每次取用 Store 的短临界区由该 Mutex 串行化；
+    // rusqlite `Connection` 是 Send 但不是 Sync。
+    store: Mutex<Store>,
     clock: Arc<dyn GateClock>,
     budgets: [Budget; 6],
     jitter: Mutex<StdRng>,
@@ -247,7 +249,7 @@ impl Gate {
         budgets: [Budget; 6],
     ) -> Self {
         Self {
-            store,
+            store: Mutex::new(store),
             clock,
             budgets,
             jitter: Mutex::new(StdRng::seed_from_u64(JITTER_SEED)),
@@ -279,7 +281,11 @@ impl Gate {
             return Err(GateError::InvalidInput("scope 不能为空".to_string()));
         }
         let now = self.clock.now_ms();
-        let tx = Transaction::new_unchecked(self.store.conn(), TransactionBehavior::Immediate)?;
+        let store = self
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate)?;
         let rows = load_scope_rows(&tx, profile_id, scope)?;
         let mut active_backoff: Option<(i64, i64)> = None;
         for row in &rows {
@@ -362,7 +368,11 @@ impl Gate {
             return Err(GateError::InvalidInput("scope 不能为空".to_string()));
         }
         let now = self.clock.now_ms();
-        let tx = Transaction::new_unchecked(self.store.conn(), TransactionBehavior::Immediate)?;
+        let store = self
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate)?;
         let existing: Option<(i64, Option<i64>, i64)> = tx
             .query_row(
                 "SELECT next_at, backoff_until, strikes FROM gates
@@ -412,7 +422,11 @@ impl Gate {
         if scope.is_empty() {
             return Err(GateError::InvalidInput("scope 不能为空".to_string()));
         }
-        let tx = Transaction::new_unchecked(self.store.conn(), TransactionBehavior::Immediate)?;
+        let store = self
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE gates SET strikes = 0, backoff_until = NULL
              WHERE profile_id = ?1 AND scope = ?2",
@@ -429,7 +443,11 @@ impl Gate {
                 "profile_id 必须为正整数：{profile_id}"
             )));
         }
-        let mut stmt = self.store.conn().prepare(
+        let store = self
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stmt = store.conn().prepare(
             "SELECT scope, class, next_at, backoff_until, strikes FROM gates
              WHERE profile_id = ?1 ORDER BY scope ASC, class ASC",
         )?;

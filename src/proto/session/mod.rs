@@ -215,6 +215,14 @@ impl<T: Transport> Session<T> {
         let mut attempt = 0usize;
         loop {
             let outcome = self.transport.send(request.clone()).await;
+            // Gate / 包装层把限流与 401 直接编码成 Risk / Auth：立即上抛，避免按读退避
+            // 4/15/45 s 重试或把 401 当成可重试的传输失败。
+            if matches!(
+                &outcome,
+                Err(ProtoError::Auth) | Err(ProtoError::Risk { .. })
+            ) {
+                return outcome;
+            }
             let (status, location, body) = match &outcome {
                 Ok(resp) => (
                     Some(resp.status),
