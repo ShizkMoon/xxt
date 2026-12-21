@@ -17,6 +17,7 @@ pub mod manifest;
 pub mod question_set;
 pub mod result;
 pub mod schema;
+pub mod study;
 pub mod write;
 
 use std::borrow::Cow;
@@ -61,6 +62,10 @@ pub use question_set::{
 };
 pub use result::{AccountLoginOutput, CommandResult, ProfileSummary, SessionSummary};
 pub use schema::SchemaDoc;
+pub use study::{
+    AgentClaim, BlockedReason, Claim, PendingQuiz, StudyPause, StudyPauseOutput, StudyPauseReason,
+    StudyPending, StudyStartOutput,
+};
 pub use write::{
     WriteIntentStateView, WriteMode, WriteOutput, WritePreview, WriteQuestionSummary,
     WriteRequestSummary, WriteResult, WriteStatus, WriteTarget, WriteVerification,
@@ -158,3 +163,6 @@ fixed_version!(HomeworkDetailVersion, "xxt.homework-detail/v1");
 fixed_version!(WritePreviewVersion, "xxt.write-preview/v1");
 fixed_version!(WriteResultVersion, "xxt.write-result/v1");
 fixed_version!(AssetManifestVersion, "xxt.asset-manifest/v1");
+fixed_version!(StudyPendingVersion, "xxt.study-pending/v1");
+fixed_version!(AgentClaimVersion, "xxt.agent-claim/v1");
+fixed_version!(StudyPauseVersion, "xxt.study-pause/v1");

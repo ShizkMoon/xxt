@@ -3,6 +3,7 @@
 pub mod assets;
 pub mod dowork;
 pub mod platform;
+pub mod study;
 pub mod transport;
 
 pub use assets::{FetchedMedia, MediaFetchError};
@@ -11,6 +12,7 @@ pub use platform::{
     PlatformLogin, ProbeOutcome, ProtoChallengeVerifier, VerifyDecision, VerifyRequest, WorkPage,
     COOKIE_AAD_PREFIX, LOGIN_GATE_PROFILE_ID,
 };
+pub use study::{knowledge_cards_url, MediaReportRequest};
 pub use transport::{
     AuthorizedTransport, GateTransport, HttpAuthorizedTransport, RecordedCall, ReplayReply,
     ReplayTransport, MAX_INLINE_GATE_WAIT_MS,

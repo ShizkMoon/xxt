@@ -413,6 +413,8 @@ pub enum WriteUnknownResolution {
         checkpoint: Option<String>,
         cause: Option<WaitingCause>,
     },
+    /// 平台确认已通过但还有后续任务点：清租约回 `running`，不发事件。
+    Running { checkpoint: Option<String> },
     /// 无法判定：保持 `failed(WriteUnknown)`，不改行、不发事件。
     StillFailed,
 }
@@ -1283,8 +1285,57 @@ impl<'a> Runs<'a> {
         Ok(updated)
     }
 
+    /// 清租约但保持 `running`：quiz 提交通过但还有后续任务点时，由 worker 继续推进。
+    /// 必须持有有效租约；可选地同事务更新 checkpoint，不发事件。
+    pub fn continue_running(
+        &mut self,
+        run_id: &str,
+        owner: &str,
+        checkpoint: Option<&str>,
+        now: i64,
+    ) -> Result<Run, RunError> {
+        validate_owner(owner)?;
+        if let Some(checkpoint) = checkpoint {
+            validate_checkpoint(checkpoint)?;
+        }
+        let tx = self.store.begin_immediate()?;
+        let run = run_in(&tx, run_id)?.ok_or_else(|| RunError::NotFound {
+            entity: "runs",
+            id: run_id.to_string(),
+        })?;
+        if run.state != RunState::Running {
+            return Err(RunError::InvalidTransition {
+                run_id: run_id.to_string(),
+                state: run.state.as_str(),
+                action: "continue_running",
+            });
+        }
+        if !has_valid_lease(&run, owner, now) {
+            return Err(RunError::LeaseLost {
+                run_id: run_id.to_string(),
+            });
+        }
+        let checkpoint_text = checkpoint.unwrap_or(&run.checkpoint);
+        let mut values = RunUpdate::from_run(&run);
+        values.checkpoint = checkpoint_text;
+        values.lease_owner = None;
+        values.lease_until = None;
+        let changed = update_run_if_leased_in(&tx, run_id, RunState::Running, owner, &values, now)?;
+        if !changed {
+            return Err(RunError::LeaseLost {
+                run_id: run_id.to_string(),
+            });
+        }
+        let updated = run_in(&tx, run_id)?.ok_or_else(|| RunError::NotFound {
+            entity: "runs",
+            id: run_id.to_string(),
+        })?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
     /// `failed(WriteUnknown)` 只读回查后的显式迁移：仅接受 `failed` 源状态，可转 `done`
-    /// 或 `waiting(answer)`，或保持 `failed` 不动。不重发旧写。
+    /// 或 `waiting(answer)` / `running`，或保持 `failed` 不动。不重发旧写。
     pub fn reconcile_failed_write_unknown(
         &mut self,
         run_id: &str,
@@ -1295,6 +1346,9 @@ impl<'a> Runs<'a> {
             WriteUnknownResolution::WaitingAnswer {
                 checkpoint: Some(checkpoint),
                 ..
+            }
+            | WriteUnknownResolution::Running {
+                checkpoint: Some(checkpoint),
             } => {
                 validate_checkpoint(checkpoint)?;
             }
@@ -1335,6 +1389,23 @@ impl<'a> Runs<'a> {
                 }
                 let payload = EventPayload::RunDone(RunEventData { next });
                 record_event_in_tx(&tx, run.profile_id, run_id, &payload, self.notify, now)?;
+            }
+            WriteUnknownResolution::Running { checkpoint } => {
+                let checkpoint_text = checkpoint.as_deref().unwrap_or(&run.checkpoint);
+                let mut values = RunUpdate::from_run(&run);
+                values.state = RunState::Running;
+                values.waiting_reason = None;
+                values.not_before = None;
+                values.checkpoint = checkpoint_text;
+                values.lease_owner = None;
+                values.lease_until = None;
+                let changed = update_run_if_state_in(&tx, run_id, RunState::Failed, &values, now)?;
+                if !changed {
+                    return Err(RunError::Conflict {
+                        run_id: run_id.to_string(),
+                        detail: "状态迁移条件未命中".to_string(),
+                    });
+                }
             }
             WriteUnknownResolution::WaitingAnswer { checkpoint, cause } => {
                 let checkpoint_text = checkpoint.as_deref().unwrap_or(&run.checkpoint);

@@ -23,7 +23,8 @@ use crate::proto::model::{
 };
 use crate::proto::parse;
 use crate::proto::transport::{
-    classify, BinaryRequest, BinaryResponse, Method, Request, Transport, Verdict,
+    classify, is_antispider_response, BinaryRequest, BinaryResponse, Method, Request, Transport,
+    Verdict,
 };
 
 /// 页面 `version()` 里固定追加的查询参数（`biz-final-quiz.html:2276-2282`）：
@@ -89,6 +90,13 @@ impl<T: Transport> Session<T> {
         };
         let response = match self.send_once(request).await {
             Ok(response) => response,
+            Err(err @ ProtoError::Captcha { .. })
+            | Err(err @ ProtoError::Risk { .. })
+            | Err(err @ ProtoError::Auth) => {
+                // 挑战、风控退避与未登录都在业务写入之前被拦下：交给上层按各状态机处理，
+                // 不用 Uncertain 抹掉可判读的原因。
+                return Err(err);
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "提交请求没有拿到响应，结果不确定");
                 return Ok(SubmitOutcome::Uncertain {
@@ -96,6 +104,12 @@ impl<T: Transport> Session<T> {
                 });
             }
         };
+        if is_antispider_response(&response) {
+            // 9010 拦截页发生在写入之前（设计 §5.4）；写路径不重放，交 challenge 流程。
+            return Err(ProtoError::Captcha {
+                endpoint: WORK_SUBMIT.id.to_owned(),
+            });
+        }
         // 端点名用注册表 id：提交的 URL 虽由页面 action 拼出，退避与限速仍按注册表
         // 里的那一条认（`class_of` 只认注册表 id）。
         match classify(

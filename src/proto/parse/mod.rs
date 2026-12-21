@@ -3,6 +3,7 @@
 //! 字段缺失抛 `ParseDrift`，不再像旧实现 `models.py:125-129` 那样静默成空串——
 //! 空串和「页面改版」在调用方看起来一样，是最贵的错误。
 
+pub mod cards;
 pub mod chapters;
 pub mod course_page;
 pub mod courses;

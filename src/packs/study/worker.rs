@@ -1,0 +1,822 @@
+//! `study` worker：`run_study` 按 checkpoint 续跑任务点。
+//!
+//! 视频/音频只认服务端 `isPassed`；文档/阅读没有已取证进度端点，转 `waiting(manual)`
+//! 并写明阻断，不冒充完成；未知类型 fail-closed。quiz 物化题目集后进入
+//! `waiting(answer)`（同步 `study.start --input` 由调用方追加提交）。
+//!
+//! 所有出网都经 `Platform`（Gate Permit 在 `GateTransport` 里取）；单跳间隔可注入
+//! [`Sleeper`]，生产默认 30–90 s 抖动（`pacing::SECONDS_MIN..SECONDS_MAX`）。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::json;
+use xxt_core::contract::v2::events::QuestionUnsupportedData;
+use xxt_core::contract::v2::{
+    unsupported_summary, AnswerSet, AssetRole, JobStatus, NextStep, PauseKind,
+};
+
+use crate::chaoxing::platform::proto_error_to_kernel;
+use crate::chaoxing::{knowledge_cards_url, MediaReportRequest, Platform};
+use crate::kernel::command::BoxFuture;
+use crate::kernel::dispatcher::Context;
+use crate::kernel::error::{ErrorCode, KernelError};
+use crate::kernel::events::EventPayload;
+use crate::kernel::runs::{wake_due, RunError, Runs, WORKER_LEASE_SECS};
+use crate::kernel::store::{Run, RunKind, RunState, WaitingReason};
+use crate::packs::library::build_question_set;
+use crate::proto::endpoints::MediaLogPrefix;
+use crate::proto::media::parse_report;
+use crate::proto::transport::{is_antispider_response, is_login_page};
+
+use super::quiz::submit_study_answer;
+use super::state::{
+    BlockedInfo, QuizAssetSource, QuizState, StudyPhase, StudyState, TaskKind, TaskPoint,
+    TaskStatus, DEFAULT_ISDRAG, DEFAULT_MEDIA_PREFIX, MAX_MEDIA_REPORTS,
+};
+use super::tx;
+
+/// 风控/限流没有给出 `until` 时的回退等待秒数。
+const RISK_WAIT_FALLBACK_SECS: i64 = 60;
+
+/// 跳间隔等待缝：生产用 tokio sleep，测试注入记录型实现。
+pub trait Sleeper: Send + Sync {
+    fn sleep<'a>(&'a self, secs: u32) -> BoxFuture<'a, ()>;
+}
+
+/// 生产默认：真实等待 `secs` 秒。
+pub struct TokioSleeper;
+
+impl Sleeper for TokioSleeper {
+    fn sleep<'a>(&'a self, secs: u32) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_secs(u64::from(secs))).await;
+        })
+    }
+}
+
+/// 测试用：立即返回，并记录每次请求的等待秒数。
+#[derive(Default)]
+pub struct RecordingSleeper {
+    waits: std::sync::Mutex<Vec<u32>>,
+}
+
+impl RecordingSleeper {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn waits(&self) -> Vec<u32> {
+        self.waits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl Sleeper for RecordingSleeper {
+    fn sleep<'a>(&'a self, secs: u32) -> BoxFuture<'a, ()> {
+        self.waits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(secs);
+        Box::pin(async move {})
+    }
+}
+
+/// worker 的可注入参数（测试用；生产用 [`StudyOptions::default`]）。
+#[derive(Clone)]
+pub struct StudyOptions {
+    pub sleeper: Arc<dyn Sleeper>,
+    pub isdrag: u8,
+    pub prefix: MediaLogPrefix,
+    /// 音频链的 `dtype`。音频 `dtype`/`clipTime` 未独立取证，默认仍发已取证的 `Video`。
+    pub audio_dtype: String,
+    pub max_reports: u32,
+    /// 固定跳间隔秒数（测试用）；`None` 时按 30–90 s 随机抖动。
+    pub hop_secs: Option<u32>,
+    /// 同步 `study.start --input` 携带的答案；只用于本次调用遇到的第一个 quiz。
+    pub answers: Option<AnswerSet>,
+}
+
+impl Default for StudyOptions {
+    fn default() -> Self {
+        Self {
+            sleeper: Arc::new(TokioSleeper),
+            isdrag: DEFAULT_ISDRAG,
+            prefix: DEFAULT_MEDIA_PREFIX,
+            audio_dtype: "Video".to_string(),
+            max_reports: MAX_MEDIA_REPORTS,
+            hop_secs: None,
+            answers: None,
+        }
+    }
+}
+
+/// `run_study`：以默认选项推进一个 study run；供 `__worker`、serve supervisor 与测试调用。
+pub async fn run_study(
+    ctx: &mut Context,
+    profile_id: i64,
+    run_id: &str,
+    owner: &str,
+) -> Result<JobStatus, KernelError> {
+    run_study_with(ctx, profile_id, run_id, owner, &StudyOptions::default()).await
+}
+
+/// 带注入选项的 worker。
+pub async fn run_study_with(
+    ctx: &mut Context,
+    profile_id: i64,
+    run_id: &str,
+    owner: &str,
+    options: &StudyOptions,
+) -> Result<JobStatus, KernelError> {
+    let services = ctx.require_services()?;
+    let platform = Arc::clone(&services.platform);
+    let mut pending_answers = options.answers.clone();
+
+    // 入口：已停 waiting(answer) 的 run 若带答案，先走提交；否则原样返回状态。
+    let entry = load_run(ctx, profile_id, run_id)?;
+    if entry.kind != RunKind::Study {
+        return Err(KernelError::invalid_args(format!(
+            "run {run_id} 不是 study 类型"
+        )));
+    }
+    if entry.state == RunState::Waiting && entry.waiting_reason == Some(WaitingReason::Answer) {
+        if let Some(answers) = pending_answers.take() {
+            let status = submit_study_answer(ctx, profile_id, run_id, &answers, None).await?;
+            if status.state != xxt_core::contract::v2::RunState::Running {
+                return Ok(status);
+            }
+        } else {
+            return job_status(ctx, profile_id, run_id);
+        }
+    }
+
+    let now = ctx.now();
+    let mut runs = Runs::new(&mut ctx.store, &ctx.config.notify);
+    let run = runs
+        .get_for_profile(profile_id, run_id)
+        .map_err(map_run_error)?;
+    let run = match run.state {
+        RunState::Done | RunState::Failed | RunState::Dead | RunState::Cancelled => {
+            return runs.job_status(profile_id, run_id).map_err(map_run_error);
+        }
+        RunState::Waiting => {
+            let resumable = match run.waiting_reason {
+                Some(WaitingReason::Rate | WaitingReason::Window | WaitingReason::Captcha) => {
+                    wake_due(&run, now)
+                }
+                Some(WaitingReason::Manual | WaitingReason::Auth) => false,
+                Some(WaitingReason::Answer) => false,
+                None => false,
+            };
+            if !resumable {
+                return runs.job_status(profile_id, run_id).map_err(map_run_error);
+            }
+            match runs.resume_waiting(run_id, owner, WORKER_LEASE_SECS, now) {
+                Ok(run) => run,
+                Err(RunError::NotDue { .. }) | Err(RunError::LeaseHeld { .. }) => {
+                    return runs.job_status(profile_id, run_id).map_err(map_run_error);
+                }
+                Err(err) => return Err(map_run_error(err)),
+            }
+        }
+        RunState::Running => match runs.acquire_worker_lease(run_id, owner, now) {
+            Ok(run) => run,
+            Err(err) => return Err(map_run_error(err)),
+        },
+    };
+    let mut state = StudyState::from_run(&run)?;
+
+    loop {
+        if state.phase == StudyPhase::Discover {
+            match discover(ctx, &platform, profile_id, &mut state).await {
+                Ok(()) => {
+                    state.phase = StudyPhase::Run;
+                    persist_state(ctx, run_id, owner, &state)?;
+                }
+                Err(err) => {
+                    return settle_error(ctx, profile_id, run_id, owner, &state, err).await;
+                }
+            }
+        }
+        let Some(point) = state.current_task().cloned() else {
+            if state.all_passed() {
+                return complete_run(ctx, profile_id, run_id, owner, &state);
+            }
+            let err = KernelError::new(ErrorCode::Conflict, "study run 没有可推进的任务点");
+            return fail_run(ctx, profile_id, run_id, owner, &state, err);
+        };
+        match point.status {
+            TaskStatus::Passed => {
+                state.current += 1;
+                persist_state(ctx, run_id, owner, &state)?;
+                continue;
+            }
+            TaskStatus::Failed => {
+                let err = KernelError::new(
+                    ErrorCode::Conflict,
+                    format!("任务点 {} 已标记失败，不冒充完成", point.key),
+                );
+                return fail_run(ctx, profile_id, run_id, owner, &state, err);
+            }
+            TaskStatus::Blocked => {
+                return wait_manual(ctx, profile_id, run_id, owner, &mut state, &point);
+            }
+            TaskStatus::Pending => {}
+        }
+        match point.kind {
+            TaskKind::Video | TaskKind::Audio => {
+                match advance_media(
+                    ctx, &platform, profile_id, run_id, owner, &mut state, options,
+                )
+                .await
+                {
+                    Ok(MediaStep::Passed) => continue,
+                    Ok(MediaStep::Paused(status)) => return Ok(status),
+                    Err(err) => {
+                        return settle_error(ctx, profile_id, run_id, owner, &state, err).await;
+                    }
+                }
+            }
+            TaskKind::Quiz => {
+                match advance_quiz(ctx, &platform, profile_id, run_id, owner, &mut state).await {
+                    Ok(QuizStep::Wait(status)) => {
+                        if status.waiting_reason == Some(PauseKind::Answer) {
+                            if let Some(answers) = pending_answers.take() {
+                                let submitted =
+                                    submit_study_answer(ctx, profile_id, run_id, &answers, None)
+                                        .await?;
+                                if submitted.state != xxt_core::contract::v2::RunState::Running {
+                                    return Ok(submitted);
+                                }
+                                // 平台已确认通过且还有后续任务点：重新认领租约继续推进。
+                                let now = ctx.now();
+                                let mut runs = Runs::new(&mut ctx.store, &ctx.config.notify);
+                                let run = runs
+                                    .acquire_worker_lease(run_id, owner, now)
+                                    .map_err(map_run_error)?;
+                                state = StudyState::from_run(&run)?;
+                                continue;
+                            }
+                        }
+                        return Ok(status);
+                    }
+                    Err(err) => {
+                        return settle_error(ctx, profile_id, run_id, owner, &state, err).await;
+                    }
+                }
+            }
+            TaskKind::Document | TaskKind::Reading => {
+                return wait_manual(ctx, profile_id, run_id, owner, &mut state, &point);
+            }
+            TaskKind::Unknown => {
+                let err = KernelError::new(
+                    ErrorCode::Unsupported,
+                    format!("任务点 {} 类型未识别，fail-closed", point.key),
+                )
+                .with_next(NextStep::Fix {
+                    hint: "该任务点类型尚未取证；移出课程或等待后续协议补全".to_string(),
+                });
+                return fail_run(ctx, profile_id, run_id, owner, &state, err);
+            }
+        }
+    }
+}
+
+enum MediaStep {
+    Passed,
+    Paused(JobStatus),
+}
+
+enum QuizStep {
+    Wait(JobStatus),
+}
+
+async fn discover(
+    ctx: &mut Context,
+    platform: &Platform,
+    profile_id: i64,
+    state: &mut StudyState,
+) -> Result<(), KernelError> {
+    let course = state.course_model();
+    let knowledge_ids = platform
+        .chapter_knowledge_ids(&mut ctx.store, profile_id, &course)
+        .await?;
+    if knowledge_ids.is_empty() {
+        return Err(KernelError::new(
+            ErrorCode::ParseDrift,
+            "课程目录里没读到章节 knowledgeid",
+        ));
+    }
+    let mut points: Vec<TaskPoint> = Vec::new();
+    for knowledge_id in &knowledge_ids {
+        let cards = platform
+            .knowledge_cards(&mut ctx.store, profile_id, &course, knowledge_id)
+            .await?;
+        for (index, card) in cards.iter().enumerate() {
+            points.push(TaskPoint::from_card(knowledge_id, index, card));
+        }
+    }
+    if points.is_empty() {
+        return Err(KernelError::new(
+            ErrorCode::Conflict,
+            "任务卡里没有任何任务点",
+        ));
+    }
+    state.task_points = points;
+    state.current = 0;
+    Ok(())
+}
+
+async fn advance_media(
+    ctx: &mut Context,
+    platform: &Platform,
+    profile_id: i64,
+    run_id: &str,
+    owner: &str,
+    state: &mut StudyState,
+    options: &StudyOptions,
+) -> Result<MediaStep, KernelError> {
+    let index = state.current;
+    let point = state.task_points[index].clone();
+    let object_id = point.object_id.clone().ok_or_else(|| {
+        KernelError::new(
+            ErrorCode::ValidationFailed,
+            format!("任务点 {} 缺 objectId，无法上报媒体进度", point.key),
+        )
+    })?;
+    let other_info = point.other_info.clone().ok_or_else(|| {
+        KernelError::new(
+            ErrorCode::ValidationFailed,
+            format!("任务点 {} 缺 otherInfo，上报串构造不出来", point.key),
+        )
+    })?;
+    let job_id = point.jobid.clone().unwrap_or_default();
+    let course = state.course_model();
+    let referer = knowledge_cards_url(&course, &point.knowledge_id);
+
+    heartbeat(ctx, run_id, owner)?;
+    let media = platform
+        .media_status(&mut ctx.store, profile_id, &object_id, &referer)
+        .await?;
+    if media.status != "success" {
+        return Err(KernelError::new(
+            ErrorCode::Conflict,
+            format!(
+                "媒体元数据状态不是 success（{}），任务点 {} 当前不可上报",
+                media.status, point.key
+            ),
+        ));
+    }
+    let duration = if media.duration_secs > 0 {
+        media.duration_secs
+    } else {
+        point.duration_secs
+    };
+    if duration == 0 {
+        return Err(KernelError::new(
+            ErrorCode::ValidationFailed,
+            format!("任务点 {} 时长为 0，无法构造 enc", point.key),
+        ));
+    }
+    let dtoken = media.dtoken.clone();
+    let mut point = point;
+    loop {
+        if point.reports >= options.max_reports {
+            return Err(KernelError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "任务点 {} 上报 {} 次后 isPassed 仍为 false，停止且不冒充完成",
+                    point.key, point.reports
+                ),
+            ));
+        }
+        heartbeat(ctx, run_id, owner)?;
+        let now = ctx.now();
+        let playing = point.playing_secs.min(duration);
+        let dtype = if point.kind == TaskKind::Audio {
+            options.audio_dtype.as_str()
+        } else {
+            "Video"
+        };
+        let request = MediaReportRequest {
+            prefix: options.prefix,
+            cpi: &course.cpi,
+            dtoken: &dtoken,
+            referer: &referer,
+            clazz_id: &course.clazzid,
+            course_id: &course.courseid,
+            job_id: &job_id,
+            object_id: &object_id,
+            playing_secs: playing,
+            duration_secs: duration,
+            isdrag: options.isdrag,
+            other_info: &other_info,
+            dtype,
+            now_ms: u128::try_from(now.max(0)).unwrap_or(0) * 1000,
+        };
+        let response = platform
+            .media_report(&mut ctx.store, profile_id, request)
+            .await?;
+        if is_antispider_response(&response) {
+            state.task_points[index] = point;
+            let status = pause_run(ctx, run_id, owner, state, PauseKind::Captcha, None)?;
+            return Ok(MediaStep::Paused(status));
+        }
+        if response.status != 200 {
+            if response.status == 401 || (response.status == 403 && is_login_page(&response.body)) {
+                state.task_points[index] = point;
+                let status = pause_run(ctx, run_id, owner, state, PauseKind::Auth, None)?;
+                return Ok(MediaStep::Paused(status));
+            }
+            if response.status == 429 || response.status >= 500 {
+                state.task_points[index] = point;
+                let not_before = now.saturating_add(RISK_WAIT_FALLBACK_SECS);
+                let status =
+                    pause_run(ctx, run_id, owner, state, PauseKind::Rate, Some(not_before))?;
+                return Ok(MediaStep::Paused(status));
+            }
+            return Err(KernelError::new(
+                ErrorCode::Transport,
+                format!("媒体上报返回 HTTP {}，未冒充成功", response.status),
+            ));
+        }
+        let parsed = parse_report(&response.body, duration)
+            .map_err(|err| proto_error_to_kernel(err, "解析媒体上报响应", None, None))?;
+        point.reports += 1;
+        if parsed.is_passed {
+            point.status = TaskStatus::Passed;
+            point.playing_secs = playing
+                .max(parsed.play_time.unwrap_or(playing))
+                .min(duration.max(playing));
+            state.task_points[index] = point;
+            state.current += 1;
+            persist_state(ctx, run_id, owner, state)?;
+            return Ok(MediaStep::Passed);
+        }
+        let echoed = parsed.play_time.unwrap_or(playing);
+        let next_play = playing.max(echoed);
+        point.playing_secs = next_play.min(duration);
+        state.task_points[index] = point.clone();
+        if point.reports >= options.max_reports || point.playing_secs >= duration {
+            persist_state(ctx, run_id, owner, state)?;
+            return Err(KernelError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "任务点 {} 达到时长边界或上报上限后 isPassed 仍为 false",
+                    point.key
+                ),
+            ));
+        }
+        persist_state(ctx, run_id, owner, state)?;
+        let wait_secs = options.hop_secs.unwrap_or_else(|| {
+            crate::engine::hop_wait(rand::random::<f64>())
+                .as_secs()
+                .min(u64::from(u32::MAX)) as u32
+        });
+        let wait_secs = wait_secs.max(1);
+        options.sleeper.sleep(wait_secs).await;
+        heartbeat(ctx, run_id, owner)?;
+        point.playing_secs = point.playing_secs.saturating_add(wait_secs).min(duration);
+        state.task_points[index] = point.clone();
+    }
+}
+
+async fn advance_quiz(
+    ctx: &mut Context,
+    platform: &Platform,
+    profile_id: i64,
+    run_id: &str,
+    owner: &str,
+    state: &mut StudyState,
+) -> Result<QuizStep, KernelError> {
+    let index = state.current;
+    let point = state.task_points[index].clone();
+    if state
+        .quiz
+        .as_ref()
+        .is_some_and(|quiz| quiz.task_point_key == point.key)
+    {
+        state.phase = StudyPhase::QuizWait;
+        let status = pause_run(ctx, run_id, owner, state, PauseKind::Answer, None)?;
+        return Ok(QuizStep::Wait(status));
+    }
+    let course = state.course_model();
+    let url = quiz_dowork_url(&course, &point);
+    heartbeat(ctx, run_id, owner)?;
+    let page = platform
+        .homework_work_page(&mut ctx.store, profile_id, url)
+        .await?
+        .ok_or_else(|| {
+            KernelError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "quiz 任务点 {} 的作答页不可作答（只读、已截止或已批阅）",
+                    point.key
+                ),
+            )
+        })?;
+    let mut question_set = build_question_set(Some(&page.page))?;
+    question_set.run_id = Some(run_id.to_string());
+    question_set.task_point_key = Some(point.key.clone());
+    let unsupported = unsupported_summary(&question_set);
+    let assets: Vec<QuizAssetSource> = page
+        .page
+        .assets
+        .iter()
+        .filter_map(|asset| match &asset.source {
+            crate::proto::model::AssetSource::ObjectId { objectid } => Some(QuizAssetSource {
+                id: asset.id.clone(),
+                qid: asset.qid.clone(),
+                child_id: asset.child_id.clone(),
+                option_key: asset.option_key.clone(),
+                role: contract_role(asset.role),
+                objectid: objectid.clone(),
+                filename: asset.filename.clone(),
+            }),
+            // 直链不入 checkpoint（checkpoint 不含 URL）；study.files 只物化 objectid 素材。
+            crate::proto::model::AssetSource::DirectUrl { .. } => None,
+        })
+        .collect();
+    let question_set_text = serde_json::to_string(&question_set)
+        .map_err(|err| KernelError::internal(format!("题目集序列化失败：{err}")))?;
+    let mut quiz = QuizState {
+        task_point_key: point.key.clone(),
+        question_set: question_set_text,
+        assets,
+        auto_attempts: 0,
+        auto_attempts_limit: None,
+        unsupported_notified: false,
+        exhausted_notified: false,
+    };
+    let mut extra_events = Vec::new();
+    if let Some(summary) = unsupported {
+        quiz.unsupported_notified = true;
+        extra_events.push(EventPayload::QuestionUnsupported(QuestionUnsupportedData {
+            run_id: run_id.to_string(),
+            task_point_key: point.key.clone(),
+            unsupported_count: summary.unsupported_count,
+            raw_types: summary.raw_types,
+            qids: summary.qids,
+            truncated: summary.truncated,
+        }));
+    }
+    state.quiz = Some(quiz);
+    state.phase = StudyPhase::QuizWait;
+    state.blocked = None;
+    let checkpoint = state.encode()?;
+    let now = ctx.now();
+    tx::wait_run(
+        &mut ctx.store,
+        &ctx.config.notify,
+        run_id,
+        owner,
+        &checkpoint,
+        PauseKind::Answer,
+        None,
+        None,
+        None,
+        &extra_events,
+        now,
+    )?;
+    Ok(QuizStep::Wait(job_status(ctx, profile_id, run_id)?))
+}
+
+/// quiz 作答页地址：复用已取证的 `DOWORK` 页面端点；章节测验的查询参数组合（`workId`
+/// 等）未独立取证，只做最小拼装，页面不合法时由 `parse_dowork` 报漂移并 fail-closed。
+pub(crate) fn quiz_dowork_url(course: &crate::proto::model::Course, point: &TaskPoint) -> String {
+    let work_id = point.jobid.clone().unwrap_or_default();
+    format!(
+        "{}?courseId={}&classId={}&knowledgeid={}&jobid={}&workId={}&cpi={}&ut=s",
+        crate::proto::endpoints::DOWORK.url,
+        course.courseid,
+        course.clazzid,
+        point.knowledge_id,
+        work_id,
+        work_id,
+        course.cpi
+    )
+}
+
+fn contract_role(role: crate::proto::model::AssetRole) -> AssetRole {
+    match role {
+        crate::proto::model::AssetRole::StemImage => AssetRole::StemImage,
+        crate::proto::model::AssetRole::OptionImage => AssetRole::OptionImage,
+        crate::proto::model::AssetRole::Audio => AssetRole::Audio,
+        crate::proto::model::AssetRole::Attachment => AssetRole::Attachment,
+    }
+}
+
+fn wait_manual(
+    ctx: &mut Context,
+    profile_id: i64,
+    run_id: &str,
+    owner: &str,
+    state: &mut StudyState,
+    point: &TaskPoint,
+) -> Result<JobStatus, KernelError> {
+    let hint = format!(
+        "任务点 {}（{}）缺少已取证的进度上报端点；xxt 不会伪造完成。可在平台手动完成后继续",
+        point.key,
+        point.kind.as_str()
+    );
+    let blocked = BlockedInfo {
+        reason: "no_verified_progress_endpoint".to_string(),
+        task_point_key: point.key.clone(),
+        kind: point.kind.as_str().to_string(),
+        hint: hint.clone(),
+    };
+    if let Some(slot) = state.task_points.get_mut(state.current) {
+        slot.status = TaskStatus::Blocked;
+    }
+    state.blocked = Some(blocked.clone());
+    state.phase = StudyPhase::Run;
+    let checkpoint = state.encode()?;
+    let result = json!({
+        "blocked": {
+            "reason": blocked.reason,
+            "task_point_key": blocked.task_point_key,
+            "kind": blocked.kind,
+        },
+        "next": NextStep::Fix { hint },
+    });
+    let result_text = tx::result_json(&result)?;
+    let now = ctx.now();
+    tx::wait_run(
+        &mut ctx.store,
+        &ctx.config.notify,
+        run_id,
+        owner,
+        &checkpoint,
+        PauseKind::Manual,
+        None,
+        Some(&result_text),
+        None,
+        &[],
+        now,
+    )?;
+    job_status(ctx, profile_id, run_id)
+}
+
+fn pause_run(
+    ctx: &mut Context,
+    run_id: &str,
+    owner: &str,
+    state: &StudyState,
+    reason: PauseKind,
+    not_before: Option<i64>,
+) -> Result<JobStatus, KernelError> {
+    let checkpoint = state.encode()?;
+    let now = ctx.now();
+    let run = tx::wait_run(
+        &mut ctx.store,
+        &ctx.config.notify,
+        run_id,
+        owner,
+        &checkpoint,
+        reason,
+        not_before,
+        None,
+        None,
+        &[],
+        now,
+    )?;
+    job_status(ctx, run.profile_id, run_id)
+}
+
+fn persist_state(
+    ctx: &mut Context,
+    run_id: &str,
+    owner: &str,
+    state: &StudyState,
+) -> Result<Run, KernelError> {
+    let text = state.encode()?;
+    let now = ctx.now();
+    let mut runs = Runs::new(&mut ctx.store, &ctx.config.notify);
+    runs.update_checkpoint(run_id, owner, &text, now)
+        .map_err(map_run_error)
+}
+
+fn heartbeat(ctx: &mut Context, run_id: &str, owner: &str) -> Result<(), KernelError> {
+    let now = ctx.now();
+    let mut runs = Runs::new(&mut ctx.store, &ctx.config.notify);
+    runs.heartbeat(run_id, owner, now).map_err(map_run_error)?;
+    Ok(())
+}
+
+fn complete_run(
+    ctx: &mut Context,
+    profile_id: i64,
+    run_id: &str,
+    owner: &str,
+    state: &StudyState,
+) -> Result<JobStatus, KernelError> {
+    persist_state(ctx, run_id, owner, state)?;
+    let now = ctx.now();
+    let mut runs = Runs::new(&mut ctx.store, &ctx.config.notify);
+    runs.complete(run_id, owner, Some(state.result_value()), None, now)
+        .map_err(map_run_error)?;
+    runs.job_status(profile_id, run_id).map_err(map_run_error)
+}
+
+fn fail_run(
+    ctx: &mut Context,
+    profile_id: i64,
+    run_id: &str,
+    owner: &str,
+    state: &StudyState,
+    err: KernelError,
+) -> Result<JobStatus, KernelError> {
+    let mut failed_state = state.clone();
+    failed_state.phase = StudyPhase::Failed;
+    if let Ok(text) = failed_state.encode() {
+        let now = ctx.now();
+        let mut runs = Runs::new(&mut ctx.store, &ctx.config.notify);
+        let _ = runs.update_checkpoint(run_id, owner, &text, now);
+    }
+    let now = ctx.now();
+    let mut runs = Runs::new(&mut ctx.store, &ctx.config.notify);
+    match runs.fail(run_id, Some(owner), err.next().cloned(), now) {
+        Ok(_) => {
+            let _ = job_status(ctx, profile_id, run_id);
+            Err(err)
+        }
+        Err(run_err) => Err(map_run_error(run_err)),
+    }
+}
+
+/// 把 worker 内层错误归类成等待（captcha/rate/auth）或失败。等待返回 `Ok(job-status)`。
+async fn settle_error(
+    ctx: &mut Context,
+    profile_id: i64,
+    run_id: &str,
+    owner: &str,
+    state: &StudyState,
+    err: KernelError,
+) -> Result<JobStatus, KernelError> {
+    match err.code() {
+        ErrorCode::Captcha => {
+            let mut next = state.clone();
+            if next.phase == StudyPhase::QuizSubmit || next.phase == StudyPhase::QuizWait {
+                next.phase = StudyPhase::QuizCaptcha;
+            }
+            pause_run(ctx, run_id, owner, &next, PauseKind::Captcha, None)
+        }
+        ErrorCode::RiskControl | ErrorCode::RateLimited => {
+            let now = ctx.now();
+            let not_before = risk_not_before(&err, now);
+            pause_run(ctx, run_id, owner, state, PauseKind::Rate, Some(not_before))
+        }
+        ErrorCode::Auth => pause_run(ctx, run_id, owner, state, PauseKind::Auth, None),
+        _ => {
+            let _ = profile_id;
+            fail_run(ctx, profile_id, run_id, owner, state, err)
+        }
+    }
+}
+
+fn risk_not_before(err: &KernelError, now: i64) -> i64 {
+    let until_ms = err
+        .details()
+        .and_then(|details| details.get("until"))
+        .and_then(serde_json::Value::as_i64)
+        .filter(|until| *until > 0);
+    let target = match until_ms {
+        Some(ms) => (ms + 999).div_euclid(1_000),
+        None => now.saturating_add(RISK_WAIT_FALLBACK_SECS),
+    };
+    target.max(now.saturating_add(1))
+}
+
+fn load_run(ctx: &mut Context, profile_id: i64, run_id: &str) -> Result<Run, KernelError> {
+    Runs::new(&mut ctx.store, &ctx.config.notify)
+        .get_for_profile(profile_id, run_id)
+        .map_err(map_run_error)
+}
+
+pub(crate) fn job_status(
+    ctx: &mut Context,
+    profile_id: i64,
+    run_id: &str,
+) -> Result<JobStatus, KernelError> {
+    Runs::new(&mut ctx.store, &ctx.config.notify)
+        .job_status(profile_id, run_id)
+        .map_err(map_run_error)
+}
+
+pub(crate) fn map_run_error(err: RunError) -> KernelError {
+    match err {
+        RunError::LeaseHeld {
+            run_id,
+            lease_until,
+        } => KernelError::new(ErrorCode::RunBusy, format!("run {run_id} 正在执行")).with_details(
+            json!({
+                "run_id": run_id,
+                "lease_until": lease_until,
+            }),
+        ),
+        other => other.into(),
+    }
+}

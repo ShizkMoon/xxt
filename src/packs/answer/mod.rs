@@ -327,7 +327,7 @@ fn pick_id(primary: &str, fallback: &str) -> String {
     }
 }
 
-fn fill_form(
+pub(crate) fn fill_form(
     form: &SubmitForm,
     validated: &[ValidatedAnswer],
     question_set: &QuestionSet,
@@ -470,7 +470,7 @@ fn endpoint_path(action_url: &str) -> String {
     }
 }
 
-fn answer_error(err: AnswerError) -> KernelError {
+pub(crate) fn answer_error(err: AnswerError) -> KernelError {
     let code = err.code();
     let message = err.to_string();
     let details = match &err {

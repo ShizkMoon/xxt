@@ -100,6 +100,13 @@ impl Report<'_> {
     /// - `otherInfo` 只发到第一个 `&`。播放器不编码、直接拼进查询串，卡上的
     ///   `&courseId=...` 因此是**另一个参数**；courseId 由这里单独给出。
     pub fn params(&self, now_ms: u128) -> Vec<(String, String)> {
+        self.params_with_dtype(now_ms, "Video")
+    }
+
+    /// 同 [`Report::params`]，但 `dtype` 可换（音频链的 `dtype`/`clipTime` 未独立取证，
+    /// 默认仍发已取证的 `Video` 形态；调用方只能按证据参数化，且完成判据始终是
+    /// 服务端 `isPassed`）。参数顺序与 16 个键保持不变。
+    pub fn params_with_dtype(&self, now_ms: u128, dtype: &str) -> Vec<(String, String)> {
         let pair = |key: &str, value: String| (key.to_owned(), value);
         let other_info = self.other_info.split('&').next().unwrap_or_default();
         vec![
@@ -117,7 +124,7 @@ impl Report<'_> {
             pair("enc", self.enc()),
             pair("rt", "0.9".to_owned()),
             pair("videoFaceCaptureEnc", String::new()),
-            pair("dtype", "Video".to_owned()),
+            pair("dtype", dtype.to_owned()),
             pair("_t", now_ms.to_string()),
         ]
     }

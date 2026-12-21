@@ -1,0 +1,428 @@
+//! `StudyState`：study run 的 durable checkpoint 形状、题目策略与不变量。
+//!
+//! checkpoint 只放恢复所需的任务点状态、当前步、quiz 摘要与内部素材定位；不含 cookie、
+//! 密码、答案、URL 或敏感字段。题目集以序列化 JSON 字符串存在 `quiz.question_set` 里
+//! （validate_checkpoint 只检查 JSON 键名，不进入字符串内容），所以 `stem`/`options`
+//! 这类键不会触发禁键校验，也不必放宽内核的禁键表。
+
+use serde::{Deserialize, Serialize};
+use xxt_core::contract::v2::{
+    unsupported_summary, AssetRole, BlockedReason, Question, QuestionSet,
+};
+
+use crate::kernel::config::Config;
+use crate::kernel::error::KernelError;
+use crate::kernel::runs::validate_checkpoint;
+use crate::kernel::store::Run;
+use crate::proto::model::{CardAttachment, Course};
+
+/// `StudyState.version`：结构变更时递增。
+pub const STUDY_STATE_VERSION: u32 = 1;
+
+/// 已取证的 `isdrag` 默认值（`mooc-ans` 前缀、真账号 7 跳均为 200）。
+pub const DEFAULT_ISDRAG: u8 = 3;
+
+/// 已取证的媒体上报前缀默认值。
+pub const DEFAULT_MEDIA_PREFIX: crate::proto::endpoints::MediaLogPrefix =
+    crate::proto::endpoints::MediaLogPrefix::MoocAns;
+
+/// 单任务点最多上报次数；到顶仍 `isPassed=false` 则失败，绝不冒充完成。
+pub const MAX_MEDIA_REPORTS: u32 = 64;
+
+/// 课程定位（来自已解析的课程列表，不含会话凭据）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StudyCourse {
+    pub course_id: String,
+    pub clazz_id: String,
+    pub cpi: String,
+    pub name: String,
+}
+
+impl StudyCourse {
+    pub fn from_course(course: &Course) -> Self {
+        Self {
+            course_id: course.courseid.clone(),
+            clazz_id: course.clazzid.clone(),
+            cpi: course.cpi.clone(),
+            name: course.name.clone(),
+        }
+    }
+
+    pub fn to_course(&self) -> Course {
+        Course {
+            name: self.name.clone(),
+            teacher: String::new(),
+            courseid: self.course_id.clone(),
+            clazzid: self.clazz_id.clone(),
+            cpi: self.cpi.clone(),
+        }
+    }
+}
+
+/// 任务点类型；未知类型 fail-closed。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    Video,
+    Audio,
+    Document,
+    Reading,
+    Quiz,
+    Unknown,
+}
+
+impl TaskKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Video => "video",
+            Self::Audio => "audio",
+            Self::Document => "document",
+            Self::Reading => "reading",
+            Self::Quiz => "quiz",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// `property.module` → 类型。只有 `insertvideo` 有已验证的文字证据；其余取值按
+    /// 设计类型表保守映射（未独立取证），认不出的一律 `Unknown`。
+    pub fn from_module(module: Option<&str>) -> Self {
+        match module.map(str::trim).unwrap_or_default() {
+            "insertvideo" => Self::Video,
+            "insertaudio" | "audio" => Self::Audio,
+            "insertdoc" | "document" | "doc" => Self::Document,
+            "read" | "reading" => Self::Reading,
+            "work" | "quiz" => Self::Quiz,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// 任务点在本次 run 中的状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Pending,
+    /// 服务端 `isPassed=true`（视频/音频来自上报响应，quiz 来自回查）。
+    Passed,
+    /// 缺少已取证进度端点（文档/阅读），等待人工处理，绝不冒充完成。
+    Blocked,
+    Failed,
+}
+
+impl TaskStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Passed => "passed",
+            Self::Blocked => "blocked",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// 一个任务点。字段全部来自任务卡或本地进度；`key` 跨发现/续跑稳定。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskPoint {
+    pub key: String,
+    pub kind: TaskKind,
+    pub knowledge_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_info: Option<String>,
+    #[serde(default)]
+    pub duration_secs: u32,
+    pub status: TaskStatus,
+    #[serde(default)]
+    pub playing_secs: u32,
+    #[serde(default)]
+    pub reports: u32,
+}
+
+impl TaskPoint {
+    pub fn from_card(knowledge_id: &str, index: usize, card: &CardAttachment) -> Self {
+        let kind = TaskKind::from_module(card.module.as_deref());
+        let identity = card
+            .jobid
+            .clone()
+            .or_else(|| card.object_id.clone())
+            .unwrap_or_else(|| format!("n{index}"));
+        let key = format!("{}:{}:{}", kind.as_str(), knowledge_id, identity);
+        Self {
+            key,
+            kind,
+            knowledge_id: knowledge_id.to_owned(),
+            object_id: card.object_id.clone(),
+            jobid: card.jobid.clone(),
+            other_info: card.other_info.clone(),
+            duration_secs: card.duration_secs.unwrap_or(0),
+            status: TaskStatus::Pending,
+            playing_secs: 0,
+            reports: 0,
+        }
+    }
+}
+
+/// 题目素材的内部来源（只在 checkpoint 里；question-set 与 asset-manifest 都不输出）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuizAssetSource {
+    pub id: String,
+    pub qid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_key: Option<String>,
+    pub role: AssetRole,
+    pub objectid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+}
+
+/// quiz 任务点的持久状态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuizState {
+    pub task_point_key: String,
+    /// 序列化后的 `QuestionSet`（JSON 字符串）。
+    pub question_set: String,
+    #[serde(default)]
+    pub assets: Vec<QuizAssetSource>,
+    #[serde(default)]
+    pub auto_attempts: u32,
+    /// 首次认领时写死为当时的 `agent.max_attempts`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_attempts_limit: Option<u32>,
+    #[serde(default)]
+    pub unsupported_notified: bool,
+    #[serde(default)]
+    pub exhausted_notified: bool,
+}
+
+impl QuizState {
+    pub fn question_set(&self) -> Result<QuestionSet, KernelError> {
+        serde_json::from_str(&self.question_set).map_err(|err| {
+            KernelError::internal(format!("StudyState 里的题目集不是合法 JSON：{err}"))
+        })
+    }
+
+    pub fn effective_limit(&self, config: &Config) -> u32 {
+        self.auto_attempts_limit
+            .unwrap_or(config.agent.max_attempts)
+            .clamp(1, 10)
+    }
+}
+
+/// 等待 `manual` 时的阻断说明（写入 checkpoint 与 job-status `result`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockedInfo {
+    pub reason: String,
+    pub task_point_key: String,
+    pub kind: String,
+    pub hint: String,
+}
+
+/// 执行阶段；用于 `run resume` / `study.answer` 恢复时判断下一步。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyPhase {
+    Discover,
+    Run,
+    QuizWait,
+    QuizSubmit,
+    QuizCaptcha,
+    QuizRecheck,
+    Failed,
+}
+
+/// study run 的 checkpoint。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StudyState {
+    pub version: u32,
+    pub course: StudyCourse,
+    pub phase: StudyPhase,
+    #[serde(default)]
+    pub task_points: Vec<TaskPoint>,
+    #[serde(default)]
+    pub current: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiz: Option<QuizState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<BlockedInfo>,
+}
+
+impl StudyState {
+    pub fn initial(course: &Course) -> Self {
+        Self {
+            version: STUDY_STATE_VERSION,
+            course: StudyCourse::from_course(course),
+            phase: StudyPhase::Discover,
+            task_points: Vec::new(),
+            current: 0,
+            quiz: None,
+            blocked: None,
+        }
+    }
+
+    pub fn decode(raw: &str) -> Result<Self, KernelError> {
+        serde_json::from_str(raw)
+            .map_err(|err| KernelError::internal(format!("StudyState checkpoint 损坏：{err}")))
+    }
+
+    pub fn from_run(run: &Run) -> Result<Self, KernelError> {
+        Self::decode(&run.checkpoint)
+    }
+
+    /// 序列化并过内核 checkpoint 校验（大小、JSON、禁键）。
+    pub fn encode(&self) -> Result<String, KernelError> {
+        let text = serde_json::to_string(self)
+            .map_err(|err| KernelError::internal(format!("StudyState 序列化失败：{err}")))?;
+        validate_checkpoint(&text).map_err(KernelError::from)?;
+        Ok(text)
+    }
+
+    pub fn course_model(&self) -> Course {
+        self.course.to_course()
+    }
+
+    pub fn current_task(&self) -> Option<&TaskPoint> {
+        self.task_points.get(self.current)
+    }
+
+    pub fn current_task_mut(&mut self) -> Option<&mut TaskPoint> {
+        self.task_points.get_mut(self.current)
+    }
+
+    pub fn task_index(&self, key: &str) -> Option<usize> {
+        self.task_points.iter().position(|point| point.key == key)
+    }
+
+    pub fn all_passed(&self) -> bool {
+        !self.task_points.is_empty()
+            && self
+                .task_points
+                .iter()
+                .all(|point| point.status == TaskStatus::Passed)
+    }
+
+    pub fn passed_count(&self) -> usize {
+        self.task_points
+            .iter()
+            .filter(|point| point.status == TaskStatus::Passed)
+            .count()
+    }
+
+    /// 完成结果的安全摘要（不含答案/URL/objectid）。
+    pub fn result_value(&self) -> serde_json::Value {
+        let points: Vec<serde_json::Value> = self
+            .task_points
+            .iter()
+            .map(|point| {
+                serde_json::json!({
+                    "task_point_key": point.key,
+                    "kind": point.kind.as_str(),
+                    "status": point.status.as_str(),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "course_id": self.course.course_id,
+            "clazz_id": self.course.clazz_id,
+            "passed": self.passed_count(),
+            "total": self.task_points.len(),
+            "task_points": points,
+        })
+    }
+
+    /// quiz 任务点全部通过时必须已无 quiz 等待；返回结果里的摘要。
+    pub fn quiz_question_set(&self) -> Result<Option<(String, QuestionSet)>, KernelError> {
+        let Some(quiz) = &self.quiz else {
+            return Ok(None);
+        };
+        Ok(Some((quiz.task_point_key.clone(), quiz.question_set()?)))
+    }
+}
+
+/// 题目策略判定；`blocked_reason=None` 表示自动认领在策略上允许。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuizPolicy {
+    pub blocked_reason: Option<BlockedReason>,
+    pub has_audio: bool,
+}
+
+impl QuizPolicy {
+    pub fn claimable(self) -> bool {
+        self.blocked_reason.is_none()
+    }
+}
+
+/// 题集里是否出现音频素材（含组合题子题）。
+pub fn has_audio_asset(questions: &[Question]) -> bool {
+    questions.iter().any(|question| {
+        question
+            .assets
+            .iter()
+            .any(|asset| asset.role == AssetRole::Audio)
+            || has_audio_asset(&question.children)
+    })
+}
+
+/// `[study] listening_auto` 与自动尝试上限对认领的共同约束。
+pub fn quiz_policy(quiz: &QuizState, set: &QuestionSet, config: &Config) -> QuizPolicy {
+    let has_audio = has_audio_asset(&set.questions);
+    let blocked_reason = if unsupported_summary(set).is_some() {
+        Some(BlockedReason::Unsupported)
+    } else if has_audio && !config.study.listening_auto {
+        Some(BlockedReason::ListeningAutoDisabled)
+    } else if quiz.auto_attempts >= quiz.effective_limit(config) {
+        Some(BlockedReason::Exhausted)
+    } else {
+        None
+    };
+    QuizPolicy {
+        blocked_reason,
+        has_audio,
+    }
+}
+
+/// 一个 profile 下 `waiting(answer)` 的 study run 是否带有效认领租约。
+pub fn has_valid_claim(run: &Run, now: i64) -> bool {
+    run.lease_owner
+        .as_deref()
+        .is_some_and(|owner| owner.starts_with("claim:"))
+        && run.lease_until.is_some_and(|until| until > now)
+}
+
+/// 供 `study.answer` 校验用的题目集摘要 + 生成号：`request_digest` 不含答案字节。
+pub fn request_digest(question_set_digest: &str, gen: u32) -> String {
+    let source = format!("study-quiz:{question_set_digest}:{gen}");
+    crate::kernel::runs::sha256_hex(source.as_bytes())
+}
+
+/// 业务键：`study:<course_id>:<task_point_key>:<gen>`（设计 §5.3）。
+pub fn business_key(course_id: &str, task_point_key: &str, gen: u32) -> String {
+    format!("study:{}:{}:{}", course_id.trim(), task_point_key, gen)
+}
+
+/// 业务键前缀（不含 gen），用于查已有最大 gen。
+pub fn business_key_prefix(course_id: &str, task_point_key: &str) -> String {
+    format!("study:{}:{}:", course_id.trim(), task_point_key)
+}
+
+/// 从 `study:<course_id>:<task_point_key>:<gen>` 类键里取最后一段 gen。
+pub fn parse_gen(business_key: &str) -> Option<u32> {
+    business_key.rsplit(':').next()?.parse().ok()
+}
+
+/// 128 位随机令牌的小写十六进制（认领 token 与内部 call-id 共用）。
+pub(crate) fn random_token_hex() -> String {
+    let hi = rand::random::<u64>();
+    let lo = rand::random::<u64>();
+    format!("{hi:016x}{lo:016x}")
+}

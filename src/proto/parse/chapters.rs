@@ -15,6 +15,33 @@ use crate::proto::endpoints;
 use crate::proto::error::ProtoError;
 use crate::proto::model::{ChapterNode, ChapterTree, Progress};
 
+/// 从章节目录页提取全部 `knowledgeid`，按页面顺序去重。
+///
+/// 与探针同一口径（`src/app/probe.rs`）：只认 `onclick="toOld('...','<knowledgeid>','...',...)"`
+/// 里第二个引号串，纯数字才收。
+/// 这是媒体任务链的入口：`knowledge/cards` 需要 `knowledgeid`。
+pub fn parse_knowledge_ids(html: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for call in html.split("toOld('").skip(1) {
+        let head = match call.find(')') {
+            Some(end) => &call[..end],
+            None => continue,
+        };
+        let tokens: Vec<&str> = head.split('\'').map(str::trim).collect();
+        // tokens = [courseid, ", ", knowledgeid, ", ", clazzid, ",0"]
+        let Some(knowledge) = tokens.get(2) else {
+            continue;
+        };
+        if knowledge.is_empty() || !knowledge.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        if !ids.iter().any(|seen| seen == knowledge) {
+            ids.push((*knowledge).to_owned());
+        }
+    }
+    ids
+}
+
 pub fn parse_chapters(html: &str) -> Result<ChapterTree, ProtoError> {
     let doc = parse_html(html, endpoints::CHAPTER.id)?;
     let body = body_text(&doc);

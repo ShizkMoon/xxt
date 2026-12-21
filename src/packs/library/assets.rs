@@ -496,7 +496,7 @@ async fn materialize_material(
     })
 }
 
-async fn materialize_asset(
+pub(crate) async fn materialize_asset(
     ctx: &mut Context,
     platform: &Platform,
     profile_id: i64,
