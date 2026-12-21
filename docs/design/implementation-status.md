@@ -8,12 +8,12 @@
 - 管理命令 `serve`、`key create/list/revoke`、`notify test`、`agent run`、`mcp` 不进 manifest；MCP 工具名 `xxt_<命令 id 中 . 换 _>`，共 30 个。
 - 唯一契约源位于 `crates/xxt-core/src/contract/v2`；旧 v1 contract 与 `schemas/`（11 个 JSON）已删除，JSON Schema 由 `schemars` 从契约类型派生，经 `xxt schema <id>` 或 manifest 获取，不再维护手写文件。
 - R3 旧模块（`src/app`、`src/run`、`src/engine`、`src/store` 等）已随并行清理移除；`src/proto` 保留为学习通协议层（端点、模型、解析器、会话与 transport）。
-- 验证以离线 fixture、fake / replay transport 与脚本化 HTTP mock 为主；真实账号只做了有限验证（Document 2 个任务点与 `checkin list` 只读，见下表）。
-- 当前质量门禁全部通过：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --no-fail-fast`（27 个测试目标合计 545 passed / 0 failed / 1 ignored；`perf_budget` 手工性能基线显式忽略；另有 2 个 0 用例 doc-test 套件）。
+- 验证以离线 fixture、fake / replay transport 与脚本化 HTTP mock 为主；真实账号只做了有限只读验证（Document 2 个任务点写后确认、`checkin list` 8 个课程 / 班级、`homework.result` 3 个已批阅作业样本，见下表）。
+- 当前质量门禁全部通过：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --no-fail-fast`（27 个测试目标合计 564 passed / 0 failed / 1 ignored；`perf_budget` 手工性能基线显式忽略；另有 2 个 0 用例 doc-test 套件）。
 - `tests/agent_runner.rs` 的并发测试按进程隔离 profile 与 run id，修复并发 flaky，并已用 60 个并发进程验证。
 - CLI 复核修复：非 TTY 密码只读 stdin 首行；TTY 隐藏输入并在中断时恢复终端；远程 `agent run` 先做 manifest 预检；`base_url` 拒绝 userinfo 且 Debug 脱敏；blob 覆盖改为原子替换；asset 写入校验 `bytes`。
 - 运行时补齐：事件提交唤醒 `events.wait`（同进程毫秒级，事务后通知，100ms 兜底）；`/metrics` 增加 HTTP 延迟、gate 等待、run 状态、outbox 投递、events wait、租约接管等固定标签指标；JSON 行日志仅写 stderr，`XXT_LOG` 控级并过滤敏感字段；详见 [operations.md](../operations.md)。
-- 新增能力：通用 antispider / 9010 图形挑战（取图入 CAS、主备回退、302 / 202 判定，未现网实测）；`homework.result` 只读批阅结果（`xxt.homework-result/v1`）；`xxt mcp` stdio 服务端；旧 quiz checkpoint 题干迁移 CAS 并清理明文；worker 租约认领后重新观察状态。
+- 新增能力：通用 antispider / 9010 图形挑战（取图入 CAS、主备回退、302 / 202 判定，未现网实测）；8 条纯读命令的无 run challenge 交接（`course.list/show/materials`、`homework.list/show/questions/result`、`checkin.list`，返回 `xxt.challenge/v1`，解后重跑，未现网实测）；`homework.result` 只读批阅结果（`xxt.homework-result/v1`）；`xxt mcp` stdio 服务端；旧 quiz checkpoint 题干迁移 CAS 并清理明文；worker 租约认领后重新观察状态。
 
 ## 模块完成情况
 
@@ -22,12 +22,12 @@
 | `crates/xxt-core` 契约 | 已实现 | 契约源 `crates/xxt-core/src/contract/v2`；错误码 33 个、退出码 / HTTP 映射、manifest、question-set / answer-set / challenge / events / job / `xxt.homework-result/v1` 等 v2 契约与派生 JSON Schema |
 | `kernel/store` | 已实现 | 9 表 + 8 索引 DDL、`user_version=2` 迁移（v1→v2 新增 `checkin_locations`）、WAL / busy_timeout 等 PRAGMA |
 | `kernel/{config,secrets}` | 已实现 | TOML 配置校验、密钥引用（`secret_file` 0600 / `secret_env`）、AES-256-GCM 主密钥与加解密 |
-| `kernel/{gate,runs,challenge,solver}` | 已实现 | 六类预算与退避、Permit；runs 租约 / checkpoint / 活跃唯一索引；challenge 生命周期（含 antispider context）；Solver 链 |
+| `kernel/{gate,runs,challenge,solver}` | 已实现 | 六类预算与退避、Permit；runs 租约 / checkpoint / 活跃唯一索引；challenge 生命周期（含 antispider context、profile 级无 run 读挑战去重）；Solver 链 |
 | `kernel/{cas,temp,events,notify}` | 已实现 | 200 MiB / 2 GiB CAS、固定 TempRoot 与保护集清理；事件与 outbox 同事务；Webhook 签名、重试、死信 |
 | `proto` | 已实现（部分协议未验证） | 学习通端点常量、模型、解析器、登录加密与会话传输；通用 antispider 端点与错误注册表；页面 fixture 覆盖解析分支 |
 | `chaoxing` | 已实现（部分协议未验证） | Platform 会话池、加密 cookie、GateTransport、作答页 / 任务卡 / 资产 / 结果页解析、签到提交与通用 antispider 取图 / 交码；登录二次校验未取证 |
 | `packs/account` | 已实现 | `account.login` / `account.status` / `account.doctor`；密码只在内存 |
-| `packs/library` | 已实现（结果页真实账号未验证） | 课程、资料、作业列表 / 详情 / 题目 / 资产物化、`homework.result` 只读结果页 |
+| `packs/library` | 已实现（结果页 3 个真实只读样本） | 课程、资料、作业列表 / 详情 / 题目 / 资产物化、`homework.result` 只读结果页；8 条纯读命令遇 antispider 时返回 challenge |
 | `packs/answer` | 已实现 | `homework.submit` 两段式（`--dry-run` / `--yes`）、`write_intents` 幂等与回查 |
 | `packs/study` | 已实现（部分协议未验证） | `study start/pending/claim/answer/files/pause`、视频 / 音频上报（认服务端 `isPassed`）、quiz 认领与提交（类型 19 组合题仅 children raw 0/1/3 启用；旧 checkpoint 题干迁移 CAS；worker 租约重新观察；通用 antispider 规划）、document / reading 完成上报并严格确认响应（`status` / `success` / `isPassed` 为真或 `code` 成功；纯 `msg` / 无正向信号为 `ParseDrift`）；Reading 仅离线 fixture |
 | `packs/captcha` | 已实现（部分协议未验证） | `captcha pending/answer` 与 Solver 链；通用 antispider 302 / 202 判定；登录二次校验返回 `Unsupported` |
@@ -48,7 +48,7 @@
 |---|---|
 | `cargo fmt --all -- --check` | 通过 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 通过 |
-| `cargo test --workspace --no-fail-fast` | 通过；27 个测试目标合计 545 passed / 0 failed / 1 ignored；另有 0 用例 doc-tests |
+| `cargo test --workspace --no-fail-fast` | 通过；27 个测试目标合计 564 passed / 0 failed / 1 ignored；另有 0 用例 doc-tests，耗时约 41 秒 |
 
 实现期已执行并核对的功能与部署命令：
 
@@ -66,29 +66,30 @@
 | `cargo check --quiet --bin xxt` | 通过 |
 | 真实账号：Document 完成上报 | 通过；验证 2 个 Document 任务点，写后卡片 `job` 字段消失；Reading 未做真实页验证 |
 | 真实账号：`checkin list` 只读 | 通过；8 个 course / class 均成功，当时无活动；`checkin answer` 未真实提交 |
+| 真实账号：`homework.result` 只读 | 3/3 已批阅样本成功解析（单选、多选、听力各 1；听力样本答案字段为空），另 2 个只读 / 待批阅样本返回 Conflict，1 次读请求遇 Captcha（仅验证返回错误，未现网解挑战）；不输出题目与答案 |
 
 测试目标与通过数（计数来源：本轮 `cargo test --workspace --no-fail-fast` 输出逐行 `test result:`，按目标汇总；27 个测试目标含 0 用例的 `xxt` main 与 `xxt-core` lib）：
 
 | 测试目标 | 通过数 | 测试目标 | 通过数 | 测试目标 | 通过数 |
 |---|---|---|---|---|---|
-| `xxt` 单元测试（lib） | 166 | `xxt` main 单元测试 | 0 | `xxt-core` 单元测试 | 0 |
-| `agent_runner` | 32 | `answer_pack` | 11 | `checkin_pack` | 15 |
+| `xxt` 单元测试（lib） | 169 | `xxt` main 单元测试 | 0 | `xxt-core` 单元测试 | 0 |
+| `agent_runner` | 32 | `answer_pack` | 11 | `checkin_pack` | 16 |
 | `cli_surface` | 22 | `control_pack` | 24 | `enc_vector` | 4 |
 | `kernel_commands` | 3 | `kernel_runs` | 10 | `kernel_store` | 13 |
-| `library_pack` | 33 | `mcp` | 12 | `media_report` | 3 |
+| `library_pack` | 48 | `mcp` | 12 | `media_report` | 3 |
 | `observability` | 9 | `parse_fixtures` | 39 | `perf_budget` | 0（1 ignored） |
 | `serve_http` | 19 | `session_redirect` | 5 | `study_pack` | 53 |
 | `throttle` | 3 | `transport_binary` | 2 | `transport_policy` | 8 |
 | `v2_packs` | 20 | `write_form` | 14 | `xxt-core` v2_question_contract | 25 |
 
-合计 545 passed / 0 failed / 1 ignored（`perf_budget` 性能基线显式忽略）；doc-tests 0（2 个套件）。
+合计 564 passed / 0 failed / 1 ignored（`perf_budget` 性能基线显式忽略）；doc-tests 0（2 个套件）。
 
 ## 未验证项与已知残留
 
-- 真实账号只做了有限验证：Document 2 个任务点与 `checkin list` 只读；`checkin answer` 未提交，`homework.result` 未在真实已批阅作业上验证，其余真实外网读、写提交、验证码验证、风控退避与真 DFS 文件下载均未跑过。
+- 真实账号只做了有限只读验证：Document 2 个任务点、`checkin list` 8 个课程、`homework.result` 3 个已批阅样本（1 个听力样本答案字段为空）；`checkin answer`、作业提交、验证码解与重跑、风控退避与真 DFS 文件下载均未跑过。
 - 真实听力页 fixture 缺失，类型 19 组合题仅由合成 fixture 与页面 JS 覆盖；`[study] listening_auto` 默认 `false`，带音频题不自动认领但可人工作答。
 - 真实外部转写服务与 Pi 原生音频未打通：Pi 1.10.0 只有 text/image 输入，无音频附件通道；`audio_mode = "native"` 在配置与启动预检拒绝；`[agent.transcribe]` 只有离线 mock / helper 验证，未连接真实外部转写服务或本地模型；`listening_auto = true` 且 `provider = "none"` 时 Agent 启动预检失败。
-- 通用 antispider / 9010 图形挑战只有离线 mock 与回归测试；302 通过、202 错答与 302 跳登录归 `Auth` 的现网交互未实测。
+- 通用 antispider / 9010 图形挑战只有离线 mock 与回归测试；302 通过、202 错答与 302 跳登录归 `Auth` 的现网交互未实测。纯读命令遇 Captcha 时创建无 run challenge、取图、`captcha answer` 后重跑读命令已离线覆盖，现网未实测；读路径内嵌 Solver 链自动解并重试尚未实现，当前交 Agent。
 - 登录二次校验协议未取证：`purpose=login` challenge 校验返回 `Unsupported`。
 - `document` / `reading` 完成上报已实现，Reading 只有离线 fixture，未在真实页验证；未知任务类型 fail closed。历史 work/view 结果页题目未解析。
 - 旧 quiz checkpoint 题干迁移 CAS 与明文清理有回归测试；未在真实旧库上执行迁移。
@@ -104,6 +105,6 @@
 
 1. 在 Linux 主机验证 `deploy/xxt.service`（`systemd-analyze verify`、启动、SIGTERM 停机）与 `docker build -f deploy/Dockerfile .`。
 2. 按 [m1-spike.md](m1-spike.md) 的未答项在真账号上收口 `isdrag` / `multimedia/log`、真实听力 fixture、真实转写链路与真 DFS 文件下载；收口前保持 `listening_auto=false`。
-3. 有活动签到时用真实账号验证 `checkin.answer`（先只读 `checkin list`，再按类型提交允许的签到），并验证真实 Reading 页面与 `homework.result` 的已批阅作业；证据回填本文。
+3. 有活动签到时用真实账号验证 `checkin.answer`（先只读 `checkin list`，再按类型提交允许的签到），并验证真实 Reading 页面；补真实 `homework.result` 听力答案字段为空样本的核查；证据回填本文。
 4. 用真实账号验证通用 antispider 302 / 202 交互、真实 MCP 客户端与外网远程模式，并在真实旧库副本上执行一次 quiz checkpoint 迁移演练。
 5. 用真实账号补一次端到端冒烟（读、`--dry-run`、低风险写提交与回查），把证据回填本文。

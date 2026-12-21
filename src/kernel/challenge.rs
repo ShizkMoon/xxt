@@ -544,6 +544,38 @@ pub(crate) fn open_challenge_for_run_in_tx(
     row.map(row_to_view).transpose()
 }
 
+/// 查 profile 下指定用途与 scope 最早一条开放、不绑 run 的 challenge。
+pub(crate) fn open_challenge_for_scope(
+    store: &Store,
+    profile_id: i64,
+    purpose: ChallengePurpose,
+    scope: &str,
+    now: i64,
+) -> Result<Option<Challenge>, ChallengeError> {
+    let row = store.open_captcha_for_scope(profile_id, purpose_to_store(purpose), scope, now)?;
+    row.map(row_to_view).transpose()
+}
+
+/// 在调用方事务里查无 run、同 profile+purpose+scope 的开放 challenge。
+pub(crate) fn open_challenge_for_scope_in_tx(
+    store: &Store,
+    tx: &Transaction<'_>,
+    profile_id: i64,
+    purpose: ChallengePurpose,
+    scope: &str,
+    now: i64,
+) -> Result<Option<Challenge>, ChallengeError> {
+    let row =
+        store.open_captcha_for_scope_in(tx, profile_id, purpose_to_store(purpose), scope, now)?;
+    row.map(row_to_view).transpose()
+}
+
+/// antispider 图形验证码 challenge 的共享常量：读命令与 study 写路径用同一套 kind / TTL /
+/// 加密 context 标记。
+pub(crate) const ANTISPIDER_KIND: &str = "image";
+pub(crate) const ANTISPIDER_TTL_SECS: i64 = 5 * 60;
+pub(crate) const ANTISPIDER_VERIFIER_CONTEXT: &[u8] = br#"{"verifier":"antispider"}"#;
+
 /// 上下文加密的 AAD：绑定 challenge id 与 purpose，换行或换用途都解不开。
 fn context_aad(id: &str, purpose: ChallengePurpose) -> String {
     format!("xxt.challenge.context/v1/{}/{id}", purpose.as_str())
@@ -860,6 +892,71 @@ mod tests {
         }
         assert_eq!(granted, 1);
         assert_eq!(rejected, workers - 1);
+    }
+
+    #[test]
+    fn concurrent_runless_scope_create_has_single_winner() {
+        let env = TestEnv::new("concurrent-scope");
+        let mut store = env.store();
+        let profile = env.profile(&mut store, "13800000109");
+        drop(store);
+        let asset = payload().assets[0].clone();
+
+        let workers = 6;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            let db_path = env.db_path.clone();
+            let key_path = env.key_path.clone();
+            let barrier = Arc::clone(&barrier);
+            let asset = asset.clone();
+            handles.push(thread::spawn(move || {
+                let secrets = Secrets::load_or_create(&key_path).unwrap();
+                let store = Store::open(&db_path).unwrap();
+                barrier.wait();
+                let tx = store.begin_immediate().unwrap();
+                let created =
+                    crate::kernel::read_challenge::ensure_runless_platform_challenge_in_tx(
+                        &tx,
+                        &store,
+                        &secrets,
+                        crate::kernel::read_challenge::ReadChallengeSpec {
+                            profile_id: profile,
+                            command_id: "course.list",
+                            scope: "read.antispider:course.list",
+                            asset,
+                            now: 1_000,
+                        },
+                    )
+                    .unwrap();
+                tx.commit().unwrap();
+                created.id
+            }));
+        }
+        let ids: Vec<String> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        let first_id = &ids[0];
+        assert!(
+            ids.iter().all(|id| id == first_id),
+            "并发创建应全部返回同一条 challenge"
+        );
+        let store = Store::open(&env.db_path).unwrap();
+        let total: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM captchas", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(total, 1, "并发创建只能落一行");
+        let rows = store
+            .open_captcha_for_scope(
+                profile,
+                CaptchaPurpose::Platform,
+                "read.antispider:course.list",
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(rows.map(|row| row.id), Some(first_id.clone()));
     }
 
     #[test]

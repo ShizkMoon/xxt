@@ -12,7 +12,7 @@ use xxt_core::contract::v2::manifest::{Effect, Scope};
 use xxt_core::contract::v2::{
     CheckinActivity as CheckinActivityView, CheckinAnswer, CheckinAnswerStatus,
     CheckinAnswerVersion, CheckinKind as ContractCheckinKind, CheckinList, CheckinListVersion,
-    CheckinLocation, CheckinLocationVersion,
+    CheckinLocation, CheckinLocationVersion, ReadOutput,
 };
 
 use crate::kernel::command::{BoxFuture, Command, CommandMeta, TypedCommand};
@@ -182,43 +182,48 @@ fn list_handler<'a>(
     ctx: &'a mut Context,
     _registry: &'a Registry,
     args: CheckinListArgs,
-) -> BoxFuture<'a, Result<CheckinList, KernelError>> {
+) -> BoxFuture<'a, Result<ReadOutput<CheckinList>, KernelError>> {
     Box::pin(async move {
-        check_id("course_id", &args.course_id)?;
-        check_id("class_id", &args.class_id)?;
-        let profile_id = ctx
-            .profile_id()
-            .ok_or_else(|| KernelError::profile_required("checkin.list"))?;
-        let now_ms = ctx
-            .now()
-            .checked_mul(1000)
-            .ok_or_else(|| KernelError::internal("系统时间超出支持范围"))?;
-        let services = ctx.require_services()?;
-        let items = services
-            .platform
-            .checkin_activities(
-                &mut ctx.store,
-                profile_id,
-                &args.course_id,
-                &args.class_id,
-                now_ms,
-            )
-            .await?;
-        Ok(CheckinList {
-            schema_version: CheckinListVersion,
-            course_id: args.course_id,
-            class_id: args.class_id,
-            items: items
-                .into_iter()
-                .map(|item| CheckinActivityView {
-                    active_id: item.active_id,
-                    kind: contract_kind(item.kind),
-                    name: item.name,
-                    start_time: item.start_time,
-                    end_time: item.end_time,
-                })
-                .collect(),
-        })
+        let result = list_async(ctx, args).await;
+        crate::kernel::read_challenge::finish_read(ctx, "checkin.list", result).await
+    })
+}
+
+async fn list_async(ctx: &mut Context, args: CheckinListArgs) -> Result<CheckinList, KernelError> {
+    check_id("course_id", &args.course_id)?;
+    check_id("class_id", &args.class_id)?;
+    let profile_id = ctx
+        .profile_id()
+        .ok_or_else(|| KernelError::profile_required("checkin.list"))?;
+    let now_ms = ctx
+        .now()
+        .checked_mul(1000)
+        .ok_or_else(|| KernelError::internal("系统时间超出支持范围"))?;
+    let services = ctx.require_services()?;
+    let items = services
+        .platform
+        .checkin_activities(
+            &mut ctx.store,
+            profile_id,
+            &args.course_id,
+            &args.class_id,
+            now_ms,
+        )
+        .await?;
+    Ok(CheckinList {
+        schema_version: CheckinListVersion,
+        course_id: args.course_id,
+        class_id: args.class_id,
+        items: items
+            .into_iter()
+            .map(|item| CheckinActivityView {
+                active_id: item.active_id,
+                kind: contract_kind(item.kind),
+                name: item.name,
+                start_time: item.start_time,
+                end_time: item.end_time,
+            })
+            .collect(),
     })
 }
 

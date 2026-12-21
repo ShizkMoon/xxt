@@ -43,7 +43,8 @@ pub use asset_manifest::{
 };
 pub use challenge::{
     ChallengeAsset, ChallengeList, ChallengePayload, ChallengePending, ChallengePurpose,
-    ChallengeResponse, ChallengeResult, ChallengeState, SolverAnswer, SolverAsset, SolverRequest,
+    ChallengeResponse, ChallengeResult, ChallengeState, ReadOutput, SolverAnswer, SolverAsset,
+    SolverRequest,
 };
 pub use checkin::{
     CheckinActivity, CheckinAnswer, CheckinAnswerStatus, CheckinKind, CheckinList, CheckinLocation,

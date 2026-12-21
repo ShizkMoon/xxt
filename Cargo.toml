@@ -87,3 +87,4 @@ subtle = "2"
 
 [dev-dependencies]
 insta.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

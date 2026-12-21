@@ -3,6 +3,7 @@
 //! 全部使用离线 fixture 与 `ReplayTransport`，不访问真实网络，也不写 profile 临时目录之外的位置。
 
 use std::collections::BTreeMap;
+use std::io::Read as _;
 use std::path::PathBuf;
 use std::process;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
@@ -10,27 +11,32 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
-use xxt::chaoxing::{encode_cookies, Platform, ReplayReply, ReplayTransport};
+use xxt::chaoxing::{encode_cookies, AuthorizedTransport, Platform, ReplayReply, ReplayTransport};
+use xxt::kernel::cas::Cas;
+use xxt::kernel::challenge::{Challenges, NewChallenge};
+use xxt::kernel::command::BoxFuture;
 use xxt::kernel::config::Config;
 use xxt::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
 use xxt::kernel::error::{ErrorCode, KernelError};
-use xxt::kernel::gate::{Budget, Gate};
+use xxt::kernel::gate::{AuthorizedRequest, Budget, Gate};
 use xxt::kernel::registry::Registry;
 use xxt::kernel::runs::Runs;
 use xxt::kernel::secrets::Secrets;
 use xxt::kernel::services::RuntimeServices;
 use xxt::kernel::solver::SolverChain;
-use xxt::kernel::store::{NewProfile, Profile, Store};
+use xxt::kernel::store::{CaptchaState, NewProfile, Profile, Store};
 use xxt::kernel::temp::TempRoot;
-use xxt::kernel::FixedClock;
+use xxt::kernel::{Clock, FixedClock};
 use xxt::packs;
 use xxt::packs::library::{run_materialize, MaterializeTask};
 use xxt::proto::session::CookieJar;
-use xxt::proto::transport::{BinaryResponse, Response};
+use xxt::proto::transport::{BinaryRequest, BinaryResponse, Request as ProtoRequest, Response};
+use xxt::proto::ProtoError;
 use xxt_core::contract::v2::{
-    AssetManifest, AssetRole, AssetStatus, CourseDetail, CourseList, CourseTaskPoint,
-    HomeworkDetail, HomeworkList, HomeworkResult, HomeworkResultVersion, JobStatus, ListView,
-    MaterialList, MaterializeOutput, QuestionResponse, QuestionSet, RunState,
+    AssetManifest, AssetRole, AssetStatus, ChallengePayload, ChallengePurpose, CourseDetail,
+    CourseList, CourseTaskPoint, HomeworkDetail, HomeworkList, HomeworkResult,
+    HomeworkResultVersion, JobStatus, ListView, MaterialList, MaterializeOutput, QuestionResponse,
+    QuestionSet, ReadOutput, RunState, SolverAnswerVersion,
 };
 
 const COURSE_PAGE: &str = include_str!("fixtures/pages/mooc1_visit_stucoursemiddle.html");
@@ -177,6 +183,20 @@ impl Env {
         });
     }
 
+    fn push_status(&self, status: u16, body: &str) {
+        self.push(ReplayReply::Response(Response {
+            status,
+            location: None,
+            body: body.to_string(),
+            set_cookies: Vec::new(),
+        }));
+    }
+
+    fn count(&self, sql: &str) -> i64 {
+        let conn = rusqlite::Connection::open(&self.db_path).unwrap();
+        conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
     fn create_profile(&self, phone: &str, logged_in: bool, now: i64) -> Profile {
         let mut store = self.open_store();
         let cookie_blob_enc = if logged_in {
@@ -274,6 +294,142 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+const ANTISPIDER_9010: &str = "<html><body>错误码 9010：请完成验证码校验</body></html>";
+
+fn antispider_png() -> Vec<u8> {
+    let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    bytes.extend_from_slice(b"\x00\x00\x00\rIHDRread-challenge-test");
+    bytes
+}
+
+fn push_antispider_9010(env: &Env, times: usize) {
+    for _ in 0..times {
+        env.push_ok(ANTISPIDER_9010);
+    }
+}
+
+const ANTISPIDER_CONTEXT: &[u8] = br#"{"verifier":"antispider"}"#;
+
+fn push_course_list_captcha(env: &Env, png: &[u8]) {
+    env.push_ok(SCHEDULE);
+    push_antispider_9010(env, 4);
+    env.push_binary(png.to_vec(), None);
+}
+
+fn seed_read_challenge(
+    env: &Env,
+    profile_id: i64,
+    kind: &str,
+    scope: &str,
+    context: Option<&[u8]>,
+    created_at: i64,
+    expires_at: i64,
+) -> String {
+    let mut store = env.open_store();
+    let mut challenges = Challenges::new(&mut store, env.secrets.as_ref());
+    challenges
+        .create(
+            NewChallenge {
+                profile_id: Some(profile_id),
+                run_id: None,
+                purpose: ChallengePurpose::Platform,
+                kind: kind.to_string(),
+                scope: scope.to_string(),
+                payload: ChallengePayload {
+                    prompt: Some("已有验证码".to_string()),
+                    context: None,
+                    assets: Vec::new(),
+                },
+                context: context.map(<[u8]>::to_vec),
+                expires_at,
+            },
+            created_at,
+        )
+        .unwrap()
+        .id
+}
+
+/// 在 `fetch_binary` 处等所有并发请求都完成预检查，再用真实 `ReplayTransport` 回放。
+struct BarrierTransport {
+    inner: Arc<ReplayTransport>,
+    barrier: Arc<tokio::sync::Barrier>,
+}
+
+impl AuthorizedTransport for BarrierTransport {
+    fn send<'a>(
+        &'a self,
+        request: AuthorizedRequest<ProtoRequest>,
+    ) -> BoxFuture<'a, Result<Response, ProtoError>> {
+        self.inner.send(request)
+    }
+
+    fn fetch_binary<'a>(
+        &'a self,
+        request: AuthorizedRequest<BinaryRequest>,
+    ) -> BoxFuture<'a, Result<BinaryResponse, ProtoError>> {
+        Box::pin(async move {
+            self.barrier.wait().await;
+            self.inner.fetch_binary(request).await
+        })
+    }
+}
+
+struct StepClock {
+    calls: AtomicU32,
+}
+
+impl Clock for StepClock {
+    fn now_unix(&self) -> i64 {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            1_760_000_000
+        } else {
+            1_760_000_100
+        }
+    }
+}
+
+fn read_answer_args(id: &str, answer: &str) -> Value {
+    json!({
+        "id": id,
+        "input": {
+            "schema_version": SolverAnswerVersion::AS_STR,
+            "challenge_id": id,
+            "answer": answer,
+        }
+    })
+}
+
+async fn assert_captcha_answer_consumed(env: &Env, profile_id: i64, challenge_id: &str) {
+    let consumed = invoke(
+        env,
+        Some(profile_id),
+        InvocationSource::Local,
+        "captcha.answer",
+        read_answer_args(challenge_id, "W3X8"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(consumed["schema_version"], "xxt.challenge-result/v1");
+    assert_eq!(consumed["id"], challenge_id);
+    assert_eq!(consumed["state"], "consumed");
+    let row = env.open_store().captcha(challenge_id).unwrap().unwrap();
+    assert_eq!(row.state, CaptchaState::Consumed);
+    assert!(row.context_enc.is_none());
+}
+
+async fn assert_no_challenge_pending_event(env: &Env, profile_id: i64) {
+    let events = env
+        .open_store()
+        .events_after(profile_id, 0, None, 50)
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|event| event.event_type != "challenge.pending"),
+        "无 run 的读命令 challenge 不应发 challenge.pending 事件"
+    );
 }
 
 fn course_list_html(courses: &[(&str, &str, &str)]) -> String {
@@ -2051,5 +2207,836 @@ async fn homework_result_validates_profile_and_index() {
         .unwrap_err();
         assert_eq!(error.code(), ErrorCode::InvalidArgs);
         assert!(error.message().contains(message), "{}", error.message());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn course_list_9010_returns_runless_challenge_and_reruns_after_answer() {
+    let env = Env::new("read-course-captcha");
+    let profile = env.create_profile("13800001201", true, 1_760_000_000);
+    env.push_ok(SCHEDULE);
+    push_antispider_9010(&env, 4);
+    let png = antispider_png();
+    env.push_binary(png.clone(), None);
+    env.push_status(302, "");
+
+    let challenge = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "course.list",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(challenge["schema_version"], "xxt.challenge/v1");
+    assert_eq!(challenge["kind"], "image");
+    let challenge_id = challenge["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        challenge["next"],
+        json!({
+            "kind": "command",
+            "command": ["captcha", "answer", challenge_id, "--input", "answer.json"],
+        })
+    );
+    let prompt = challenge["payload"]["prompt"].as_str().unwrap();
+    assert!(prompt.contains("course.list"), "{prompt}");
+    assert!(prompt.contains("captcha answer"), "{prompt}");
+    let asset = &challenge["payload"]["assets"][0];
+    let sha256 = sha256_hex(&png);
+    assert_eq!(asset["sha256"], sha256);
+    assert_eq!(asset["mime"], "image/png");
+    assert_eq!(asset["bytes"], png.len() as u64);
+    assert_eq!(asset["role"], "image");
+
+    let row = env.open_store().captcha(&challenge_id).unwrap().unwrap();
+    assert_eq!(row.profile_id, Some(profile.id));
+    assert_eq!(row.run_id, None);
+    assert_eq!(row.purpose, xxt::kernel::store::CaptchaPurpose::Platform);
+    assert_eq!(row.kind, "image");
+    assert_eq!(row.scope, "read.antispider:course.list");
+    assert_eq!(row.expires_at, 1_760_000_300);
+    assert!(row.context_enc.is_some());
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 1);
+
+    let pending = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "captcha.pending",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending["schema_version"], "xxt.challenge-list/v1");
+    let entries = pending["challenges"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], challenge_id);
+    assert!(entries[0]["run_id"].is_null());
+    assert_eq!(entries[0]["purpose"], "platform");
+    assert_eq!(entries[0]["kind"], "image");
+    assert_eq!(entries[0]["scope"], "read.antispider:course.list");
+    assert_eq!(entries[0]["payload"]["assets"][0]["role"], "image");
+
+    assert_no_challenge_pending_event(&env, profile.id).await;
+
+    let cas = Cas::new(TempRoot::new());
+    let (blob, mut file) = cas.open(Some(profile.id), &sha256).unwrap();
+    let mut stored = Vec::new();
+    file.read_to_end(&mut stored).unwrap();
+    assert_eq!(stored, png);
+    assert_eq!(blob.mime, "image/png");
+
+    let calls = env.replay.calls();
+    let binary_calls: Vec<_> = calls.iter().filter(|call| call.binary).collect();
+    assert_eq!(binary_calls.len(), 1);
+    assert_eq!(binary_calls[0].profile_id, profile.id);
+    assert_eq!(
+        binary_calls[0].referer.as_deref(),
+        Some("https://mooc1.chaoxing.com/")
+    );
+    assert!(binary_calls[0]
+        .cookies
+        .contains(&("_uid".to_string(), "uid-library".to_string())));
+
+    assert_captcha_answer_consumed(&env, profile.id, &challenge_id).await;
+
+    env.push_ok(SCHEDULE);
+    env.push_ok(&one_course());
+    let rerun = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "course.list",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rerun["schema_version"], "xxt.course-list/v1");
+    assert_eq!(rerun["items"][0]["name"], "数据结构");
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeat_course_list_read_reuses_open_runless_challenge_without_new_row() {
+    let env = Env::new("read-course-captcha-reuse");
+    let profile = env.create_profile("13800001202", true, 1_760_000_000);
+    let decoy_scope = {
+        let mut store = env.open_store();
+        let mut challenges = Challenges::new(&mut store, env.secrets.as_ref());
+        challenges
+            .create(
+                NewChallenge {
+                    profile_id: Some(profile.id),
+                    run_id: Some("decoy-run".to_string()),
+                    purpose: ChallengePurpose::Platform,
+                    kind: "image".to_string(),
+                    scope: "read.antispider:course.list".to_string(),
+                    payload: ChallengePayload {
+                        prompt: Some("decoy-run".to_string()),
+                        context: None,
+                        assets: Vec::new(),
+                    },
+                    context: None,
+                    expires_at: 1_760_000_300,
+                },
+                1_759_999_980,
+            )
+            .unwrap();
+        challenges
+            .create(
+                NewChallenge {
+                    profile_id: Some(profile.id),
+                    run_id: None,
+                    purpose: ChallengePurpose::Platform,
+                    kind: "image".to_string(),
+                    scope: "read.antispider:homework.result".to_string(),
+                    payload: ChallengePayload {
+                        prompt: Some("decoy-scope".to_string()),
+                        context: None,
+                        assets: Vec::new(),
+                    },
+                    context: None,
+                    expires_at: 1_760_000_300,
+                },
+                1_759_999_990,
+            )
+            .unwrap();
+        let existing = challenges
+            .create(
+                NewChallenge {
+                    profile_id: Some(profile.id),
+                    run_id: None,
+                    purpose: ChallengePurpose::Platform,
+                    kind: "image".to_string(),
+                    scope: "read.antispider:course.list".to_string(),
+                    payload: ChallengePayload {
+                        prompt: Some("已有待解验证码".to_string()),
+                        context: None,
+                        assets: Vec::new(),
+                    },
+                    context: Some(ANTISPIDER_CONTEXT.to_vec()),
+                    expires_at: 1_760_000_300,
+                },
+                1_760_000_000,
+            )
+            .unwrap();
+        existing.id
+    };
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 3);
+    env.push_ok(SCHEDULE);
+    push_antispider_9010(&env, 4);
+
+    let challenge = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "course.list",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(challenge["schema_version"], "xxt.challenge/v1");
+    assert_eq!(challenge["id"], decoy_scope);
+    assert_eq!(challenge["payload"]["prompt"], "已有待解验证码");
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 3);
+    assert_eq!(env.replay.call_count(), 5);
+    assert!(env.replay.calls().iter().all(|call| !call.binary));
+
+    let pending = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "captcha.pending",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let entries = pending["challenges"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    let reused = entries
+        .iter()
+        .find(|entry| entry["id"] == decoy_scope)
+        .unwrap();
+    assert!(reused["run_id"].is_null());
+    assert_eq!(reused["scope"], "read.antispider:course.list");
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_captcha_image_failure_falls_back_to_original_error_without_challenge_row() {
+    let env = Env::new("read-course-captcha-image-fail");
+    let profile = env.create_profile("13800001203", true, 1_760_000_000);
+    env.push_ok(SCHEDULE);
+    push_antispider_9010(&env, 4);
+    env.push_status(401, "login required");
+
+    let error = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "course.list",
+        json!({}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Captcha);
+    let endpoint = error
+        .details()
+        .and_then(|details| details.get("endpoint"))
+        .and_then(Value::as_str)
+        .unwrap();
+    assert!(!endpoint.is_empty());
+    assert!(
+        error.message().contains("触发平台安全校验"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 0);
+
+    let pending = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "captcha.pending",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending["challenges"].as_array().unwrap().len(), 0);
+    assert_no_challenge_pending_event(&env, profile.id).await;
+    let calls = env.replay.calls();
+    assert_eq!(calls.len(), 6);
+    assert_eq!(calls.iter().filter(|call| call.binary).count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn homework_result_9010_returns_runless_challenge_and_reruns_after_answer() {
+    let env = Env::new("read-homework-captcha");
+    let profile = env.create_profile("13800001204", true, 1_760_000_000);
+    push_antispider_9010(&env, 4);
+    let png = antispider_png();
+    env.push_binary(png.clone(), None);
+    env.push_status(302, "");
+
+    let args = json!({"course": "数据结构", "n": 3});
+    let challenge = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "homework.result",
+        args.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(challenge["schema_version"], "xxt.challenge/v1");
+    assert_eq!(challenge["kind"], "image");
+    let challenge_id = challenge["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        challenge["next"],
+        json!({
+            "kind": "command",
+            "command": ["captcha", "answer", challenge_id, "--input", "answer.json"],
+        })
+    );
+    assert!(challenge["payload"]["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("homework.result"));
+    assert_eq!(
+        challenge["payload"]["assets"][0]["sha256"],
+        sha256_hex(&png)
+    );
+    let row = env.open_store().captcha(&challenge_id).unwrap().unwrap();
+    assert_eq!(row.profile_id, Some(profile.id));
+    assert_eq!(row.run_id, None);
+    assert_eq!(row.scope, "read.antispider:homework.result");
+    assert_eq!(row.expires_at, 1_760_000_300);
+    assert_no_challenge_pending_event(&env, profile.id).await;
+
+    assert_captcha_answer_consumed(&env, profile.id, &challenge_id).await;
+
+    env.push_ok(&one_course());
+    env.push_ok(COURSE_PAGE);
+    env.push_ok(WORK_LIST);
+    env.push_redirect("https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?workId=203&enc=w-203");
+    env.push_ok(RESULT_HTML);
+    let result = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "homework.result",
+        args,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["schema_version"], "xxt.homework-result/v1");
+    assert_eq!(result["course"], "数据结构");
+    assert_eq!(result["score"], "65.1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_challenge_reaps_expired_scope_row_and_creates_new() {
+    let env = Env::new("read-captcha-expired");
+    let profile = env.create_profile("13800001205", true, 1_760_000_000);
+    let old = seed_read_challenge(
+        &env,
+        profile.id,
+        "image",
+        "read.antispider:course.list",
+        Some(ANTISPIDER_CONTEXT),
+        1_759_999_900,
+        1_760_000_000,
+    );
+    let png = antispider_png();
+    push_course_list_captcha(&env, &png);
+
+    let challenge = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "course.list",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let new_id = challenge["id"].as_str().unwrap().to_string();
+    assert_ne!(new_id, old);
+    let old_row = env.open_store().captcha(&old).unwrap().unwrap();
+    assert_eq!(old_row.state, CaptchaState::Expired);
+    assert!(old_row.context_enc.is_none());
+    let new_row = env.open_store().captcha(&new_id).unwrap().unwrap();
+    assert_eq!(new_row.state, CaptchaState::Pending);
+    assert_eq!(new_row.expires_at, 1_760_000_300);
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_challenge_does_not_reuse_consumed_scope_row() {
+    let env = Env::new("read-captcha-consumed");
+    let profile = env.create_profile("13800001206", true, 1_760_000_000);
+    let old = seed_read_challenge(
+        &env,
+        profile.id,
+        "image",
+        "read.antispider:course.list",
+        Some(ANTISPIDER_CONTEXT),
+        1_759_999_990,
+        1_760_000_300,
+    );
+    {
+        let mut store = env.open_store();
+        let mut challenges = Challenges::new(&mut store, env.secrets.as_ref());
+        challenges
+            .claim(&old, "other-solver", 1_759_999_990)
+            .unwrap();
+        challenges
+            .complete(&old, "other-solver", 1_759_999_995)
+            .unwrap();
+    }
+    let png = antispider_png();
+    push_course_list_captcha(&env, &png);
+
+    let challenge = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "course.list",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let new_id = challenge["id"].as_str().unwrap().to_string();
+    assert_ne!(new_id, old);
+    let old_row = env.open_store().captcha(&old).unwrap().unwrap();
+    assert_eq!(old_row.state, CaptchaState::Consumed);
+    let new_row = env.open_store().captcha(&new_id).unwrap().unwrap();
+    assert_eq!(new_row.state, CaptchaState::Pending);
+    assert_eq!(new_row.expires_at, 1_760_000_300);
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_challenge_solving_row_is_not_reused_and_falls_back() {
+    let env = Env::new("read-captcha-solving");
+    let profile = env.create_profile("13800001207", true, 1_760_000_000);
+    let existing = seed_read_challenge(
+        &env,
+        profile.id,
+        "image",
+        "read.antispider:course.list",
+        Some(ANTISPIDER_CONTEXT),
+        1_759_999_990,
+        1_760_000_300,
+    );
+    {
+        let mut store = env.open_store();
+        let mut challenges = Challenges::new(&mut store, env.secrets.as_ref());
+        challenges
+            .claim(&existing, "other-solver", 1_760_000_000)
+            .unwrap();
+    }
+    env.push_ok(SCHEDULE);
+    push_antispider_9010(&env, 4);
+
+    let error = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "course.list",
+        json!({}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Captcha);
+    assert!(
+        error.message().contains("触发平台安全校验"),
+        "{}",
+        error.message()
+    );
+    let row = env.open_store().captcha(&existing).unwrap().unwrap();
+    assert_eq!(row.state, CaptchaState::Solving);
+    assert_eq!(row.solver, "other-solver");
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 1);
+    assert_eq!(env.replay.call_count(), 5);
+    assert!(env.replay.calls().iter().all(|call| !call.binary));
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_challenge_scope_is_isolated_between_profiles() {
+    let env = Env::new("read-captcha-profile-scope");
+    let profile_a = env.create_profile("13800001208", true, 1_760_000_000);
+    let profile_b = env.create_profile("13800001209", true, 1_760_000_000);
+    let existing_a = seed_read_challenge(
+        &env,
+        profile_a.id,
+        "image",
+        "read.antispider:course.list",
+        Some(ANTISPIDER_CONTEXT),
+        1_759_999_990,
+        1_760_000_300,
+    );
+    let png = antispider_png();
+    push_course_list_captcha(&env, &png);
+
+    let challenge = invoke(
+        &env,
+        Some(profile_b.id),
+        InvocationSource::Agent,
+        "course.list",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let new_id = challenge["id"].as_str().unwrap().to_string();
+    assert_ne!(new_id, existing_a);
+    let new_row = env.open_store().captcha(&new_id).unwrap().unwrap();
+    assert_eq!(new_row.profile_id, Some(profile_b.id));
+    let row_a = env.open_store().captcha(&existing_a).unwrap().unwrap();
+    assert_eq!(row_a.profile_id, Some(profile_a.id));
+    assert_eq!(row_a.state, CaptchaState::Pending);
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_challenge_requires_image_kind_and_encrypted_context_for_reuse() {
+    let env = Env::new("read-captcha-filter");
+    let profile = env.create_profile("13800001210", true, 1_760_000_000);
+    let wrong_kind = seed_read_challenge(
+        &env,
+        profile.id,
+        "text",
+        "read.antispider:course.list",
+        Some(ANTISPIDER_CONTEXT),
+        1_759_999_990,
+        1_760_000_300,
+    );
+    let missing_context = seed_read_challenge(
+        &env,
+        profile.id,
+        "image",
+        "read.antispider:course.list",
+        None,
+        1_759_999_995,
+        1_760_000_300,
+    );
+    let png = antispider_png();
+    push_course_list_captcha(&env, &png);
+
+    let challenge = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "course.list",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let new_id = challenge["id"].as_str().unwrap().to_string();
+    assert_ne!(new_id, wrong_kind);
+    assert_ne!(new_id, missing_context);
+    let new_row = env.open_store().captcha(&new_id).unwrap().unwrap();
+    assert_eq!(new_row.kind, "image");
+    assert!(new_row.context_enc.is_some());
+    let wrong_row = env.open_store().captcha(&wrong_kind).unwrap().unwrap();
+    assert_eq!(wrong_row.state, CaptchaState::Pending);
+    let no_context_row = env.open_store().captcha(&missing_context).unwrap().unwrap();
+    assert_eq!(no_context_row.state, CaptchaState::Pending);
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_challenge_cas_failure_falls_back_without_challenge_row() {
+    let env = Env::new("read-captcha-cas-fail");
+    let profile = env.create_profile("13800001211", true, 1_760_000_000);
+    let blocked = TempRoot::new()
+        .root()
+        .join("assets")
+        .join(profile.id.to_string());
+    std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+    std::fs::write(&blocked, b"blocked").unwrap();
+    let png = antispider_png();
+    push_course_list_captcha(&env, &png);
+
+    let error = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "course.list",
+        json!({}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Captcha);
+    assert!(
+        error.message().contains("触发平台安全校验"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 0);
+    let pending = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "captcha.pending",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending["challenges"].as_array().unwrap().len(), 0);
+    assert_no_challenge_pending_event(&env, profile.id).await;
+    assert_eq!(env.replay.call_count(), 6);
+    let _ = std::fs::remove_file(&blocked);
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_challenge_commit_failure_falls_back_without_challenge_row() {
+    let env = Env::new("read-captcha-commit-fail");
+    let profile = env.create_profile("13800001212", true, 1_760_000_000);
+    {
+        let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE commit_guard(
+                 x INTEGER REFERENCES profiles(id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TRIGGER fail_captcha_commit AFTER INSERT ON captchas
+             BEGIN INSERT INTO commit_guard(x) VALUES (999999999); END;",
+        )
+        .unwrap();
+    }
+    let png = antispider_png();
+    push_course_list_captcha(&env, &png);
+
+    let error = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "course.list",
+        json!({}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Captcha);
+    assert!(
+        error.message().contains("触发平台安全校验"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 0);
+    assert_eq!(env.count("SELECT COUNT(*) FROM commit_guard"), 0);
+    assert_no_challenge_pending_event(&env, profile.id).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_challenge_uses_post_fetch_clock_for_expiry() {
+    let env = Env::new("read-captcha-clock");
+    let profile = env.create_profile("13800001213", true, 1_760_000_000);
+    let png = antispider_png();
+    push_course_list_captcha(&env, &png);
+    let clock = Arc::new(StepClock {
+        calls: AtomicU32::new(0),
+    });
+    let mut ctx = Context::new(env.open_store(), TempRoot::new(), clock, Config::default())
+        .with_services(env.services.clone());
+    let request = CommandRequest::new("course.list", json!({}), InvocationSource::Agent)
+        .with_profile(profile.id);
+    let dispatcher = Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap());
+    let challenge = dispatcher.invoke(&mut ctx, request).await.unwrap();
+    let id = challenge["id"].as_str().unwrap();
+    let row = env.open_store().captcha(id).unwrap().unwrap();
+    assert_eq!(row.created_at, 1_760_000_100);
+    assert_eq!(row.expires_at, 1_760_000_400);
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_read_requests_create_one_challenge_and_referenced_image() {
+    let env = Env::new("read-captcha-concurrent");
+    let profile = env.create_profile("13800001214", true, 1_760_000_000);
+    let png = antispider_png();
+    let sha = sha256_hex(&png);
+    let asset_dir = TempRoot::new()
+        .root()
+        .join("assets")
+        .join(profile.id.to_string());
+    let _ = std::fs::remove_dir_all(&asset_dir);
+    let workers = 6;
+    let barrier = Arc::new(tokio::sync::Barrier::new(workers));
+    let mut handles = Vec::new();
+    for _ in 0..workers {
+        let db_path = env.db_path.clone();
+        let secrets = env.secrets.clone();
+        let barrier = Arc::clone(&barrier);
+        let png = png.clone();
+        handles.push(tokio::spawn(async move {
+            let replay = Arc::new(ReplayTransport::new(vec![
+                ok(SCHEDULE),
+                ok(ANTISPIDER_9010),
+                ok(ANTISPIDER_9010),
+                ok(ANTISPIDER_9010),
+                ok(ANTISPIDER_9010),
+                ReplayReply::BinaryBody {
+                    response: BinaryResponse {
+                        status: 200,
+                        location: None,
+                        content_disposition: None,
+                        bytes: 0,
+                    },
+                    body: png,
+                },
+            ]));
+            let transport = Arc::new(BarrierTransport {
+                inner: replay.clone(),
+                barrier,
+            });
+            let gate =
+                Arc::new(Gate::new(Store::open(&db_path).unwrap()).with_budgets(zero_budgets()));
+            let solvers = Arc::new(SolverChain::from_global_config(&Config::default()).unwrap());
+            let platform = Arc::new(Platform::new(gate.clone(), secrets.clone(), transport));
+            let services = Arc::new(RuntimeServices::new(
+                gate,
+                secrets.clone(),
+                solvers,
+                platform,
+            ));
+            let mut ctx = Context::new(
+                Store::open(&db_path).unwrap(),
+                TempRoot::new(),
+                Arc::new(FixedClock::new(1_760_000_000)),
+                Config::default(),
+            )
+            .with_services(services);
+            let request = CommandRequest::new("course.list", json!({}), InvocationSource::Agent)
+                .with_profile(profile.id);
+            let dispatcher = Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap());
+            let result = dispatcher.invoke(&mut ctx, request).await;
+            (result, replay)
+        }));
+    }
+    let mut ids = Vec::new();
+    for handle in handles {
+        let (result, replay) = handle.await.unwrap();
+        let value = result.unwrap();
+        assert_eq!(value["schema_version"], "xxt.challenge/v1");
+        ids.push(value["id"].as_str().unwrap().to_string());
+        assert_eq!(replay.call_count(), 6);
+        assert_eq!(replay.calls().iter().filter(|call| call.binary).count(), 1);
+    }
+    assert!(ids.iter().all(|id| id == &ids[0]));
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 1);
+    let row = env.open_store().captcha(&ids[0]).unwrap().unwrap();
+    assert_eq!(row.run_id, None);
+    assert_eq!(row.scope, "read.antispider:course.list");
+    let payload: ChallengePayload = serde_json::from_str(&row.payload).unwrap();
+    assert_eq!(payload.assets.len(), 1);
+    assert_eq!(payload.assets[0].sha256, sha);
+    assert_eq!(payload.assets[0].mime, "image/png");
+    let entries: Vec<String> = std::fs::read_dir(&asset_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(entries, vec![format!("{sha}.png")]);
+    assert_eq!(
+        std::fs::read(asset_dir.join(format!("{sha}.png"))).unwrap(),
+        png
+    );
+    assert_no_challenge_pending_event(&env, profile.id).await;
+}
+
+#[tokio::test]
+async fn read_output_deserializes_data_and_challenge_arms() {
+    let env = Env::new("read-output-arms");
+    let profile = env.create_profile("13800001215", true, 1_760_000_000);
+    env.push_ok(SCHEDULE);
+    env.push_ok(&one_course());
+    let data = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Local,
+        "course.list",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let parsed: ReadOutput<CourseList> = serde_json::from_value(data).unwrap();
+    assert!(matches!(parsed, ReadOutput::Data(_)));
+
+    let challenge = json!({
+        "schema_version": "xxt.challenge/v1",
+        "id": "0123456789abcdef0123456789abcdef",
+        "kind": "image",
+        "payload": {"prompt": "识别验证码", "assets": []},
+        "next": {
+            "kind": "command",
+            "command": [
+                "captcha", "answer", "0123456789abcdef0123456789abcdef",
+                "--input", "answer.json"
+            ]
+        }
+    });
+    let parsed: ReadOutput<CourseList> = serde_json::from_value(challenge).unwrap();
+    assert!(matches!(parsed, ReadOutput::Challenge(_)));
+}
+
+#[tokio::test]
+async fn read_commands_expose_data_or_challenge_union_in_schema() {
+    let env = Env::new("read-schema-union");
+    for id in [
+        "course.list",
+        "course.show",
+        "course.materials",
+        "homework.list",
+        "homework.show",
+        "homework.questions",
+        "homework.result",
+        "checkin.list",
+    ] {
+        let doc = invoke(
+            &env,
+            None,
+            InvocationSource::Local,
+            "schema",
+            json!({"id": id}),
+        )
+        .await
+        .unwrap();
+        let output = &doc["output"];
+        let any_of = output["anyOf"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{id} 的输出 schema 应为 Data/Challenge 联合：{output}"));
+        assert!(
+            any_of
+                .iter()
+                .any(|arm| arm["$ref"] == "#/$defs/ChallengeResponse"),
+            "{id} 联合缺少 ChallengeResponse：{output}"
+        );
+        let data_arm = any_of
+            .iter()
+            .find(|arm| arm["$ref"] != "#/$defs/ChallengeResponse")
+            .expect("联合应包含成功数据臂");
+        if let Some(reference) = data_arm["$ref"].as_str() {
+            let name = reference.strip_prefix("#/$defs/").unwrap();
+            assert!(
+                output["$defs"].get(name).is_some(),
+                "{id} 缺数据定义 {name}"
+            );
+        } else {
+            assert!(
+                data_arm.get("properties").is_some(),
+                "{id} 数据臂无结构：{data_arm}"
+            );
+        }
+    }
+    for id in ["course.download", "homework.files", "events.wait"] {
+        let doc = invoke(
+            &env,
+            None,
+            InvocationSource::Local,
+            "schema",
+            json!({"id": id}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !doc["output"].to_string().contains("ChallengeResponse"),
+            "{id} 不应自动包成 Data/Challenge 联合"
+        );
     }
 }

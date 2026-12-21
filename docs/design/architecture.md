@@ -87,6 +87,7 @@ SQLite 单文件 `xxt.db`，WAL；连接级 PRAGMA：`journal_mode=WAL`、`synch
 - `purpose=login` 的续跑上下文在入库前用主密钥 AES-256-GCM 加密，AAD 绑定 `challenge id + purpose`；`platform` challenge 不接受登录上下文（`src/kernel/challenge.rs:245`、`src/kernel/challenge.rs:519`）。
 - Solver 链（`src/kernel/solver.rs`）按 `solver.chain` 顺序尝试：`agent` 不自动解，交回 Agent / 人；`http:<name>` POST `xxt.solver-request/v1`、读 `xxt.solver-answer/v1`，资产 base64 内联总量 ≤ 1 MiB（`src/kernel/solver.rs:36`），非回环必须 HTTPS，超时 ≤ 20 s，不跟随重定向；`command:<name>` 无 shell，stdin/stdout JSON，超时 ≤ 60 s，输出 ≤ 8 MiB。`builtin:<name>` 在配置校验阶段即拒绝。答案只在内存经过，不写库或日志。
 - 通用 antispider / 9010 图形挑战（协议来自公开参考实现，未在现网实测）：study 写路径遇 9010 / antispider 时规划绑定 run 的 platform challenge（scope `study.antispider:<run_id>:<task_point_key>`，TTL 300 秒，同一 run 至多一条开放 challenge 并复用已有）；取图 `GET <host>/processVerifyPng.ac?t=<epoch_ms>` 主 / 备 host 为 `https://mooc1.chaoxing.com` 与 `https://mooc1-api.chaoxing.com`，带固定 Referer，仅 HTTP 200、非空、≤2 MiB 且 PNG 签名匹配才入 CAS 以 `role=image` 返回；3xx 不跟随，401 归 `Auth`，5xx 或非 Auth / Risk 传输错误回退备用 host，其他状态直接失败（`src/chaoxing/platform.rs:849`、`src/proto/endpoints.rs:370`）。交码走 `/html/processVerify.ac` 主 POST / 备 GET 端点（错误注册表 id `antispider/html/processVerify` / `antispider/html/processVerify-get`）：302 仅在未指向登录页或风控页时记 `Accepted`（跳登录归 `Auth` 且不计 attempts，跳 antispider 归 `Captcha`）；202 记 `Rejected` 并 `attempts+1`（未达上限回 `pending`，达上限 `failed`）；404 / 405 / 5xx 才回退备用端点，传输错误 / `Auth` / `Risk` 直接返回，不重发同一 ucode；其他状态 fail-closed 为 `Captcha`。challenge 加密 context 为 `{"verifier":"antispider"}`（`src/kernel/challenge.rs:116`、`src/chaoxing/platform.rs:770`）。
+- 8 条纯读命令（`course.list/show/materials`、`homework.list/show/questions/result`、`checkin.list`）遇读路径 antispider `Captcha` 时，由 `src/kernel/read_challenge.rs` 创建 profile 级、无 run 的 platform challenge：scope 固定 `read.antispider:<command_id>`，TTL 300 秒，`pending` 开放行按 profile+scope 去重，不含 URL query；`solving` 行不直接返回，取图 / CAS / 建行失败回退原始 `Captcha` 错误。命令输出为 untagged `ReadOutput<T>`（`Data(T)` 或 `Challenge(ChallengeResponse)`），不写 `challenge.pending` 事件，`next` 指向 `captcha answer`，解后由调用方重跑原读命令；读路径内嵌 Solver 链自动解尚未实现（`crates/xxt-core/src/contract/v2/challenge.rs:125`）。
 - 作业图形验证码 `work/verify/code` 沿用既有校验路径；登录二次校验（短信 / 图形续跑）明确返回 `Unsupported`（`src/chaoxing/platform.rs:134`）。
 
 ### 3.4 CAS、TempRoot 与主密钥
@@ -222,13 +223,13 @@ SQLite 单文件 `xxt.db`，WAL；连接级 PRAGMA：`journal_mode=WAL`、`synch
 
 ## 7 实现状态与未验证项
 
-已实现且有离线测试覆盖（fixture、fake / replay transport、脚本化 HTTP mock；具体数量与最近一次运行见 [implementation-status.md](implementation-status.md)）：9 表 schema 与 v1→v2 迁移、Gate 六类预算与退避、runs 租约 / checkpoint / 写幂等与 worker 租约重新观察、challenge 生命周期与 Solver 链、通用 antispider / 9010 挑战、CAS / TempRoot / 主密钥、旧 quiz checkpoint 题干迁移 CAS、events / outbox / Webhook 签名与重试、30 条命令与 manifest / schema、HTTP 鉴权 / 作用域 / 限流 / 长轮询 / blob Range 与上传、本机与远程 CLI、MCP stdio 服务端、Agent runner 工作区、音频转写与 driver 进程树清理、文档 / 阅读完成上报、签到三类命令、`homework.result`。最近一次全量：27 个测试目标合计 545 passed / 0 failed / 1 ignored（另 0 用例 doc-tests）；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+已实现且有离线测试覆盖（fixture、fake / replay transport、脚本化 HTTP mock；具体数量与最近一次运行见 [implementation-status.md](implementation-status.md)）：9 表 schema 与 v1→v2 迁移、Gate 六类预算与退避、runs 租约 / checkpoint / 写幂等与 worker 租约重新观察、challenge 生命周期与 Solver 链、通用 antispider / 9010 挑战与 8 条纯读命令的无 run challenge 交接、CAS / TempRoot / 主密钥、旧 quiz checkpoint 题干迁移 CAS、events / outbox / Webhook 签名与重试、30 条命令与 manifest / schema、HTTP 鉴权 / 作用域 / 限流 / 长轮询 / blob Range 与上传、本机与远程 CLI、MCP stdio 服务端、Agent runner 工作区、音频转写与 driver 进程树清理、文档 / 阅读完成上报、签到三类命令、`homework.result`。最近一次全量：27 个测试目标合计 564 passed / 0 failed / 1 ignored（另 0 用例 doc-tests）；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
 
 未验证或明确降级：
 
-- 真实学习通账号只做有限验证：Document 2 个任务点写后卡片 `job` 字段消失，`checkin list` 只读 8 个 course / class 均成功但当前无活动；`checkin answer` 未真实提交，`homework.result` 未在真实已批阅作业上验证，其余写提交、验证码验证与风控退避只有 fixture / mock 证据。
+- 真实学习通账号只做有限只读验证：Document 2 个任务点写后卡片 `job` 字段消失，`checkin list` 只读 8 个 course / class 均成功但当前无活动，`homework.result` 3 个已批阅样本成功（1 个听力样本答案字段为空）；`checkin answer` 未真实提交，其余写提交、验证码验证与风控退避只有 fixture / mock 证据。
 - 真实听力页 fixture 缺失，类型 19 组合题仅由合成 fixture 与页面 JS 覆盖；`listening_auto` 默认 `false`，带音频题不自动认领但可人工作答。真实外部转写服务与 Pi 原生音频未打通：Pi 1.10.0 只有 text/image，`audio_mode = "native"` 对所有驱动拒绝，`http` / `command` 转写只有离线 mock / helper 验证。
-- 通用 antispider / 9010 图形挑战的 302 通过、202 错答与 302 跳登录归 `Auth` 的现网交互未实测（仅离线 mock）；登录二次校验协议未取证：`purpose=login` 的 challenge 校验返回 `Unsupported`，不能自动续跑登录。
+- 通用 antispider / 9010 图形挑战的 302 通过、202 错答与 302 跳登录归 `Auth` 的现网交互未实测（仅离线 mock）；纯读命令的 challenge 取图 / 交码 / 重跑也未现网实测；登录二次校验协议未取证：`purpose=login` 的 challenge 校验返回 `Unsupported`，不能自动续跑登录。
 - `document` / `reading` 完成上报已实现；Reading 只有离线 fixture，未在真实页验证；未知类型 fail closed（`src/packs/study/worker.rs:299`），完成响应无正向标志按 `ParseDrift`。
 - `xxt mcp` 仅由本机与脚本化 HTTP mock 测试覆盖；真实 MCP 客户端、真实账号与外网远程未验证。
 - 旧 quiz checkpoint 题干迁移 CAS 与明文清理有回归测试；未在真实旧库上执行迁移。

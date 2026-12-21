@@ -6,7 +6,10 @@
 
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 
-use super::{ensure_json, map_write_error, Captcha, CaptchaState, NewCaptcha, Store, StoreError};
+use super::{
+    ensure_json, map_write_error, Captcha, CaptchaPurpose, CaptchaState, NewCaptcha, Store,
+    StoreError,
+};
 
 /// 一次尝试租约的默认长度（秒）。
 pub const CAPTCHA_LEASE_SECS: i64 = 30;
@@ -107,6 +110,46 @@ impl Store {
                      ORDER BY created_at ASC, id ASC LIMIT 1"
                 ),
                 params![profile_id, run_id, now],
+                captcha_row,
+            )
+            .optional()?)
+    }
+
+    /// 查 profile 下指定用途与 scope 最早一条开放、不绑 run 的读命令 challenge。
+    ///
+    /// `run_id IS NULL` 让读命令的 profile 级 challenge 与 run 级 challenge 互不干扰；
+    /// 只匹配 `kind='image'` 且带加密验证器 context 的行，避免复用旧格式或其它 verifier
+    /// 的 challenge；同一 profile+purpose+scope 由调用方在事务内二次查询去重。
+    pub(crate) fn open_captcha_for_scope(
+        &self,
+        profile_id: i64,
+        purpose: CaptchaPurpose,
+        scope: &str,
+        now: i64,
+    ) -> Result<Option<Captcha>, StoreError> {
+        self.open_captcha_for_scope_in(self.conn(), profile_id, purpose, scope, now)
+    }
+
+    /// 在给定连接（含已开启事务）里查无 run、按 purpose+scope 开放的 challenge。
+    pub(crate) fn open_captcha_for_scope_in(
+        &self,
+        conn: &Connection,
+        profile_id: i64,
+        purpose: CaptchaPurpose,
+        scope: &str,
+        now: i64,
+    ) -> Result<Option<Captcha>, StoreError> {
+        Ok(conn
+            .query_row(
+                &format!(
+                    "SELECT {COLUMNS} FROM captchas
+                     WHERE profile_id = ?1 AND purpose = ?2 AND scope = ?3
+                       AND run_id IS NULL
+                       AND kind = 'image' AND context_enc IS NOT NULL
+                       AND state IN ('pending', 'solving') AND expires_at > ?4
+                     ORDER BY created_at ASC, id ASC LIMIT 1"
+                ),
+                params![profile_id, purpose, scope, now],
                 captcha_row,
             )
             .optional()?)

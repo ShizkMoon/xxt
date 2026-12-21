@@ -16,6 +16,7 @@ pub mod gate;
 pub mod logging;
 pub mod metrics;
 pub mod notify;
+pub(crate) mod read_challenge;
 pub mod registry;
 pub mod runs;
 pub mod secrets;

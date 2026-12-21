@@ -118,6 +118,16 @@ pub struct ChallengeResponse {
     pub next: NextStep,
 }
 
+/// 纯读命令的返回：成功时就是原输出 `T`，遇平台验证码时是 `xxt.challenge/v1`。
+///
+/// 不带版本号地包住两种形状：`Data` 的 JSON 与 `T` 逐字段相同，旧调用方无需改动。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ReadOutput<T> {
+    Data(T),
+    Challenge(ChallengeResponse),
+}
+
 /// `captcha pending` 列表里的一条 challenge（只含安全字段，不含 `context_enc`）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

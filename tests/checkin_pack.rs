@@ -3,6 +3,7 @@
 //! 全部使用合成 fixture 与 `ReplayTransport`，不访问真实网络，也不含真实账号、位置或活动数据。
 
 use std::collections::BTreeMap;
+use std::io::Read as _;
 use std::path::PathBuf;
 use std::process;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
@@ -10,6 +11,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use xxt::chaoxing::{encode_cookies, Platform, ReplayReply, ReplayTransport};
+use xxt::kernel::cas::Cas;
 use xxt::kernel::config::Config;
 use xxt::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
 use xxt::kernel::error::{ErrorCode, KernelError};
@@ -18,13 +20,13 @@ use xxt::kernel::registry::Registry;
 use xxt::kernel::secrets::Secrets;
 use xxt::kernel::services::RuntimeServices;
 use xxt::kernel::solver::SolverChain;
-use xxt::kernel::store::{NewProfile, Profile, Store};
+use xxt::kernel::store::{CaptchaPurpose, NewProfile, Profile, Store};
 use xxt::kernel::temp::TempRoot;
 use xxt::kernel::FixedClock;
 use xxt::packs;
 use xxt::proto::endpoints;
 use xxt::proto::session::CookieJar;
-use xxt::proto::transport::{Method, Response};
+use xxt::proto::transport::{BinaryResponse, Method, Response};
 use xxt::proto::ProtoError;
 
 const ACTIVELIST: &str = include_str!("fixtures/checkin/activelist.json");
@@ -1063,4 +1065,112 @@ async fn location_validates_ranges_lengths_and_isolates_profiles() {
     assert_eq!(events, 0, "位置读写不得写事件");
     assert_eq!(outbox, 0, "位置读写不得写 outbox");
     assert_eq!(env.replay.call_count(), 0, "位置命令不得访问网络");
+}
+
+#[tokio::test(start_paused = true)]
+async fn list_9010_returns_runless_challenge_and_reruns_after_answer() {
+    let env = Env::new("checkin-read-captcha");
+    let profile = env.create_profile("13800009101", true, 1_760_000_000);
+    for _ in 0..4 {
+        env.push_ok("<html><body>错误码 9010：请完成验证码校验</body></html>");
+    }
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png.extend_from_slice(b"\x00\x00\x00\rIHDRread-challenge-test");
+    env.push(ReplayReply::BinaryBody {
+        response: BinaryResponse {
+            status: 200,
+            location: None,
+            content_disposition: None,
+            bytes: 0,
+        },
+        body: png.clone(),
+    });
+    env.push_status(302, "");
+
+    let challenge = invoke(&env, Some(profile.id), "checkin.list", list_args())
+        .await
+        .unwrap();
+    assert_eq!(challenge["schema_version"], "xxt.challenge/v1");
+    assert_eq!(challenge["kind"], "image");
+    let challenge_id = challenge["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        challenge["next"],
+        json!({
+            "kind": "command",
+            "command": ["captcha", "answer", challenge_id, "--input", "answer.json"],
+        })
+    );
+    let prompt = challenge["payload"]["prompt"].as_str().unwrap();
+    assert!(prompt.contains("checkin.list"), "{prompt}");
+    assert!(prompt.contains("captcha answer"), "{prompt}");
+    let asset = &challenge["payload"]["assets"][0];
+    let sha256 = asset["sha256"].as_str().unwrap().to_string();
+    assert_eq!(asset["mime"], "image/png");
+    assert_eq!(asset["bytes"], png.len() as u64);
+    assert_eq!(asset["role"], "image");
+
+    let row = env.open_store().captcha(&challenge_id).unwrap().unwrap();
+    assert_eq!(row.profile_id, Some(profile.id));
+    assert_eq!(row.run_id, None);
+    assert_eq!(row.purpose, CaptchaPurpose::Platform);
+    assert_eq!(row.kind, "image");
+    assert_eq!(row.scope, "read.antispider:checkin.list");
+    assert_eq!(row.expires_at, 1_760_000_300);
+    assert!(row.context_enc.is_some());
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 1);
+
+    let pending = invoke(&env, Some(profile.id), "captcha.pending", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(pending["schema_version"], "xxt.challenge-list/v1");
+    let entries = pending["challenges"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], challenge_id);
+    assert!(entries[0]["run_id"].is_null());
+    assert_eq!(entries[0]["scope"], "read.antispider:checkin.list");
+    let events = env
+        .open_store()
+        .events_after(profile.id, 0, None, 50)
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|event| event.event_type != "challenge.pending"),
+        "无 run 的读命令 challenge 不应发 challenge.pending 事件"
+    );
+
+    let cas = Cas::new(TempRoot::new());
+    let (blob, mut file) = cas.open(Some(profile.id), &sha256).unwrap();
+    let mut stored = Vec::new();
+    file.read_to_end(&mut stored).unwrap();
+    assert_eq!(stored, png);
+    assert_eq!(blob.mime, "image/png");
+
+    let consumed = invoke(
+        &env,
+        Some(profile.id),
+        "captcha.answer",
+        json!({
+            "id": challenge_id,
+            "input": {
+                "schema_version": "xxt.solver-answer/v1",
+                "challenge_id": challenge_id,
+                "answer": "W3X8",
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(consumed["schema_version"], "xxt.challenge-result/v1");
+    assert_eq!(consumed["id"], challenge_id);
+    assert_eq!(consumed["state"], "consumed");
+    let consumed_row = env.open_store().captcha(&challenge_id).unwrap().unwrap();
+    assert!(consumed_row.context_enc.is_none());
+
+    env.push_ok(ACTIVELIST);
+    let rerun = invoke(&env, Some(profile.id), "checkin.list", list_args())
+        .await
+        .unwrap();
+    assert_eq!(rerun["schema_version"], "xxt.checkin-list/v1");
+    assert_eq!(rerun["items"].as_array().unwrap().len(), 6);
 }

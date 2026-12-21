@@ -7,7 +7,7 @@ use xxt_core::contract::v2::{
     CourseTally, HomeworkDetail, HomeworkDetailVersion, HomeworkList, HomeworkListRow,
     HomeworkListVersion, HomeworkResult, HomeworkResultOption, HomeworkResultQuestion,
     HomeworkResultSection, HomeworkResultVersion, ListView, MaterializeOutput, ProgressView,
-    QuestionSet,
+    QuestionSet, ReadOutput,
 };
 
 use crate::chaoxing::Platform;
@@ -176,8 +176,11 @@ fn list_handler<'a>(
     ctx: &'a mut Context,
     registry: &'a Registry,
     args: HomeworkListArgs,
-) -> BoxFuture<'a, Result<HomeworkList, KernelError>> {
-    Box::pin(async move { list_async(ctx, registry, args).await })
+) -> BoxFuture<'a, Result<ReadOutput<HomeworkList>, KernelError>> {
+    Box::pin(async move {
+        let result = list_async(ctx, registry, args).await;
+        crate::kernel::read_challenge::finish_read(ctx, "homework.list", result).await
+    })
 }
 
 async fn list_async(
@@ -321,8 +324,11 @@ fn show_handler<'a>(
     ctx: &'a mut Context,
     registry: &'a Registry,
     args: HomeworkShowArgs,
-) -> BoxFuture<'a, Result<HomeworkDetail, KernelError>> {
-    Box::pin(async move { show_async(ctx, registry, args).await })
+) -> BoxFuture<'a, Result<ReadOutput<HomeworkDetail>, KernelError>> {
+    Box::pin(async move {
+        let result = show_async(ctx, registry, args).await;
+        crate::kernel::read_challenge::finish_read(ctx, "homework.show", result).await
+    })
 }
 
 async fn show_async(
@@ -385,8 +391,11 @@ fn result_handler<'a>(
     ctx: &'a mut Context,
     registry: &'a Registry,
     args: HomeworkResultArgs,
-) -> BoxFuture<'a, Result<HomeworkResult, KernelError>> {
-    Box::pin(async move { result_async(ctx, registry, args).await })
+) -> BoxFuture<'a, Result<ReadOutput<HomeworkResult>, KernelError>> {
+    Box::pin(async move {
+        let result = result_async(ctx, registry, args).await;
+        crate::kernel::read_challenge::finish_read(ctx, "homework.result", result).await
+    })
 }
 
 async fn result_async(
@@ -493,8 +502,11 @@ fn questions_handler<'a>(
     ctx: &'a mut Context,
     registry: &'a Registry,
     args: HomeworkQuestionsArgs,
-) -> BoxFuture<'a, Result<QuestionSet, KernelError>> {
-    Box::pin(async move { questions_async(ctx, registry, args).await })
+) -> BoxFuture<'a, Result<ReadOutput<QuestionSet>, KernelError>> {
+    Box::pin(async move {
+        let result = questions_async(ctx, registry, args).await;
+        crate::kernel::read_challenge::finish_read(ctx, "homework.questions", result).await
+    })
 }
 
 async fn questions_async(

@@ -6,7 +6,7 @@ use xxt_core::contract::v2::manifest::{Effect, PauseKind, Scope};
 use xxt_core::contract::v2::{
     ChapterNodeView, CourseDetail, CourseDetailVersion, CourseList, CourseListVersion, CoursePlan,
     CourseRow, CourseTaskPoint, ListView, MaterialList, MaterialListVersion, MaterialRow,
-    MaterializeOutput, ProgressView,
+    MaterializeOutput, ProgressView, ReadOutput,
 };
 
 use crate::kernel::command::{BoxFuture, Command, CommandMeta, TypedCommand};
@@ -135,8 +135,11 @@ fn list_handler<'a>(
     ctx: &'a mut Context,
     registry: &'a Registry,
     args: CourseListArgs,
-) -> BoxFuture<'a, Result<CourseList, KernelError>> {
-    Box::pin(async move { list_async(ctx, registry, args).await })
+) -> BoxFuture<'a, Result<ReadOutput<CourseList>, KernelError>> {
+    Box::pin(async move {
+        let result = list_async(ctx, registry, args).await;
+        crate::kernel::read_challenge::finish_read(ctx, "course.list", result).await
+    })
 }
 
 async fn list_async(
@@ -181,8 +184,11 @@ fn show_handler<'a>(
     ctx: &'a mut Context,
     registry: &'a Registry,
     args: CourseShowArgs,
-) -> BoxFuture<'a, Result<CourseDetail, KernelError>> {
-    Box::pin(async move { show_async(ctx, registry, args).await })
+) -> BoxFuture<'a, Result<ReadOutput<CourseDetail>, KernelError>> {
+    Box::pin(async move {
+        let result = show_async(ctx, registry, args).await;
+        crate::kernel::read_challenge::finish_read(ctx, "course.show", result).await
+    })
 }
 
 async fn show_async(
@@ -247,8 +253,11 @@ fn materials_handler<'a>(
     ctx: &'a mut Context,
     registry: &'a Registry,
     args: CourseMaterialsArgs,
-) -> BoxFuture<'a, Result<MaterialList, KernelError>> {
-    Box::pin(async move { materials_async(ctx, registry, args).await })
+) -> BoxFuture<'a, Result<ReadOutput<MaterialList>, KernelError>> {
+    Box::pin(async move {
+        let result = materials_async(ctx, registry, args).await;
+        crate::kernel::read_challenge::finish_read(ctx, "course.materials", result).await
+    })
 }
 
 async fn materials_async(

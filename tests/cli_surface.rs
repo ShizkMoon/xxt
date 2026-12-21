@@ -262,6 +262,17 @@ fn schema_returns_valid_json_and_unknown_command_is_v2_error() {
     assert!(doc["args"].is_object());
     assert!(doc["output"].is_object());
 
+    let read = assert_ok(&home.run(&["schema", "course.list"]));
+    let any_of = read["output"]["anyOf"]
+        .as_array()
+        .expect("纯读命令 output 应自动包成 Data/Challenge 联合");
+    assert!(any_of
+        .iter()
+        .any(|arm| arm["$ref"] == "#/$defs/ChallengeResponse"));
+    assert!(any_of.iter().any(|arm| arm["$ref"] == "#/$defs/CourseList"));
+    let download = assert_ok(&home.run(&["schema", "course.download"]));
+    assert!(!download["output"].to_string().contains("ChallengeResponse"));
+
     assert_error(&home.run(&["schema", "__worker"]), "UnknownCommand", 2);
     assert_error(&home.run(&["schema", "nope"]), "UnknownCommand", 2);
     // 远程 schema 不再用本地白名单拦截：缺 key 时在请求 manifest 前返回 InputMissing。

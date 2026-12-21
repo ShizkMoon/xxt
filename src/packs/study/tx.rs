@@ -13,7 +13,10 @@ use xxt_core::contract::v2::{
 
 use crate::chaoxing::Platform;
 use crate::kernel::cas::Cas;
-use crate::kernel::challenge::{self, Challenge, Challenges, NewChallenge};
+use crate::kernel::challenge::{
+    self, Challenge, Challenges, NewChallenge, ANTISPIDER_KIND, ANTISPIDER_TTL_SECS,
+    ANTISPIDER_VERIFIER_CONTEXT,
+};
 use crate::kernel::config::NotifyConfig;
 use crate::kernel::dispatcher::Context;
 use crate::kernel::error::{ErrorCode, KernelError};
@@ -23,13 +26,6 @@ use crate::kernel::secrets::Secrets;
 use crate::kernel::store::runs::{run_in, update_run_if_leased_in, RunUpdate};
 use crate::kernel::store::{Run, RunState, Store, WaitingReason, WriteIntentState};
 use xxt_core::contract::v2::events::{ChallengePendingData, RunWaitingData};
-
-/// 通用返爬 challenge 的 kind（与现有 homework 图形码共用 `image`）。
-pub(crate) const ANTISPIDER_KIND: &str = "image";
-/// 绑定 study run 的 antispider challenge 有效期（秒）。
-pub(crate) const ANTISPIDER_TTL_SECS: i64 = 5 * 60;
-/// 加密 context 里的验证器标记：`Platform::verify_challenge` 据此分派到通用返爬校验。
-pub(crate) const ANTISPIDER_VERIFIER_CONTEXT: &[u8] = br#"{"verifier":"antispider"}"#;
 
 pub(crate) fn db_err(err: rusqlite::Error) -> KernelError {
     KernelError::internal(format!("数据库错误：{err}"))
