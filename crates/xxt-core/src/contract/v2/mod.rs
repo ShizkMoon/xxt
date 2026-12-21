@@ -6,11 +6,13 @@
 
 pub mod account;
 pub mod answer_set;
+pub mod asset_manifest;
 pub mod challenge;
 pub mod diagnostic;
 pub mod error;
 pub mod events;
 pub mod job;
+pub mod library;
 pub mod manifest;
 pub mod question_set;
 pub mod result;
@@ -32,6 +34,9 @@ pub use answer_set::{
     AnswerSet, BlankAnswer, ChoiceAnswer, FillBlankAnswer, JudgeAnswer, MultiChoiceAnswer,
     PlainTextError, TextAnswer, ValidatedAnswer, MAX_ANSWER_TEXT_CHARS,
 };
+pub use asset_manifest::{
+    AssetManifest, AssetStats, AssetStatus, ManifestAsset, ManifestSource, MaterializeOutput,
+};
 pub use challenge::{
     ChallengeAsset, ChallengeList, ChallengePayload, ChallengePending, ChallengePurpose,
     ChallengeResponse, ChallengeResult, ChallengeState, SolverAnswer, SolverAsset, SolverRequest,
@@ -40,6 +45,11 @@ pub use diagnostic::{Diagnostic, DiagnosticCheck};
 pub use error::{ErrorBody, ErrorCode, ErrorEnvelope, NextStep};
 pub use events::EventType;
 pub use job::{CheckpointSummary, JobStatus, RunKind, RunState};
+pub use library::{
+    ChapterNodeView, CourseDetail, CourseList, CoursePlan, CourseRow, CourseTally, CourseTaskPoint,
+    HomeworkDetail, HomeworkList, HomeworkListRow, ListView, MaterialList, MaterialRow,
+    ProgressView,
+};
 pub use manifest::{Effect, Manifest, ManifestCommand, PauseKind, SchemaPart, SchemaRef, Scope};
 pub use question_set::{
     candidate_for_raw_answer_type, canonical_json, is_enabled_raw_answer_type, normalize_response,
@@ -134,3 +144,9 @@ fixed_version!(DiagnosticVersion, "xxt.diagnostic/v1");
 fixed_version!(JobStatusVersion, "xxt.job-status/v1");
 fixed_version!(QuestionSetVersion, "xxt.question-set/v1");
 fixed_version!(AnswerSetVersion, "xxt.answer-set/v1");
+fixed_version!(CourseListVersion, "xxt.course-list/v1");
+fixed_version!(CourseDetailVersion, "xxt.course-detail/v1");
+fixed_version!(MaterialListVersion, "xxt.material-list/v1");
+fixed_version!(HomeworkListVersion, "xxt.homework-list/v1");
+fixed_version!(HomeworkDetailVersion, "xxt.homework-detail/v1");
+fixed_version!(AssetManifestVersion, "xxt.asset-manifest/v1");

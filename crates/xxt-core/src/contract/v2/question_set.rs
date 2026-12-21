@@ -52,6 +52,9 @@ pub struct Question {
     pub response: QuestionResponse,
     #[serde(default)]
     pub assets: Vec<QuestionAsset>,
+    /// 复合题子的子题；v1 其余题型为空，JSON 省略空数组。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<Question>,
 }
 
 impl Question {

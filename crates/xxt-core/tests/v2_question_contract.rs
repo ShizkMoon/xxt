@@ -37,6 +37,7 @@ fn make_question(
         stem: format!("合成题干 {qid}"),
         response: normalize_response(raw, type_name, options, blanks),
         assets: Vec::new(),
+        children: Vec::new(),
     }
 }
 

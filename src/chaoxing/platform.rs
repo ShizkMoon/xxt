@@ -20,9 +20,13 @@ use crate::kernel::error::{ErrorCode, KernelError, NextStep};
 use crate::kernel::gate::Gate;
 use crate::kernel::secrets::Secrets;
 use crate::kernel::store::{NewProfile, Profile, Store};
+use crate::proto::endpoints;
 use crate::proto::error::ProtoError;
+use crate::proto::model::{ChapterTree, Course, HomeworkList, HomeworkMeta, Material, Schedule};
 use crate::proto::session::{CookieJar, LoginState, Session};
+use crate::proto::transport::Method;
 
+use super::dowork::{parse_dowork, DoworkPage};
 use super::transport::{AuthorizedTransport, GateTransport};
 
 /// 新手机号首登时尚未创建 profile，Gate 需要一个正整数 profile 作用域；取 i64 上界，
@@ -191,6 +195,86 @@ impl Platform {
             profile_id,
         );
         Session::with_jar(transport, jar)
+    }
+
+    /// 在一个已登录、按 profile 串行化的会话上执行读操作；结束后若 cookie 轮换则加密写回。
+    ///
+    /// `E` 允许资产下载把「单项失败」与「整批失败」分开携带；所有 Gate 仍在 session/transport 内。
+    pub(crate) async fn with_session<T, E, F>(
+        &self,
+        store: &mut Store,
+        profile_id: i64,
+        action: &str,
+        f: F,
+    ) -> Result<T, E>
+    where
+        E: From<KernelError>,
+        F: for<'a> FnOnce(&'a mut Session<GateTransport>, &'a str) -> BoxFuture<'a, Result<T, E>>,
+    {
+        let current = store
+            .profile(profile_id)
+            .map_err(KernelError::from)?
+            .ok_or_else(|| {
+                KernelError::new(ErrorCode::NotFound, format!("找不到 profile：{profile_id}"))
+            })?;
+        let slot_mutex = self.slot(current.id);
+        let mut guard = slot_mutex.lock().await;
+        let needs_reload = match &*guard {
+            SessionSlot::Ready { phone, .. } => phone != &current.phone,
+            SessionSlot::Empty => true,
+        };
+        if needs_reload {
+            *guard = self
+                .load_ready_session(store, current.id)
+                .map_err(E::from)?;
+        }
+        let (phone, old_map) = match &*guard {
+            SessionSlot::Ready { phone, session } => {
+                if session.jar().is_empty() {
+                    return Err(E::from(not_logged_in(action)));
+                }
+                (phone.clone(), session.jar().to_map())
+            }
+            SessionSlot::Empty => {
+                return Err(E::from(KernelError::internal("会话槽未初始化")));
+            }
+        };
+        let result = {
+            let SessionSlot::Ready { session, .. } = &mut *guard else {
+                unreachable!("上方已确认会话槽已初始化");
+            };
+            f(session, &phone).await
+        };
+        let rotated = {
+            let SessionSlot::Ready { session, .. } = &*guard else {
+                unreachable!("上方已确认会话槽已初始化");
+            };
+            session.jar().to_map() != old_map
+        };
+        let persisted = if rotated {
+            let SessionSlot::Ready { session, .. } = &*guard else {
+                unreachable!("上方已确认会话槽已初始化");
+            };
+            match encode_cookies(&self.secrets, &phone, session.jar()) {
+                Ok(blob) => store
+                    .update_profile_cookies(current.id, &blob)
+                    .map(|_| ())
+                    .map_err(KernelError::from),
+                Err(err) => Err(err),
+            }
+        } else {
+            Ok(())
+        };
+        match (result, persisted) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Ok(_), Err(err)) => Err(E::from(err)),
+            (Err(err), _) => Err(err),
+        }
+    }
+
+    /// 给资产下载器借出 Gate 与底层授权传输；下载器每次仍经 Gate 许可。
+    pub(crate) fn binary_parts(&self) -> (Arc<Gate>, Arc<dyn AuthorizedTransport>) {
+        (Arc::clone(&self.gate), Arc::clone(&self.transport))
     }
 
     fn load_ready_session(
@@ -742,6 +826,15 @@ fn sanitize_text(text: &str, phone: Option<&str>, password: Option<&str>) -> Str
     out
 }
 
+/// 未登录的稳定错误：不发起网络请求，next 指向重新登录。
+pub fn not_logged_in(action: &str) -> KernelError {
+    KernelError::new(ErrorCode::Auth, format!("{action}失败：尚未登录"))
+        .with_next(NextStep::Fix {
+            hint: "先运行 xxt login 登录该 profile".to_string(),
+        })
+        .with_details(json!({ "logged_in": false }))
+}
+
 /// 把 proto 错误映射成稳定 `xxt.error/v1` 错误：不携带 cookie / 密码 / 手机号明文。
 pub fn proto_error_to_kernel(
     err: ProtoError,
@@ -805,4 +898,248 @@ pub fn proto_error_to_kernel(
             KernelError::new(ErrorCode::WriteUnknown, format!("{action}未获平台确认"))
         }
     }
+}
+impl Platform {
+    pub async fn courses(
+        &self,
+        store: &mut Store,
+        profile_id: i64,
+    ) -> Result<Vec<Course>, KernelError> {
+        let profile = store.profile(profile_id)?.ok_or_else(|| {
+            KernelError::new(ErrorCode::NotFound, format!("找不到 profile：{profile_id}"))
+        })?;
+        let fid = profile.fid;
+        self.with_session(
+            store,
+            profile_id,
+            "读取课程列表",
+            move |session, phone| {
+                Box::pin(async move {
+                    session.courses(&fid).await.map_err(|err| {
+                        proto_error_to_kernel(err, "读取课程列表", Some(phone), None)
+                    })
+                })
+            },
+        )
+        .await
+    }
+
+    pub async fn schedule(
+        &self,
+        store: &mut Store,
+        profile_id: i64,
+    ) -> Result<Schedule, KernelError> {
+        self.with_session(store, profile_id, "读取课表", move |session, phone| {
+            Box::pin(async move {
+                session
+                    .schedule(None)
+                    .await
+                    .map_err(|err| proto_error_to_kernel(err, "读取课表", Some(phone), None))
+            })
+        })
+        .await
+    }
+
+    pub async fn chapters(
+        &self,
+        store: &mut Store,
+        profile_id: i64,
+        course: Course,
+    ) -> Result<ChapterTree, KernelError> {
+        self.with_session(store, profile_id, "读取章节", move |session, phone| {
+            Box::pin(async move {
+                session
+                    .chapters(&course)
+                    .await
+                    .map_err(|err| proto_error_to_kernel(err, "读取章节", Some(phone), None))
+            })
+        })
+        .await
+    }
+
+    pub async fn materials(
+        &self,
+        store: &mut Store,
+        profile_id: i64,
+        course: Course,
+        folder: Option<Material>,
+    ) -> Result<Vec<Material>, KernelError> {
+        self.with_session(
+            store,
+            profile_id,
+            "读取课程资料",
+            move |session, phone| {
+                Box::pin(async move {
+                    session
+                        .materials(&course, folder.as_ref())
+                        .await
+                        .map_err(|err| {
+                            proto_error_to_kernel(err, "读取课程资料", Some(phone), None)
+                        })
+                })
+            },
+        )
+        .await
+    }
+
+    pub async fn homework_list(
+        &self,
+        store: &mut Store,
+        profile_id: i64,
+        course: Course,
+    ) -> Result<HomeworkList, KernelError> {
+        self.with_session(
+            store,
+            profile_id,
+            "读取作业列表",
+            move |session, phone| {
+                Box::pin(async move {
+                    session.homework_list(&course).await.map_err(|err| {
+                        proto_error_to_kernel(err, "读取作业列表", Some(phone), None)
+                    })
+                })
+            },
+        )
+        .await
+    }
+
+    pub async fn homework_meta(
+        &self,
+        store: &mut Store,
+        profile_id: i64,
+        url: String,
+    ) -> Result<HomeworkMeta, KernelError> {
+        self.with_session(
+            store,
+            profile_id,
+            "读取作业详情",
+            move |session, phone| {
+                Box::pin(async move {
+                    session.homework_meta(&url).await.map_err(|err| {
+                        proto_error_to_kernel(err, "读取作业详情", Some(phone), None)
+                    })
+                })
+            },
+        )
+        .await
+    }
+
+    /// 作业详情页地址 → 作答页（`None` 表示只读预览/已截止/已批阅）。
+    ///
+    /// 无状态地重新读取；不把 task URL / 表单内容放进错误或返回值。
+    pub async fn homework_dowork(
+        &self,
+        store: &mut Store,
+        profile_id: i64,
+        task_url: String,
+    ) -> Result<Option<DoworkPage>, KernelError> {
+        if !task_url.starts_with("http") {
+            return Err(proto_error_to_kernel(
+                ProtoError::drift(endpoints::WORK_LIST.id, "作业列表项没有 http 地址"),
+                "读取作业",
+                None,
+                None,
+            ));
+        }
+        self.with_session(store, profile_id, "读取作业", move |session, phone| {
+            Box::pin(async move {
+                let response = session
+                    .call_url(
+                        Method::Get,
+                        task_url.clone(),
+                        Vec::new(),
+                        Some(endpoints::WORK_LIST.url.to_owned()),
+                    )
+                    .await
+                    .map_err(|err| proto_error_to_kernel(err, "读取作业", Some(phone), None))?;
+                let location = response
+                    .location
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let Some(location) = location else {
+                    if response.status >= 400 {
+                        return Err(proto_error_to_kernel(
+                            ProtoError::drift(
+                                endpoints::HW_RESULT.id,
+                                format!(
+                                    "task 链接返回 HTTP {}，既没有跳转也没有正文",
+                                    response.status
+                                ),
+                            ),
+                            "读取作业",
+                            Some(phone),
+                            None,
+                        ));
+                    }
+                    if let Ok(page) = parse_dowork(&response.body) {
+                        return Ok(Some(page));
+                    }
+                    if is_read_only_work(&response.body) {
+                        return Ok(None);
+                    }
+                    return Err(proto_error_to_kernel(
+                        ProtoError::drift(
+                            endpoints::HW_RESULT.id,
+                            format!(
+                                "task 链接没有跳转，HTTP {} 的正文既不是作答页也不是只读页",
+                                response.status
+                            ),
+                        ),
+                        "读取作业",
+                        Some(phone),
+                        None,
+                    ));
+                };
+                let target = resolve_location(&task_url, location);
+                if target.contains("/work/preview") {
+                    return Ok(None);
+                }
+                let page_response = session
+                    .call_url(Method::Get, target, Vec::new(), Some(task_url.clone()))
+                    .await
+                    .map_err(|err| proto_error_to_kernel(err, "读取作答页", Some(phone), None))?;
+                let page = parse_dowork(&page_response.body)
+                    .map_err(|err| proto_error_to_kernel(err, "解析作答页", Some(phone), None))?;
+                Ok(Some(page))
+            })
+        })
+        .await
+    }
+}
+
+fn is_read_only_work(body: &str) -> bool {
+    body.contains("mark_title") && !body.contains("submitForm")
+}
+
+fn resolve_location(base: &str, location: &str) -> String {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return location.to_owned();
+    }
+    let scheme = base.split_once("://").map_or("https", |(scheme, _)| scheme);
+    if let Some(rest) = location.strip_prefix("//") {
+        return format!("{scheme}://{rest}");
+    }
+    let origin = origin_of(base).unwrap_or(base);
+    if location.starts_with('/') {
+        return format!("{origin}{location}");
+    }
+    let path = base.split(['?', '#']).next().unwrap_or(base);
+    let at = path
+        .rfind('/')
+        .filter(|at| *at >= origin.len())
+        .unwrap_or(origin.len());
+    format!("{}/{}", &path[..at], location)
+}
+
+fn origin_of(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once("://")?;
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    Some(&url[..scheme.len() + 3 + end])
 }

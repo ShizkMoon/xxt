@@ -103,6 +103,11 @@ pub struct RecordedCall {
 pub enum ReplayReply {
     Response(Response),
     Binary(BinaryResponse),
+    /// 二进制响应带正文：`status == 200` 时按请求的 `path` 写入，模拟流式落盘。
+    BinaryBody {
+        response: BinaryResponse,
+        body: Vec<u8>,
+    },
     Error(ProtoError),
 }
 
@@ -178,9 +183,11 @@ impl AuthorizedTransport for ReplayTransport {
             let (permit, _request) = request.into_parts();
             let result = match self.pop()? {
                 ReplayReply::Response(response) => Ok(response),
-                ReplayReply::Binary(_) => Err(ProtoError::Transport(
-                    "ReplayTransport 脚本类型不匹配：send 收到二进制响应".to_string(),
-                )),
+                ReplayReply::Binary(_) | ReplayReply::BinaryBody { .. } => {
+                    Err(ProtoError::Transport(
+                        "ReplayTransport 脚本类型不匹配：send 收到二进制响应".to_string(),
+                    ))
+                }
                 ReplayReply::Error(err) => Err(err),
             };
             drop(permit);
@@ -204,9 +211,24 @@ impl AuthorizedTransport for ReplayTransport {
                 binary: true,
             };
             self.record(call);
-            let (permit, _request) = request.into_parts();
+            let (permit, request) = request.into_parts();
             let result = match self.pop()? {
                 ReplayReply::Binary(response) => Ok(response),
+                ReplayReply::BinaryBody { mut response, body } => {
+                    if response.status == 200 && !request.path.as_os_str().is_empty() {
+                        if let Some(parent) = request.path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if let Err(err) = std::fs::write(&request.path, &body) {
+                            drop(permit);
+                            return Err(ProtoError::Transport(format!(
+                                "ReplayTransport 写暂存文件失败：{err}"
+                            )));
+                        }
+                        response.bytes = body.len() as u64;
+                    }
+                    Ok(response)
+                }
                 ReplayReply::Response(response) => Ok(BinaryResponse {
                     status: response.status,
                     location: response.location,
@@ -262,6 +284,25 @@ impl GateTransport {
             let base = url.split(['?', '#']).next().unwrap_or(url);
             (format!("endpoint:{base}"), default_class(method, binary))
         }
+    }
+}
+
+impl GateTransport {
+    /// 带显式 Gate scope 的二进制取回：CDN 按 origin 归一个 scope，不把签名路径写进节奏行。
+    pub(crate) async fn fetch_binary_scoped(
+        &self,
+        request: BinaryRequest,
+        scope: &str,
+    ) -> Result<BinaryResponse, ProtoError> {
+        let permit = self.acquire_permit(scope, GateClass::Binary).await?;
+        let response = self
+            .transport
+            .fetch_binary(AuthorizedRequest::new(permit, request))
+            .await?;
+        if response.status == 401 {
+            return Err(ProtoError::Auth);
+        }
+        Ok(response)
     }
 }
 
