@@ -4,6 +4,7 @@
 //! 只服务 v2 内核与 surface，schema 版本字符串按设计保持 `xxt.*/v1`。所有 JSON Schema
 //! 由 `schemars` 从这些类型派生，不手写第二份。
 
+pub mod challenge;
 pub mod error;
 pub mod events;
 pub mod manifest;
@@ -17,6 +18,10 @@ use serde::de::{Deserializer, Error as DeError, Visitor};
 use serde::Serialize;
 use serde::{Deserialize, Serializer};
 
+pub use challenge::{
+    ChallengeAsset, ChallengeList, ChallengePayload, ChallengePending, ChallengePurpose,
+    ChallengeResponse, ChallengeResult, ChallengeState, SolverAnswer, SolverAsset, SolverRequest,
+};
 pub use error::{ErrorBody, ErrorCode, ErrorEnvelope, NextStep};
 pub use events::EventType;
 pub use manifest::{Effect, Manifest, ManifestCommand, PauseKind, SchemaPart, SchemaRef, Scope};
@@ -94,3 +99,8 @@ macro_rules! fixed_version {
 fixed_version!(ManifestVersion, "xxt.manifest/v1");
 fixed_version!(SchemaDocVersion, "xxt.schema/v1");
 fixed_version!(ErrorVersion, "xxt.error/v1");
+fixed_version!(ChallengeVersion, "xxt.challenge/v1");
+fixed_version!(ChallengeListVersion, "xxt.challenge-list/v1");
+fixed_version!(ChallengeResultVersion, "xxt.challenge-result/v1");
+fixed_version!(SolverRequestVersion, "xxt.solver-request/v1");
+fixed_version!(SolverAnswerVersion, "xxt.solver-answer/v1");

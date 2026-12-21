@@ -7,11 +7,16 @@
 //! `command` / `registry` / `dispatcher` 是唯一命令清单与调用入口；`cas` 是内容寻址资产存储。
 
 pub mod cas;
+pub mod challenge;
 pub mod command;
 pub mod config;
 pub mod dispatcher;
 pub mod error;
+pub mod events;
+pub mod gate;
 pub mod registry;
+pub mod secrets;
+pub mod solver;
 pub mod store;
 pub mod temp;
 
