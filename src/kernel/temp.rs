@@ -1,6 +1,6 @@
 //! TempRoot：固定 `<系统临时目录>/xxt`（设计 §5.5）。
 //!
-//! 不设应用级覆盖（设计明确删掉 `XXT_TMP` / `XXT_TMPDIR` 口径）：根由
+//! 不设应用级覆盖（设计明确删掉环境变量覆盖口径）：根由
 //! `std::env::temp_dir()` 决定，保证同机 CLI 与 serve 看到同一棵目录树。子目录约定：
 //!
 //! - `assets/<scope>/`：内容寻址资产与挑战图；`<scope>` 是 profile id，首登放 `_login`。
@@ -12,7 +12,7 @@
 //! 这里只做路径、权限与按时间的清理，不做策略判断。Unix 目录 0700；Windows 用用户 Temp 的 ACL。
 
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// 临时根在系统临时目录下的固定名字。
 pub const ROOT_NAME: &str = "xxt";
@@ -227,18 +227,22 @@ impl TempRoot {
                     if newest >= cutoff {
                         continue;
                     }
-                    report.bytes += bytes;
-                    report.removed.push(workspace.clone());
-                    if !dry_run {
-                        remove_dir_if_exists(&workspace)?;
+                    if dry_run {
+                        report.bytes += bytes;
+                        report.removed.push(workspace);
+                        continue;
+                    }
+                    if remove_dir_if_exists(&workspace)? {
+                        report.bytes += bytes;
+                        report.removed.push(workspace);
                     }
                 }
                 if !dry_run && is_empty_dir(&run)? {
-                    remove_dir_if_exists(&run)?;
+                    remove_empty_dir_if_exists(&run)?;
                 }
             }
             if !dry_run && is_empty_dir(&scope)? {
-                remove_dir_if_exists(&scope)?;
+                remove_empty_dir_if_exists(&scope)?;
             }
         }
         Ok(report)
@@ -387,9 +391,12 @@ fn sweep_old_files(
             continue;
         }
         if file_type.is_dir() {
+            let old_dir = mtime_secs(&meta) < cutoff;
             sweep_old_files(&path, cutoff, protect, report)?;
-            if !report.dry_run && is_empty_dir(&path)? {
-                remove_dir_if_exists(&path)?;
+            if !report.dry_run && old_dir {
+                // 只做原子的空目录删除：并发写入刚建的文件/目录不会被递归删除；
+                // 目录自身 mtime 不够旧（刚创建）也不删，避免与上传/下载路径竞争。
+                remove_empty_dir_if_exists(&path)?;
             }
             continue;
         }
@@ -399,14 +406,14 @@ fn sweep_old_files(
         if mtime_secs(&meta) >= cutoff {
             continue;
         }
-        report.bytes += meta.len();
-        report.removed.push(path.clone());
-        if !report.dry_run {
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(io_error(&path, err)),
-            }
+        if report.dry_run {
+            report.bytes += meta.len();
+            report.removed.push(path);
+            continue;
+        }
+        if remove_file_if_exists(&path)? {
+            report.bytes += meta.len();
+            report.removed.push(path);
         }
     }
     Ok(())
@@ -484,11 +491,99 @@ fn is_empty_dir(dir: &Path) -> Result<bool, TempError> {
     }
 }
 
-fn remove_dir_if_exists(dir: &Path) -> Result<(), TempError> {
-    match std::fs::remove_dir_all(dir) {
+/// 删除路径的有界重试预算：Windows 共享冲突通常几十毫秒内释放；仍被活跃进程占用则跳过。
+const REMOVE_RETRY_BUDGET: Duration = Duration::from_millis(150);
+const REMOVE_RETRY_STEP: Duration = Duration::from_millis(10);
+
+fn is_busy_remove_error(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(5 | 32 | 33 | 145 | 183)) {
+        return true;
+    }
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::DirectoryNotEmpty
+            | std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+    )
+}
+
+/// 返回是否确实删除（或已不存在）；持续被占用返回 `Ok(false)` 供调用方跳过该条目。
+fn retry_remove<F>(path: &Path, mut op: F) -> Result<bool, TempError>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    let began = Instant::now();
+    loop {
+        match op() {
+            Ok(()) => return Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(err) => {
+                if !is_busy_remove_error(&err) {
+                    return Err(io_error(path, err));
+                }
+                if began.elapsed() >= REMOVE_RETRY_BUDGET {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "临时路径正被占用，跳过清理"
+                    );
+                    return Ok(false);
+                }
+                std::thread::sleep(REMOVE_RETRY_STEP);
+            }
+        }
+    }
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<bool, TempError> {
+    retry_remove(path, || std::fs::remove_file(path))
+}
+
+fn remove_dir_if_exists(dir: &Path) -> Result<bool, TempError> {
+    retry_remove(dir, || std::fs::remove_dir_all(dir))
+}
+
+/// 只原子删除空目录；并发写入者刚创建/填入内容时静默跳过，不递归删除。
+fn remove_empty_dir_if_exists(dir: &Path) -> Result<(), TempError> {
+    match std::fs::remove_dir(dir) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(io_error(dir, err)),
+        Err(first_err) => {
+            if !is_empty_dir(dir)? {
+                return Ok(());
+            }
+            if !is_busy_remove_error(&first_err) {
+                return Err(io_error(dir, first_err));
+            }
+            let began = Instant::now();
+            let mut last = first_err;
+            loop {
+                if began.elapsed() >= REMOVE_RETRY_BUDGET {
+                    tracing::warn!(
+                        path = %dir.display(),
+                        error = %last,
+                        "空目录正被占用，跳过清理"
+                    );
+                    return Ok(());
+                }
+                std::thread::sleep(REMOVE_RETRY_STEP);
+                match std::fs::remove_dir(dir) {
+                    Ok(()) => return Ok(()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(err) => {
+                        if !is_empty_dir(dir)? {
+                            return Ok(());
+                        }
+                        last = err;
+                        if !is_busy_remove_error(&last) {
+                            return Err(io_error(dir, last));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

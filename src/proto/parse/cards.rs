@@ -2,7 +2,7 @@
 //!
 //! 页面把 `mArg` 先写成空串再在 `try{}` 里赋值（`mArg = ""; try { mArg = {...} }`），
 //! 所以只认「标记后（可隔空白）紧跟 `{`」的那一次出现。字段读取照已取证的任务卡
-//! 探针（`src/app/probe.rs`）：`objectId`、`jobid`、`otherInfo`、`attDuration` /
+//! 探针口径：`objectId`、`jobid`、`otherInfo`、`attDuration` /
 //! `property.duration`；`property.module` 与 `isPassed` 作为可选判别/回查字段保留。
 
 use serde_json::Value;

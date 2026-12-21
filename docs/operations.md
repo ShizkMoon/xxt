@@ -1,0 +1,211 @@
+# xxt 运维速查
+
+面向已经按 [deploy/README.md](../deploy/README.md) 部署后的日常操作。所有命令默认同一数据目录：`--data-dir` > `XXT_HOME` > `[server].data_dir` > 平台默认（Unix `$XDG_DATA_HOME/xxt` 或 `~/.local/share/xxt`，Windows `%LOCALAPPDATA%\xxt`）。示例使用 `XXT_HOME=/var/lib/xxt` 与 `--config /etc/xxt/xxt.toml`，按实际环境替换。
+
+## 1 目录与数据
+
+数据目录只放持久状态：
+
+| 文件 | 作用 | 权限 |
+|---|---|---|
+| `xxt.db`（运行中另有 `-wal` / `-shm`） | SQLite 数据库，WAL 模式 | `0600` |
+| `master.key` | 32 字节主密钥，首次使用自动生成；加密 cookie 与登录 challenge 上下文 | `0600` |
+| `config.toml` | 未显式 `--config` 时从数据目录读取的可选配置 | 按部署 |
+| `serve.lock` | 单实例锁，内容为 PID；文件保留，锁随进程释放 | `0600` |
+
+临时根固定为 `<系统临时目录>/xxt`（Unix `/tmp/xxt` 或 `$TMPDIR/xxt`，Windows `%TEMP%\xxt`），不设应用级覆盖：
+
+| 子目录 | 内容 |
+|---|---|
+| `assets/<profile id 或 _login>/` | 内容寻址资产与挑战图，文件名 `sha256.<ext>` |
+| `staging/<profile id>/` | 上传临时文件，校验通过后原子改名进 CAS |
+| `agent/<profile id>/<run>/<attempt-id>/` | 本地 Agent 工作区，固定 24 小时 TTL |
+
+CAS 上限：单文件 200 MiB，每 scope 2 GiB。Agent 答案文件上限 8 MiB。
+
+### 数据表
+
+数据库 schema 版本在 `PRAGMA user_version`，当前为 1。
+
+| 表 | 用途 |
+|---|---|
+| `profiles` | profile 与加密 cookie；不存密码 |
+| `runs` | study / submit / materialize 持久 run、checkpoint、租约与 claim |
+| `gates` | 每 profile、每 scope、每请求类别的节奏游标、退避与 strikes |
+| `captchas` | challenge 生命周期、payload、登录续跑上下文（加密） |
+| `write_intents` | 跨 run 的写幂等账本；答案与验证码答案不落库 |
+| `api_keys` | API key 哈希、前缀、scope、绑定 profile、吊销时间 |
+| `events` | 全局递增 seq 的事件日志，保留 7 天或每 profile 最近 10000 行 |
+| `outbox` | 事件 × 匹配通道的投递队列，状态 `pending` / `delivering` / `delivered` / `dead` |
+
+只读检查（在线可执行）：
+
+```bash
+sqlite3 -readonly /var/lib/xxt/xxt.db "SELECT state, waiting_reason, COUNT(*) FROM runs GROUP BY 1,2;"
+sqlite3 -readonly /var/lib/xxt/xxt.db "SELECT id, state, waiting_reason, not_before, lease_until FROM runs WHERE state IN ('running','waiting');"
+sqlite3 -readonly /var/lib/xxt/xxt.db "SELECT state, COUNT(*) FROM outbox GROUP BY state;"
+sqlite3 -readonly /var/lib/xxt/xxt.db "SELECT state, COUNT(*) FROM captchas GROUP BY state;"
+sqlite3 -readonly /var/lib/xxt/xxt.db "SELECT id, label, key_prefix, scopes, profile_id, last_used_at, revoked_at FROM api_keys ORDER BY created_at;"
+```
+
+不要导出 `profiles.cookie_blob_enc`、`captchas.context_enc`、`api_keys.key_hash` 或完整 `runs.checkpoint`。
+
+## 2 健康与日志
+
+```bash
+xxt --config /etc/xxt/xxt.toml doctor
+xxt account status --config /etc/xxt/xxt.toml
+curl -fsS http://127.0.0.1:7777/healthz
+curl -fsS http://127.0.0.1:7777/readyz
+journalctl -u xxt -n 200 --no-pager
+```
+
+- `/healthz`：进程存活，恒返回 `{"ok":true,"status":"ok"}`。
+- `/readyz`：后台角色全部正常且 SQLite 健康探测通过时 200，否则 503。
+- `/metrics`：回环访问或 Bearer `admin` key；指标包括 `xxt_uptime_seconds`、`xxt_ready`、`xxt_requests_total`、`xxt_errors_total`、`xxt_rate_limited_total`、`xxt_commands_total`、`xxt_active_connections`。反代连接来自回环，须在反代屏蔽 `/metrics` 或用 `--metrics off`。
+- 日志：serve 启动输出一行 `xxt.serve/v1` 就绪 JSON；后台角色异常写 stderr 并触发停机；`xxt agent run` 的 stdout 只输出 `xxt.agent-pass/v1` NDJSON，诊断走 stderr。
+- `xxt --config ... doctor` 检查 db、临时目录、主密钥加解密；加 `--probe` 才发一次平台请求。
+
+## 3 备份与恢复
+
+必须成对保存且分开保管：`xxt.db` 与 `master.key`。
+
+```bash
+sudo systemctl stop xxt
+sudo sqlite3 /var/lib/xxt/xxt.db ".backup '/var/backups/xxt/xxt.db'"
+sudo cp -a /var/lib/xxt/master.key /var/backups/xxt/master.key
+sudo chmod 0600 /var/backups/xxt/*
+sudo systemctl start xxt
+```
+
+在线备份用 `sqlite3 .backup`，不要直接 `cp xxt.db`（可能漏掉 WAL 中已提交的事务）。临时目录不备份；重建资产重新调用物化命令即可。
+
+恢复步骤：
+
+1. `systemctl stop xxt`。
+2. 放回同一对 `xxt.db` 与 `master.key`，属主为服务用户，权限 `0600`。
+3. 删除旧的 `xxt.db-wal` 与 `xxt.db-shm`。
+4. `systemctl start xxt`，检查 `/readyz` 与 `doctor`。
+
+`master.key` 丢失后已存 cookie 与登录 challenge 上下文不可解密；需移除 `xxt.db` 重新初始化并重新登录，或只清理相关行后重新登录。
+
+## 4 Webhook 投递与死信
+
+事件与 outbox 行在同一个事务写入。dispatcher 每 200 ms 轮询，单次认领一条：
+
+- 成功（2xx）记 `delivered`。
+- 失败按退避重试：约 1 秒起指数放大，上限 1 小时，带抖动；次数上限 `notify.max_attempts`（默认 8，范围 1–100）。
+- 耗尽记 `dead`，`last_error` 保存脱敏限长摘要。
+- 单次请求超时 10 秒，不跟随重定向。
+- 签名头：`X-XXT-Signature: v1=<hex HMAC-SHA256(secret, "<timestamp>.<delivery_id>.<raw_body>")>`，另有 `X-XXT-Event`、`X-XXT-Delivery`、`X-XXT-Timestamp`。接收端按 `X-XXT-Delivery` 去重，校验时间戳偏差在 300 秒内。
+
+检查与测试：
+
+```bash
+xxt --config /etc/xxt/xxt.toml notify test
+xxt --config /etc/xxt/xxt.toml notify test ops
+sqlite3 -readonly /var/lib/xxt/xxt.db \
+  "SELECT id, channel, state, attempts, datetime(next_at,'unixepoch'), last_error FROM outbox WHERE state IN ('pending','delivering','dead') ORDER BY id LIMIT 50;"
+sqlite3 -readonly /var/lib/xxt/xxt.db \
+  "SELECT seq, type, run_id, datetime(created_at,'unixepoch') FROM events ORDER BY seq DESC LIMIT 50;"
+```
+
+重新投递 `dead` 行没有 CLI 命令。先备份数据库，再在停服状态下重置该行，启动后 dispatcher 会重新认领：
+
+```bash
+sudo systemctl stop xxt
+sqlite3 /var/lib/xxt/xxt.db \
+  "UPDATE outbox SET state='pending', attempts=0, next_at=strftime('%s','now'), lease_until=NULL, last_error=NULL WHERE id=<outbox id>;"
+sudo systemctl start xxt
+```
+
+只重置接收端已修复的行；配置的 URL 或密钥改动后先 `notify test` 验证。
+
+## 5 临时目录清理
+
+```bash
+xxt temp clean --dry-run
+xxt temp clean --older-than 3d
+xxt temp clean --older-than 12h
+```
+
+- `--older-than` 支持 `Nh` / `Nd` / `Nw`，默认 `7d`。
+- `temp clean` 清理 `assets/` 与 `staging/` 中 mtime 早于阈值的文件；`agent/` 残留按固定 24 小时 TTL 清理，不受 `--older-than` 影响。
+- 保护集：未消费且未过期 challenge 引用的 blob、非终态 run checkpoint 引用的 blob、活跃 `write_intents` 引用的 blob、有效 `study claim`（`lease_until > now`）引用的 blob 与工作区。
+- HTTP 带 profile 的调用只清理该 profile 的 scope，其他 profile 与 `_login` 整体受保护。
+- `xxt serve` 每 3600 秒执行一次 GC，同时清理过期 `events`（7 天或每 profile 10000 行；仍有 pending/delivering outbox 的事件保留）。
+- `temp clean` 只清临时目录，不删数据库里的 runs / events / outbox。
+
+## 6 密钥与凭据
+
+```bash
+xxt --config /etc/xxt/xxt.toml key list
+xxt --config /etc/xxt/xxt.toml key create --label ci --scope read --profile <id 或名称>
+xxt --config /etc/xxt/xxt.toml key revoke <key id>
+```
+
+- 明文 key 只在 `key create` 输出一次；库里只存 SHA-256 与前缀。`key revoke` 幂等，保留首次 `revoked_at`；吊销立即生效。
+- 轮换：新建 key → 更新调用方 → 确认 `last_used_at` 已切到新 key → 吊销旧 key。
+- scope 精确匹配：`read` 覆盖查询、状态、事件、物化与 `study pending/files`；`act` 覆盖写操作、`study claim/answer/pause`、`run resume`、`captcha answer`、`temp clean` 与 blob 上传；`admin` 用于 `/metrics`。需要两者时写 `read,act`。
+- Webhook secret 轮换：更新 `secret_file` / `secret_env` 与接收端后重启 `xxt serve`，再 `notify test`。
+- Solver 密钥同样只配 `secret_file`（`0600`）或 `secret_env`；HTTP Solver 非回环必须 HTTPS，配置密钥时发 `Authorization: Bearer <secret>`。
+- 主密钥不提供在线轮换命令。更换 `master.key` 会使已存 cookie 与登录 challenge 上下文全部失效，需要重新登录；不要把它与数据库放在同一份备份里。
+
+## 7 升级与回滚
+
+1. 停服前备份 `xxt.db` 与 `master.key`。
+2. `systemctl stop xxt`；安装新二进制到 `/usr/local/bin/xxt`。
+3. `systemctl start xxt`；检查 `doctor`、`/readyz` 与 `journalctl -u xxt`。
+4. schema 版本由 `PRAGMA user_version` 控制。旧二进制打开更新版本库会报 `SchemaTooNew`；回滚需同时恢复升级前的数据库快照。
+
+回滚：
+
+```bash
+sudo systemctl stop xxt
+sudo install -m 0755 <旧版 xxt> /usr/local/bin/xxt
+sudo install -m 0600 -o xxt -g xxt <升级前备份 xxt.db> /var/lib/xxt/xxt.db
+sudo rm -f /var/lib/xxt/xxt.db-wal /var/lib/xxt/xxt.db-shm
+sudo systemctl start xxt
+```
+
+## 8 安全清单
+
+- 配置与密钥：`xxt.toml` 不含明文密钥；`secret_file` 与 `master.key` 权限 `0600` 且属主为服务用户；systemd drop-in 里的环境变量文件 `0640`。
+- 网络：serve 监听 `127.0.0.1:7777`；公网只开 443 给反代；反代屏蔽 `/metrics` 或 `--metrics off`；不把 7777 直接暴露公网。
+- TLS：反代启用证书与强 TLS；客户端只用 `https://`。
+- API key：按用途分开建 key，最小 scope，尽量绑定 profile；不把 key 写进命令行历史、日志或镜像；离任或泄露立即 `key revoke`。
+- 备份：`xxt.db` 与 `master.key` 分开保管并加密；备份文件权限 `0600`。
+- 账号：密码只经 TTY 或 stdin 进入，不落盘；日志与错误不含密码、cookie、答案、验证码答案与 key。
+- 临时目录：`/tmp/xxt` 目录 `0700`、文件 `0600`；同机共享时只给同一用户读写；不要用共享卷跨机挂载。
+- 升级：保留上一版二进制与升级前数据库备份。
+
+## 9 故障排查
+
+| 错误码 | 退出码 | HTTP | 常见原因与处理 |
+|---|---|---|---|
+| `Usage` / `InvalidArgs` | 2 | 400 | 参数或 JSON 不符合 schema；对照 `xxt schema <id>` |
+| `UnknownCommand` | 2 | 404 | 命令 id 写错或不在 manifest |
+| `ProfileRequired` | 2 | 400 | 未绑定 key 调用需要 profile 的命令；加 `--profile` / `X-XXT-Profile` |
+| `ConfigInvalid` | 2 | 400 | 配置文件缺失、未知字段或越界；按字段路径修正 |
+| `Auth` | 3 | 401 | 未登录、cookie 失效或 API key 无效/吊销 |
+| `Forbidden` | 3 | 403 | key 缺 scope、profile 绑定不一致或 admin 命令走 HTTP |
+| `Conflict` / `ClaimExpired` / `ClaimHeld` / `RunBusy` | 6 | 409 | 状态冲突、租约被占或 claim 过期；`run status` 后按 `next` 操作 |
+| `EventsTruncated` | 6 | 409 | 事件游标早于 7 天或 10000 行窗口；用 `details.latest_cursor` 重等 |
+| `ValidationFailed` / `Unsupported` / `InputMissing` | 2 | 422 | 答案校验失败、题型不受支持、引用的 blob 不在 CAS |
+| `RateLimited` / `RiskControl` | 10 | 429 | 令牌桶或平台风控；等待 `Retry-After` / `next.after_s` |
+| `WaitingExternalAnswer` | 9 | 409 | quiz 等待答案；`study pending` 取题，`study answer` 提交 |
+| `Captcha` | 8 | 409 | 平台挑战；`captcha pending` 取 challenge，`captcha answer` 提交 |
+| `ParseDrift` | 4 | 502 | 平台响应形状变化；保留现场，不重试写请求 |
+| `WriteUnknown` | 5 | 502 | 写结果不确定；不自动重放，用 `run resume` 只读回查 |
+| `Transport` / `Internal` | 1 | 502/500 | 网络、5xx、超时或内部错误；看日志后重试 |
+| `Interrupted` | 130 | 503 | 收到 SIGINT 或优雅停机中断 |
+
+具体场景：
+
+- **登录二次校验**：短信 / 图形校验的登录 challenge 尚未取证，`captcha.answer` 返回 `Unsupported`；首登请在同一网络环境完成或等待协议补全。
+- **`study pending` 的 `blocked_reason`**：`unsupported` 含未取证题型；`listening_auto_disabled` 含音频且 `[study] listening_auto=false`；`exhausted` 自动认领次数耗尽。后两者仍可人工 `study answer`。
+- **任务点停在 `waiting(manual)`**：`document` / `reading` 缺少已取证进度端点，xxt 不伪造完成；可在平台手动完成后 `run resume`。
+- **Agent runner 报找不到 driver**：`pi` / `codex` 不在 `PATH`，或改配 `--driver-path` / `[agent.command].argv`。
+- **`agent.pass_env` 校验失败**：禁止透传 `XXT_*`、`CHAOXING_*`；只列模型凭据变量名。
+- **同机 CLI 与 serve 看不到同一临时资产**：确认两者使用同一用户、同一系统临时目录，且 serve 未开 `PrivateTmp`。
+- **`xxt notify test` 退出码 1**：输出对象里 `delivered=false`，看 `status` 与 `error`；检查 URL、secret 与接收端。

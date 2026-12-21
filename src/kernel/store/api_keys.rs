@@ -4,6 +4,7 @@
 //! `sha256(明文 key)`。`scopes` 列存逗号分隔的规范顺序（`read,act,admin`），读出时解析回枚举。
 
 use rusqlite::{params, OptionalExtension, Row};
+use subtle::ConstantTimeEq as _;
 
 use super::{map_write_error, ApiKey, ApiScope, IssuedApiKey, NewApiKey, Store, StoreError};
 use crate::kernel::random_hex;
@@ -122,23 +123,41 @@ impl Store {
             .optional()?)
     }
 
-    /// 用明文 key 校验：算 SHA-256 查表，未吊销时刷新 `last_used_at` 并返回该行。
-    /// 未知或已吊销返回 `None`。
+    /// 列出全部 key（含已吊销，按创建时间、id 升序）。行内仍含 `key_hash`，仅限本地管理；
+    /// HTTP / CLI 输出用 [`crate::serve::keys::KeySummary`] 脱敏。
+    pub fn list_api_keys(&self) -> Result<Vec<ApiKey>, StoreError> {
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT {COLUMNS} FROM api_keys ORDER BY created_at ASC, id ASC"
+        ))?;
+        let rows = stmt.query_map([], api_key_row)?;
+        let mut keys = Vec::new();
+        for row in rows {
+            keys.push(row?);
+        }
+        Ok(keys)
+    }
+
+    /// 用明文 key 校验：算 SHA-256 后与库中每条 hash 做常量时间比较，未吊销时刷新
+    /// `last_used_at` 并返回该行。未知或已吊销返回 `None`。
     pub fn verify_api_key(
         &mut self,
         presented: &str,
         now: i64,
     ) -> Result<Option<ApiKey>, StoreError> {
         let key_hash = sha256_hex(presented.as_bytes());
-        let found = self
+        let mut stmt = self
             .conn()
-            .query_row(
-                &format!("SELECT {COLUMNS} FROM api_keys WHERE key_hash = ?1"),
-                params![key_hash],
-                api_key_row,
-            )
-            .optional()?;
-        let Some(mut record) = found else {
+            .prepare(&format!("SELECT {COLUMNS} FROM api_keys ORDER BY id ASC"))?;
+        let rows = stmt.query_map([], api_key_row)?;
+        let mut matched: Option<ApiKey> = None;
+        for row in rows {
+            let record = row?;
+            let same = record.key_hash.as_bytes().ct_eq(key_hash.as_bytes()).into();
+            if same && matched.is_none() {
+                matched = Some(record);
+            }
+        }
+        let Some(mut record) = matched else {
             return Ok(None);
         };
         if record.revoked_at.is_some() {

@@ -10,3 +10,7 @@ session_cookies*.json
 Thumbs.db
 .tmp_*/
 .tmp_*.sh
+*.db
+master.key
+config.toml
+xxt-hw-probe*

@@ -1,20 +1,13 @@
-//! xxt 根 package：用例编排、SQLite store、CLI、凭据与 doctor。
+//! xxt 根 package：v2 内核、协议层、能力包、CLI 与本地服务。
 //!
-//! 依赖方向：根 → `xxt-core`；协议与引擎实现收在 `proto` / `engine` 模块里，
-//! 反向只通过 trait 注入（`Transport`、`CheckpointStore`/`EventSink`/`AnswerSource`）。
+//! 依赖方向：根 → `xxt-core`；`kernel` 提供配置、存储、错误、命令注册/分发、CAS 与
+//! TempRoot；`proto` 与 `chaoxing` 是学习通协议层与平台适配；`packs` 实现能力包命令；
+//! `cli` / `serve` / `agent` 是命令面与本地服务面。
 
-pub mod app;
+pub mod agent;
 pub mod chaoxing;
 pub mod cli;
-pub mod config;
-pub mod contract;
-pub mod creds;
-pub mod doctor;
-pub mod engine;
 pub mod kernel;
 pub mod packs;
 pub mod proto;
-pub mod run;
-pub mod store;
-
-pub use config::Paths;
+pub mod serve;

@@ -61,7 +61,7 @@ const fn budget(min_interval_ms: u64, burst: u32, jitter_ms: u64) -> Budget {
 }
 
 /// 六类预算表，下标是 [`GateClass::index`]。Auth / Binary / Write 固定间隔，Page / List /
-/// Media 加抖动以降低固定节奏特征；数值沿用旧 `src/run/gate.rs` 的本地初值。
+/// Media 加抖动以降低固定节奏特征；数值为冻结的本地初值。
 pub const DEFAULT_BUDGETS: [Budget; 6] = [
     budget(2_000, 1, 0),
     budget(900, 2, 360),

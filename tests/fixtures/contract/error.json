@@ -1,1 +1,0 @@
-{"schema_version":"xxt.error/v1","ok":false,"error":{"type":"InputInvalid","code":2,"message":"answers[2].choices: 未知字段 \"letters\"","hint":"xxt.answer-set/v1 的字段名是 choices，见 schemas/answer-set.v1.json"}}

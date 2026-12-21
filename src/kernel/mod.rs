@@ -1,7 +1,6 @@
 //! v2 内核基础：配置、错误、命令注册 / 分发、CAS 与 TempRoot，以及八表存储
 //! （设计 `docs/design/ai-core-architecture-proposal.md` §4.2、§5.5–§5.8、§6）。
 //!
-//! 这一层与旧 `store` / `app::temp` / `cli` 并存、互不依赖，旧代码的迁移由主任务统一切换。
 //! `store` 只管库里的行与原子条件更新；`temp` 只管固定临时根下的目录与清理，不做策略判断；
 //! `config` 是 profile 无关的运行配置；`error` 是稳定错误码与退出码 / HTTP 状态映射；
 //! `command` / `registry` / `dispatcher` 是唯一命令清单与调用入口；`cas` 是内容寻址资产存储。
@@ -14,6 +13,7 @@ pub mod dispatcher;
 pub mod error;
 pub mod events;
 pub mod gate;
+pub mod notify;
 pub mod registry;
 pub mod runs;
 pub mod secrets;

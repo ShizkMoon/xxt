@@ -1,5 +1,7 @@
 # xxt Roadmap PRD
 
+> **历史文档，已被 [ai-core-architecture-proposal.md](ai-core-architecture-proposal.md)（v2 设计契约）、[architecture.md](architecture.md)（v2 实现架构）与 [implementation-status.md](implementation-status.md)（当前实现状态）取代。** 以下为 R3（2026-12-08）原文，保留作历史记录，不再代表现行路线。
+
 - 日期：2026-12-08（修订 R3：Agent-first 契约重写）。状态：定稿。里程碑结论产出后修订对应章节，并在文末变更记录追加一行。
 - 上游：docs/design/decisions.md（D0..D66，权威）；docs/design/architecture.md（架构正本）；docs/input/REDESIGN-v1.md（下称草案，只读输入）；scout 全量勘察（路径见草案 §12）。
 - 冲突裁定顺序：decisions.md 高于本文，本文高于草案。

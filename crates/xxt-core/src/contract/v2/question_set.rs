@@ -187,7 +187,7 @@ pub const MAX_UNSUPPORTED_QIDS: usize = 20;
 
 /// v1 启用判据：只认 `{0,1,2,3,4}`；19 与其余已知 / 未知码都不启用。
 pub const fn is_enabled_raw_answer_type(raw_answer_type: i64) -> bool {
-    matches!(raw_answer_type, 0 | 1 | 2 | 3 | 4)
+    matches!(raw_answer_type, 0..=4)
 }
 
 /// 启用原码对应的 response kind；未启用返回 `None`。

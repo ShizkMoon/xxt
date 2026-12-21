@@ -8,9 +8,11 @@
 //! 是写前检查（先校验已有内容可复用，再检查 `已用 + 新增 ≤ 上限`）。Unix 暂存文件 0600、
 //! 目录 0700；Windows 依赖用户 Temp 的 ACL。
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 
@@ -223,24 +225,24 @@ impl Cas {
         let (mime, ext) = sniff_mime(&head);
 
         let scope_dir = self.scope_dir(&scope);
-        if let Some(existing) = find_valid(&scope_dir, &actual)? {
-            return Ok(PutOutcome {
-                blob: existing,
-                reused: true,
-            });
-        }
-
-        self.check_quota(profile, total)?;
-        let _scope_dir = self.temp.asset_scope_dir(profile)?;
         let target = self.temp.asset_path(profile, &actual, ext)?;
+        // 配额统计 + rename 提交在按 scope 串行的临界区内完成，避免并发 PUT 同时通过配额
+        // 检查后一起落盘超配额；同进程的所有 Cas 实例共享同一把 scope 锁。
+        let scope_lock = scope_commit_lock(&scope_dir);
+        let _commit_guard = scope_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut last_error = None;
         for attempt in 0..COMMIT_ATTEMPTS {
+            // GC / temp.clean 可能刚删除空目录：每次提交前重建父目录（幂等）。
+            self.temp.asset_scope_dir(profile)?;
             if let Some(existing) = find_valid(&scope_dir, &actual)? {
                 return Ok(PutOutcome {
                     blob: existing,
                     reused: true,
                 });
             }
+            self.check_quota(profile, total)?;
             match std::fs::rename(&staged_path, &target) {
                 Ok(()) => {
                     guard.disarm();
@@ -254,6 +256,13 @@ impl Cas {
                         },
                         reused: false,
                     });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    // 目录在 rename 前被并发清理掉：重建父目录后重试。
+                    self.temp.asset_scope_dir(profile)?;
+                    if attempt + 1 == COMMIT_ATTEMPTS {
+                        last_error = Some(err);
+                    }
                 }
                 Err(err)
                     if err.kind() == std::io::ErrorKind::AlreadyExists
@@ -315,13 +324,31 @@ impl Cas {
     }
 
     /// 复算校验后打开只读文件句柄：大文件由调用方流式读（HTTP Range 的后续基础）。
+    /// GC 清理可能在校验与打开之间删掉旧文件：短暂重试，仍不存在按 `NotFound` 处理。
     pub fn open(&self, profile: Option<i64>, sha256: &str) -> Result<(Blob, File), CasError> {
-        let blob = self.verify(profile, sha256)?;
-        let file = File::open(&blob.path).map_err(|source| CasError::Io {
-            path: blob.path.display().to_string(),
-            source,
-        })?;
-        Ok((blob, file))
+        for attempt in 0..4 {
+            let blob = self.verify(profile, sha256)?;
+            match File::open(&blob.path) {
+                Ok(file) => return Ok((blob, file)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound && attempt < 3 => {
+                    continue;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(CasError::NotFound {
+                        sha256: sha256.to_string(),
+                    });
+                }
+                Err(source) => {
+                    return Err(CasError::Io {
+                        path: blob.path.display().to_string(),
+                        source,
+                    })
+                }
+            }
+        }
+        Err(CasError::NotFound {
+            sha256: sha256.to_string(),
+        })
     }
 
     /// 某 scope 当前占用的字节数（只统计 `<64hex>.<ext>` 形态的普通文件）。
@@ -407,6 +434,19 @@ impl Cas {
     }
 }
 
+/// 同进程内按 `assets/<scope>` 目录串行的提交锁（配额检查 + rename 的临界区）。
+fn scope_commit_lock(scope_dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let locks = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        map.entry(scope_dir.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
 fn scope_name(profile: Option<i64>) -> Result<String, CasError> {
     match profile {
         Some(id) if id > 0 => Ok(id.to_string()),
@@ -471,6 +511,11 @@ fn create_staging_file(dir: &Path) -> Result<(PathBuf, File), CasError> {
         match options.open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // GC 清掉了空暂存目录：重建后重试。
+                create_private_dir(dir)?;
+                continue;
+            }
             Err(source) => {
                 return Err(CasError::Io {
                     path: path.display().to_string(),

@@ -114,7 +114,7 @@ pub fn commands() -> Vec<Box<dyn Command>> {
                 id: "course.download",
                 cli: &["course", "download"],
                 summary: "物化课程资料/音频到 CAS（xxt.asset-manifest/v1 或 xxt.job-status/v1）",
-                scope: Scope::Act,
+                scope: Scope::Read,
                 requires_profile: true,
                 effect: Effect::Materialize,
                 idempotent: true,

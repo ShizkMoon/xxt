@@ -705,7 +705,6 @@ fn failed_write_unknown_reconcile_paths() {
     )
     .unwrap()
     .run;
-    let seq_before;
     {
         let mut runs = Runs::new(&mut store, &notify);
         runs.acquire_worker_lease(&run.id, "w1", 7_000).unwrap();
@@ -718,7 +717,7 @@ fn failed_write_unknown_reconcile_paths() {
         assert_eq!(unchanged.updated_at, 7_001);
         assert_eq!(unchanged.checkpoint, r#"{"phase":"write-unknown"}"#);
     }
-    seq_before = store.latest_event_seq(p).unwrap();
+    let seq_before = store.latest_event_seq(p).unwrap();
     assert_eq!(
         store.events_after(p, 0, Some(&run.id), 10).unwrap().len(),
         1,
@@ -1038,11 +1037,9 @@ fn concurrent_acquire_and_transition_have_single_winner() {
             let mut runs = Runs::new(&mut store, &notify);
             let owner = format!("owner-{index}");
             barrier.wait();
-            let result = runs
-                .acquire_lease(&run_id, &owner, 15, 2_000)
+            runs.acquire_lease(&run_id, &owner, 15, 2_000)
                 .map(|_| owner)
-                .map_err(KernelError::from);
-            result
+                .map_err(KernelError::from)
         }));
     }
     let mut winners = Vec::new();
@@ -1580,7 +1577,6 @@ fn events_cursor_outbox_and_transaction_rollback() {
         );
         assert_eq!(after.lease_owner.as_deref(), Some("w"), "租约必须回滚");
         assert_eq!(after.updated_at, 6_000);
-        drop(runs);
         assert_eq!(
             stores_latest(&store, p1).unwrap(),
             before_events,

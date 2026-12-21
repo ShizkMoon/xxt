@@ -1,8 +1,8 @@
 //! v2 命令面契约（设计 `ai-core-architecture-proposal.md` §5.6）：manifest、schema 与错误信封。
 //!
-//! v1 契约（`contract::error` / `contract::asset_manifest` 等）继续由旧代码使用；这里的类型
-//! 只服务 v2 内核与 surface，schema 版本字符串按设计保持 `xxt.*/v1`。所有 JSON Schema
-//! 由 `schemars` 从这些类型派生，不手写第二份。
+//! v1 契约已删除；这里的类型只服务 v2 内核与 surface。旧错误类别 `ErrorType` 定义在
+//! `error`，由 `contract` 根 re-export 供内核映射退出码。schema 版本字符串按设计保持
+//! `xxt.*/v1`。所有 JSON Schema 由 `schemars` 从这些类型派生，不手写第二份。
 
 pub mod account;
 pub mod answer_set;
@@ -44,7 +44,7 @@ pub use challenge::{
     ChallengeResponse, ChallengeResult, ChallengeState, SolverAnswer, SolverAsset, SolverRequest,
 };
 pub use diagnostic::{Diagnostic, DiagnosticCheck};
-pub use error::{ErrorBody, ErrorCode, ErrorEnvelope, NextStep};
+pub use error::{ErrorBody, ErrorCode, ErrorEnvelope, ErrorType, NextStep};
 pub use events::{EventRecord, EventType, EventsPage};
 pub use job::{CheckpointSummary, JobStatus, RunKind, RunList, RunState, RunStatusOutput};
 pub use library::{

@@ -1,0 +1,45 @@
+[Unit]
+Description=xxt serve (学习通统一客户端 HTTP API)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xxt
+Group=xxt
+Environment=XXT_HOME=/var/lib/xxt
+# 全局选项在前，子命令在后；与 `xxt --help` / `xxt serve --help` 一致。
+ExecStartPre=/usr/local/bin/xxt --config /etc/xxt/xxt.toml doctor
+ExecStart=/usr/local/bin/xxt serve --config /etc/xxt/xxt.toml
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+# 数据目录由 systemd 创建并归属 xxt；master.key / xxt.db / serve.lock 都在这里。
+StateDirectory=xxt
+StateDirectoryMode=0700
+
+# 不开 PrivateTmp：TempRoot 固定为 <系统临时目录>/xxt（通常 /tmp/xxt），
+# 同机 CLI 与 serve 必须看到同一棵临时目录树。ProtectSystem=strict 下把 /tmp 设为可写。
+PrivateTmp=false
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/xxt /tmp
+
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

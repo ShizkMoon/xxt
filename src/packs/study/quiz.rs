@@ -52,14 +52,19 @@ pub(crate) async fn submit_study_answer(
     claim_token: Option<&str>,
 ) -> Result<JobStatus, KernelError> {
     let prepared = prepare_answer(ctx, profile_id, run_id, answers, claim_token)?;
-    let services = ctx.require_services()?;
+    let services = match ctx.require_services() {
+        Ok(services) => services,
+        Err(err) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
+    };
     let platform = Arc::clone(&services.platform);
     let index = prepared.state.current;
     let point = prepared.state.task_points[index].clone();
     let course = prepared.state.course_model();
     let url = quiz_dowork_url(&course, &point);
 
-    heartbeat_runs(ctx, run_id, &prepared.owner)?;
+    if let Err(err) = heartbeat_runs(ctx, run_id, &prepared.owner) {
+        return fail_prepared(ctx, profile_id, run_id, &prepared, err);
+    }
     let page = match platform
         .homework_work_page(&mut ctx.store, profile_id, url)
         .await
@@ -90,7 +95,9 @@ pub(crate) async fn submit_study_answer(
         Err(err) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
     };
 
-    heartbeat_runs(ctx, run_id, &prepared.owner)?;
+    if let Err(err) = heartbeat_runs(ctx, run_id, &prepared.owner) {
+        return fail_prepared(ctx, profile_id, run_id, &prepared, err);
+    }
     match platform
         .homework_validate(&mut ctx.store, profile_id, form.clone())
         .await
@@ -118,7 +125,9 @@ pub(crate) async fn submit_study_answer(
         }
     }
 
-    heartbeat_runs(ctx, run_id, &prepared.owner)?;
+    if let Err(err) = heartbeat_runs(ctx, run_id, &prepared.owner) {
+        return fail_prepared(ctx, profile_id, run_id, &prepared, err);
+    }
     let submit_result = platform
         .homework_submit(&mut ctx.store, profile_id, form)
         .await;
@@ -369,7 +378,9 @@ async fn finish_after_submit(
     let index = prepared.state.current;
     let point = prepared.state.task_points[index].clone();
     let course = prepared.state.course_model();
-    heartbeat_runs(ctx, run_id, &prepared.owner)?;
+    if let Err(err) = heartbeat_runs(ctx, run_id, &prepared.owner) {
+        return fail_prepared(ctx, profile_id, run_id, prepared, err);
+    }
     let cards = match platform
         .knowledge_cards(&mut ctx.store, profile_id, &course, &point.knowledge_id)
         .await
@@ -398,10 +409,14 @@ async fn finish_after_submit(
             next_state.quiz = None;
             next_state.blocked = None;
             next_state.phase = StudyPhase::Run;
-            commit_pass(ctx, run_id, prepared, &next_state, "recheck:cards_passed")?;
+            if let Err(err) =
+                commit_pass(ctx, run_id, prepared, &next_state, "recheck:cards_passed")
+            {
+                return fail_prepared(ctx, profile_id, run_id, prepared, err);
+            }
             let now = ctx.now();
             let mut runs = Runs::new(&mut ctx.store, &ctx.config.notify);
-            if next_state.all_passed() {
+            let finished = if next_state.all_passed() {
                 runs.complete(
                     run_id,
                     &prepared.owner,
@@ -409,10 +424,13 @@ async fn finish_after_submit(
                     None,
                     now,
                 )
-                .map_err(map_run_error)?;
+                .map_err(map_run_error)
             } else {
                 runs.continue_running(run_id, &prepared.owner, None, now)
-                    .map_err(map_run_error)?;
+                    .map_err(map_run_error)
+            };
+            if let Err(err) = finished {
+                return fail_prepared(ctx, profile_id, run_id, prepared, err);
             }
             job_status(ctx, profile_id, run_id)
         }

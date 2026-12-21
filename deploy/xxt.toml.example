@@ -1,0 +1,69 @@
+# xxt 配置示例（与 src/kernel/config.rs 的 Config 字段一一对应）。
+# 拷贝到 /etc/xxt/xxt.toml 或 <数据目录>/config.toml。所有字段都有默认值，未出现的节按默认值处理。
+# 未知字段与越界值在加载时直接报 ConfigInvalid；错误信息带点分字段路径。
+# 配置本身不放密钥：只写 secret_file（0600，属主为运行 xxt 的用户）或 secret_env（环境变量名）。
+
+[server]
+# 只监听回环，由本机 Caddy / Nginx 反代终止 TLS。
+# 非回环地址必须使用 TLS 或反代；代码当前没有内置 TLS，非回环监听需要显式 --allow-insecure。
+listen = "127.0.0.1:7777"
+# 数据目录优先级：--data-dir > XXT_HOME > [server].data_dir > 平台默认目录。
+# 服务部署建议用 XXT_HOME=/var/lib/xxt，不在这里重复配置。
+# data_dir = "/var/lib/xxt"
+
+[limits]
+workers = 4                 # 1–64；worker supervisor 并发
+api_rate_per_min = 120      # 1–60000；每个 API key 的令牌桶速率
+
+[solver]
+# 按顺序尝试：agent（不自动解，交回 Agent / 人）、http:<name>、command:<name>。
+# v1 不内置模型或 OCR；builtin:<name> 会被配置校验拒绝。
+chain = ["agent"]
+# chain = ["http:vision", "command:local", "agent"]
+
+# [solver.http.vision]
+# url = "http://127.0.0.1:9000/solve"          # 非回环地址必须 https
+# timeout_ms = 20000                           # 1–20000
+# secret_env = "XXT_SOLVER_VISION_SECRET"      # 可选；与 secret_file 二选一
+# secret_file = "/etc/xxt/vision.secret"       # 0600
+
+# [solver.command.local]
+# argv = ["/usr/local/bin/my-solver"]          # 无 shell，stdin/stdout JSON
+# timeout_ms = 20000                           # 1–60000
+# max_output_bytes = 1048576                   # 1–8388608
+
+[notify]
+max_attempts = 8            # 1–100；Webhook 投递耗尽的尝试次数，之后记 dead
+
+[notify.webhooks.ops]
+# 示例地址；替换为真实接收端。URL 只来自配置，不由命令参数提供。
+url = "https://hooks.example.invalid/xxt"
+events = [
+  "run.waiting",
+  "run.done",
+  "run.dead",
+  "challenge.pending",
+  "session.expired",
+  "question.unsupported",
+  "study.claim_exhausted",
+]
+# secret_file 与 secret_env 必须且只能配一个；文件权限必须为 0600。
+# 文件内容按原始 UTF-8 字节参与 HMAC-SHA256 签名，保留末尾换行。
+secret_env = "XXT_WEBHOOK_OPS_SECRET"
+# secret_file = "/etc/xxt/webhook-ops.secret"
+
+[study]
+# 真听力页验收前保持 false：含音频题目的 quiz 不发放自动 claim，人工仍可 study answer。
+listening_auto = false
+
+[agent]
+# 仅本机 serve 可开启；云部署保持 false。开启后进程内常驻同一 AgentRunner。
+enabled = false
+driver = "pi"               # pi | codex | command
+profile = "default"         # profile 名、数字 id 或手机号的唯一匹配
+max_attempts = 3            # 1–10；单任务点自动认领上限，首次认领时写死
+claim_lease_s = 600         # 60–3600；study.claim 租约
+pass_env = []               # 显式允许传给 driver 子进程的模型凭据变量名；XXT_* / CHAOXING_* 一律拒绝
+# driver = "command" 时必须提供 argv，可用 {workspace} 占位符：
+# [agent.command]
+# argv = ["/usr/local/bin/my-agent", "{workspace}"]

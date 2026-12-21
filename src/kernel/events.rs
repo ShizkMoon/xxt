@@ -7,14 +7,17 @@
 //!
 //! 时间口径是 Unix 整秒；outbox 行的 `next_at` 初始为写入时刻（立即可投递）。
 
+use std::sync::Arc;
+
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use serde_json::Value;
+use tokio::sync::watch;
 
 use xxt_core::contract::v2::events::{
     ChallengeExpiredData, ChallengePendingData, QuestionUnsupportedData, RunEventData,
     RunWaitingData, SessionExpiredData, StudyClaimExhaustedData,
 };
-use xxt_core::contract::v2::EventType;
+use xxt_core::contract::v2::{EventRecord, EventType, EventVersion};
 
 use crate::kernel::config::NotifyConfig;
 use crate::kernel::error::{ErrorCode, KernelError};
@@ -302,6 +305,66 @@ pub fn append(
 /// 该 profile 当前最新事件 `seq`（无事件为 0）。
 pub fn latest_seq(store: &Store, profile_id: i64) -> Result<i64, EventError> {
     Ok(store.latest_event_seq(profile_id)?)
+}
+
+/// 进程内事件写入唤醒器：写入事件后递增代数，长轮询等待者被唤醒后回库查询。
+/// 仅用于减少轮询延迟；漏掉通知时接收方仍按小间隔回库兜底，不依赖代数精确计数。
+#[derive(Debug, Clone)]
+pub struct EventNotify {
+    tx: Arc<watch::Sender<u64>>,
+}
+
+impl EventNotify {
+    pub fn new() -> Self {
+        let (tx, _rx) = watch::channel(0u64);
+        Self { tx: Arc::new(tx) }
+    }
+
+    /// 通知所有等待者：有事件写入（或调用方希望等待者重新查库）。
+    pub fn notify(&self) {
+        self.tx
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    /// 订阅后续变化；等待者应使用 `changed().await` 并在返回后回库查询。
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.tx.subscribe()
+    }
+
+    /// 当前活跃订阅者数量（用于测试确认长轮询/流式等待者已注册；不承载业务语义）。
+    pub fn receiver_count(&self) -> usize {
+        self.tx.receiver_count()
+    }
+}
+
+impl Default for EventNotify {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 库里的 `events` 行 → 安全的事件记录：负载再校验一次 schema / 敏感键，畸形行不输出。
+pub fn event_record(event: &Event) -> Result<EventRecord, KernelError> {
+    let event_type = EventType::parse(&event.event_type).ok_or_else(|| {
+        KernelError::internal(format!(
+            "事件 {} 的类型未知：{}",
+            event.seq, event.event_type
+        ))
+    })?;
+    validate_payload(event_type, &event.payload)
+        .map_err(|err| KernelError::internal(format!("事件 {} 负载校验失败：{err}", event.seq)))?;
+    let data: Value = serde_json::from_str(&event.payload).map_err(|err| {
+        KernelError::internal(format!("事件 {} 负载不是合法 JSON：{err}", event.seq))
+    })?;
+    Ok(EventRecord {
+        schema_version: EventVersion,
+        seq: event.seq,
+        profile_id: event.profile_id,
+        run_id: event.run_id.clone(),
+        event_type,
+        created_at: event.created_at,
+        data,
+    })
 }
 
 #[cfg(test)]

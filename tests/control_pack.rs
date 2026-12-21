@@ -590,7 +590,7 @@ async fn run_resume_window_not_due_then_due_completes_study() {
     assert_eq!(err.code(), ErrorCode::Conflict);
     assert_eq!(err.http_status(), 409);
     match err.next() {
-        Some(NextStep::Retry { after_s }) => assert!((59u32..=61u32).contains(&after_s)),
+        Some(NextStep::Retry { after_s }) => assert!((59u32..=61u32).contains(after_s)),
         other => panic!("未到期应给 retry，收到 {other:?}"),
     }
     assert_eq!(err.details().unwrap()["not_before"], json!(NOW + 60));
@@ -1411,6 +1411,7 @@ fn set_mtime(path: &Path, secs: i64) {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn temp_clean_dry_run_reports_without_deleting_and_real_clean_frees_quota() {
     let _guard = TEMP_CLEAN_LOCK
         .lock()
@@ -1469,6 +1470,7 @@ async fn temp_clean_dry_run_reports_without_deleting_and_real_clean_frees_quota(
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn temp_clean_protects_challenge_run_intent_and_valid_claim_workspace() {
     let _guard = TEMP_CLEAN_LOCK
         .lock()
@@ -1660,6 +1662,7 @@ async fn temp_clean_protects_challenge_run_intent_and_valid_claim_workspace() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn temp_clean_protects_whole_scope_on_malformed_challenge_and_stays_inside_temp_root() {
     let _guard = TEMP_CLEAN_LOCK
         .lock()
@@ -1749,6 +1752,58 @@ async fn temp_clean_protects_whole_scope_on_malformed_challenge_and_stays_inside
     assert!(outside.exists(), "TempRoot 之外的文件不碰");
 
     let _ = std::fs::remove_file(&outside);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn temp_clean_skips_active_workspace_on_sharing_conflict_and_succeeds() {
+    let _guard = TEMP_CLEAN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let env = Env::new("temp-busy");
+    let real = xxt::kernel::unix_now();
+    let p = env.create_profile("13900000033", real);
+    let temp = TempRoot::new();
+    let clock_now = real + 25 * 3600;
+    let workspace = temp
+        .agent_workspace(p.id, "run_busy_cleanup", "attempt-busy")
+        .unwrap();
+    let answers = workspace.join("answers.json");
+    std::fs::write(&answers, b"{}").unwrap();
+    set_mtime(&answers, real - 200 * 3600);
+
+    let held = {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&answers)
+                .unwrap()
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::File::open(&answers).unwrap()
+        }
+    };
+
+    // 被活跃句柄占用：清理命令必须成功并跳过该工作区，而不是整条命令报错。
+    let out = invoke_at(&env, None, "temp.clean", json!({}), clock_now)
+        .await
+        .unwrap();
+    assert_eq!(out["schema_version"], "xxt.result/v1");
+    assert_eq!(out["ok"], true);
+    assert!(answers.exists(), "被活跃句柄占用的工作区应跳过");
+    assert!(workspace.exists(), "被活跃句柄占用的工作区目录不应被半删");
+
+    drop(held);
+    let out = invoke_at(&env, None, "temp.clean", json!({}), clock_now)
+        .await
+        .unwrap();
+    assert_eq!(out["ok"], true);
+    assert!(!workspace.exists(), "句柄释放后再次清理应删除工作区");
+    assert!(!answers.exists());
 }
 
 // ---- __worker ----

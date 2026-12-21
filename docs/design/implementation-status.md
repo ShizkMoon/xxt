@@ -1,57 +1,96 @@
-# 实现进度快照
+# 实现状态（v2）
 
-更新时间：2026-12-09。用途：把当前实现状态、分支边界和下一次接手点写死在仓库里。此文件是状态记录，不替代 ticket。
+更新时间：2026-12-21。本文记录当前 v2 实现与验证证据；设计契约见 [ai-core-architecture-proposal.md](ai-core-architecture-proposal.md)，已实现结构见 [architecture.md](architecture.md)，旧 R3 状态已被本文取代。
 
 ## 总状态
 
-- `main` 已包含 Wave1 与 Wave2 的完成代码，基线提交为 `e3c891f`。
-- Wave3 四路（B1/B2/B4/B6）已经实现并分别提交在独立分支，**尚未合并进 main**。
-- 当前没有可执行的端到端真网验证；所有结论以离线 fixture、fake/replay transport、脚本化 HTTP mock 为准。
-- B4 最后一个提交是 WIP：代码已落库，但新增边界的测试和文档还没补完。
+- 工作树已包含 v2 实现：2 个 package（`crates/xxt-core` + 根 package `xxt`）、1 个 bin `xxt`、26 条 Agent 命令 + 隐藏 `__worker`、本机 / 远程 CLI、`xxt agent run`、`xxt serve`、部署制品与运维文档。
+- 唯一契约源位于 `crates/xxt-core/src/contract/v2`；旧 v1 contract 与 `schemas/`（11 个 JSON）已删除，JSON Schema 由 `schemars` 从契约类型派生，经 `xxt schema <id>` 或 manifest 获取，不再维护手写文件。
+- R3 旧模块（`src/app`、`src/run`、`src/engine`、`src/store` 等）已随并行清理移除；`src/proto` 保留为学习通协议层（端点、模型、解析器、会话与 transport）。
+- 验证以离线 fixture、fake / replay transport 与脚本化 HTTP mock 为主，没有访问真实外网学习通。
+- 当前质量门禁全部通过：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --no-fail-fast`（23 行 `test result: ok`：21 个测试目标 + 2 个 doc-test 目标，合计 407 passed / 0 failed）。
+- `tests/agent_runner.rs` 的并发测试按进程隔离 profile 与 run id，修复并发 flaky，并已用 60 个并发进程验证。
+- CLI 复核修复：非 TTY 密码只读 stdin 首行；TTY 隐藏输入并在中断时恢复终端；远程 `agent run` 先做 manifest 预检；`base_url` 拒绝 userinfo 且 Debug 脱敏；blob 覆盖改为原子替换；asset 写入校验 `bytes`。
 
-## 已并入 main 的内容
+## 模块完成情况
 
-| 范围 | 状态 | 说明 |
+| 模块 | 状态 | 说明 |
 |---|---|---|
-| A1 契约骨架 | 已并入 | JSON envelope、schema、退出码、CLI 基础形状 |
-| A2 临时资产存储 | 已并入 | Temp 根、sha256 内容寻址、物化/校验/清理 |
-| A3 风控基础件 | 已并入 | endpoint 分类、scope canonicalization、AccountGate、rate_state |
-| A4 读侧协议字段 | 已并入 | 课程/作业/媒体/题目解析字段对齐 |
-| A5 写侧协议字段 | 已并入 | 写侧表单、hidden、enc、captcha 相关字段 |
-| A6 engine 生命周期 | 已并入 | answer-set 生命周期与状态边界 |
-| B3 answer-set validation | 已并入 | 答案包静态校验、choice key membership |
+| `crates/xxt-core` 契约 | 已实现 | 契约源 `crates/xxt-core/src/contract/v2`；错误码 31 个、退出码 / HTTP 映射、manifest、question-set / answer-set / challenge / events / job 等 v2 契约与派生 JSON Schema |
+| `kernel/store` | 已实现 | 8 表 + 8 索引 DDL、`user_version=1` 迁移、WAL / busy_timeout 等 PRAGMA |
+| `kernel/{config,secrets}` | 已实现 | TOML 配置校验、密钥引用（`secret_file` 0600 / `secret_env`）、AES-256-GCM 主密钥与加解密 |
+| `kernel/{gate,runs,challenge,solver}` | 已实现 | 六类预算与退避、Permit；runs 租约 / checkpoint / 活跃唯一索引；challenge 生命周期；Solver 链 |
+| `kernel/{cas,temp,events,notify}` | 已实现 | 200 MiB / 2 GiB CAS、固定 TempRoot 与保护集清理；事件与 outbox 同事务；Webhook 签名、重试、死信 |
+| `proto` | 已实现（部分协议未验证） | 学习通端点常量、模型、解析器、登录加密与会话传输；页面 fixture 覆盖解析分支 |
+| `chaoxing` | 已实现（部分协议未验证） | Platform 会话池、加密 cookie、GateTransport、作答页 / 任务卡 / 资产解析；登录二次校验未取证 |
+| `packs/account` | 已实现 | `account.login` / `account.status` / `account.doctor`；密码只在内存 |
+| `packs/library` | 已实现 | 课程、资料、作业列表 / 详情 / 题目 / 资产物化 |
+| `packs/answer` | 已实现 | `homework.submit` 两段式（`--dry-run` / `--yes`）、`write_intents` 幂等与回查 |
+| `packs/study` | 已实现（部分协议未验证） | `study start/pending/claim/answer/files/pause`、视频 / 音频上报、quiz 认领与提交、document / reading 停在 manual |
+| `packs/captcha` | 已实现（部分协议未验证） | `captcha pending/answer` 与 Solver 链；登录二次校验返回 `Unsupported` |
+| `packs/control` | 已实现 | `run status/resume`、`events wait`、`temp clean`、隐藏 `__worker` |
+| `agent` | 已实现（真机 driver 未验证） | runner、本机 / 远程端口、TempRoot 工作区、Pi / Codex / command driver、env 白名单与进程树清理 |
+| `serve` | 已实现 | HTTP `/v1`、鉴权 / 作用域 / 限流、worker supervisor、outbox dispatcher、GC、`serve.lock`、内嵌 agent 预检 |
+| `cli` | 已实现 | 26 条命令映射、本机 / 远程分发、管理面 `serve/key/notify/agent`、JSON-only 输出 |
+| `deploy/**` | 已新增 | systemd unit、Dockerfile、.dockerignore、配置样例、部署指南 |
+| docs | 已更新 | README、架构、实现状态、运维速查；R3 decisions / roadmap 保留原文并加历史提示 |
 
-## Wave3 分支状态
+## 验证记录
 
-| 票 | 分支 | HEAD | 状态 |
+本轮执行的质量门禁：
+
+| 命令 | 结果 |
+|---|---|
+| `cargo fmt --all -- --check` | 通过 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过 |
+| `cargo test --workspace --no-fail-fast` | 通过；23 行 `test result: ok`，合计 407 passed / 0 failed |
+
+实现期已执行并核对的功能与部署命令：
+
+| 命令 | 结果 |
+|---|---|
+| `cargo run --quiet --bin xxt -- --help` | 通过；显示 v2 命令树与全局选项（`--profile`、`--data-dir`、`--config`、`--server`、`--key-file`、`--allow-insecure`） |
+| `./target/debug/xxt.exe manifest` | 通过；`xxt.manifest/v1`，26 条命令；逐条核对 id、CLI 词、scope、effect、durable、pauses |
+| `xxt <各子命令> --help` | 通过；核对 `study start/claim/answer/pause`、`course download`、`homework submit`、`events wait`、`temp clean`、`serve`、`key create`、`notify test`、`agent run`、`run status/resume` 参数 |
+| `XXT_HOME=<临时目录> xxt --config deploy/xxt.toml.example doctor` | 通过；退出码 0，`ok=true`，db / temp / key 三项检查通过；证明配置样例可解析通过 |
+| `XXT_HOME=<临时目录> xxt --config deploy/xxt.toml.example key create --label docs-test --scope read,act` | 通过；输出一次性明文 `xxt_<prefix>_<secret>` 与摘要；`key list` 输出 `xxt.key-list/v1` 且不含明文与哈希 |
+| `XXT_HOME=<临时目录> xxt --config <临时配置, listen=127.0.0.1:0> serve` | 通过；输出 `xxt.serve/v1` 就绪对象；`GET /healthz` 200、`GET /readyz` 200、`GET /metrics` 200 Prometheus 文本；随后停止进程 |
+| `XXT_HOME=<临时目录> xxt course list`（未给 `--profile`） | 返回 `ProfileRequired`、退出码 2，符合设计 |
+| `xxt key list --config deploy/xxt.toml.example --data-dir <临时目录>` | 通过；验证全局选项在子命令后可用 |
+| `cargo metadata --locked --no-deps --format-version 1` | 通过；`Cargo.lock` 与 `Cargo.toml` 一致（Dockerfile 的 `--locked` 前提） |
+| `cargo check --quiet --bin xxt` | 通过 |
+
+测试目标与通过数（计数来源：本轮 `cargo test --workspace --no-fail-fast` 输出逐行 `test result:`，按目标汇总）：
+
+| 测试目标 | 通过数 | 测试目标 | 通过数 |
 |---|---|---|---|
-| B1 homework questions | `pi-subagents/b1-homework-questions-5ce1880-8899-s0-t0` | `8e4b1319f` | 已实现并加固；初审无 P0/P1；可进整合 |
-| B2 homework files | `pi-subagents/b2-homework-files-ba826ab-338d-s0-t0` | `39d31dc9a` | 已实现、加固并收口；可进整合；CLI 接线仍缺 |
-| B4 artifact upload | `pi-subagents/b4-artifact-upload-7c56477-42ce-s0-t0` | `094ec4743` | 主体完成；最后提交是 WIP，文件名/objectid 边界代码已写但测试文档未补 |
-| B6 captcha handoff | `pi-subagents/b6-captcha-handoff-c3bfe62-2e21-s0-t0` | `bf91c9934` | 已实现、加固并收口；可进整合 |
+| `xxt` 单元测试（lib） | 144 | `media_report` | 3 |
+| `xxt` main 单元测试 | 0 | `parse_fixtures` | 28 |
+| `agent_runner` | 24 | `serve_http` | 17 |
+| `answer_pack` | 9 | `study_pack` | 22 |
+| `cli_surface` | 22 | `throttle` | 3 |
+| `control_pack` | 23 | `transport_policy` | 8 |
+| `enc_vector` | 4 | `v2_packs` | 20 |
+| `kernel_commands` | 3 | `write_form` | 14 |
+| `kernel_runs` | 10 | `xxt-core` 单元测试 | 0 |
+| `kernel_store` | 11 | `v2_question_contract` | 21 |
+| `library_pack` | 21 | doc-tests（2 个目标） | 0 |
 
-四个 worktree 在收尾时均为 clean，没有未提交文件。
+## 未验证项与已知残留
 
-## 已验证事实
+- 没有真实学习通账号端到端验证：真实外网读、写提交、验证码验证、风控退避与真 DFS 文件下载均未跑过。
+- 真实听力页 fixture 缺失；`[study] listening_auto` 默认 `false`，自动认领未验收。
+- 登录二次校验协议未取证：`purpose=login` challenge 校验返回 `Unsupported`。
+- `document` / `reading` 任务点缺少已取证进度端点，停在 `waiting(manual)`；未知任务类型 fail closed。
+- M1 刷课上报：`isdrag` 最终取值未定（`isdrag=3` 未翻 `isPassed`），`multimedia/log` 全部必需参数未逐项实证；见 [m1-spike.md](m1-spike.md)。
+- Pi / Codex 真机端到端未验证；只用假 driver 验证了探测、参数、超时、进程树清理与答案校验。
+- `xxt serve` 不内置 TLS：非回环监听需反代或显式 `--allow-insecure`。
+- 跨进程 CAS 配额、Gate 并发与令牌桶压测未做（只有单进程与单库测试）。
+- `deploy/Dockerfile` 未在本机实际执行 `docker build`（当前宿主为 Windows 开发环境）；Docker 运行阶段未做容器内端到端验证。
+- `deploy/xxt.service` 未在 Linux systemd 实机执行 `systemd-analyze verify` 或启动验证。
 
-- B1：五步链路、每请求 acquire、per-question recovery、stdout 单对象 + stderr warning + exit 7 均有测试；HEAD `8e4b1319f` 的报告记录 workspace/fmt/clippy 全绿。
-- B2：staging→bytes→materialize→verify、Auth/Captcha 整批 fatal、202/429 单次重试、失败路径 cookie 持久化都有测试；HEAD `39d31dc9a` 的报告记录测试通过。
-- B4：8MiB 流式上传、200MiB 边界、multipart、objectid、HTML 嵌入、Binary 闸门、单发语义有测试；HEAD `5cc2c67` 时 workspace 281 条测试通过。WIP commit `094ec4743` 只完成新增边界代码和既有回归，新增边界测试未写。
-- B6：验证码图片/回答、control_kv 原子 take、profile 键空间、enc 落库、verify/code 归 Write、reason 刷新都有测试；HEAD `bf91c9934` 的报告记录 workspace 295 条测试通过。
+## 下一次接手
 
-## 下一次接手必须先做
-
-1. 合并 Wave3 四路分支。预期冲突点：`src/app/mod.rs`、`src/cli/mod.rs`、`src/main.rs`、`src/cli/exit.rs`、`src/store/mod.rs`、`Cargo.lock`。
-2. 合并后统一收口 Store 访问器：B1 里临时用 raw rusqlite 读 profiles 的缝要替换成统一 Store API；B2/B6 的 `profile_id` 实现只保留一份。
-3. 把 B2 的 app 层接进 `homework files` CLI，并复用 B1 的 `PartialOutput` 出口。
-4. 补完 B4 WIP：文件名/objectid 边界测试、Replay `send_stream` 测试、内存测试注释、ticket/architecture 文档同步。
-5. 合并后跑 `cargo fmt --all`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`。
-6. 然后才进入 B5 homework submit 与 B7 study lifecycle。
-
-## 明确未做
-
-- 没有对真实学习通账号做端到端验证。
-- 没有实现 B5 提交链路。
-- 没有实现 B7 刷课生命周期。
-- 没有实现 canonical command migration、contract hardening、E2E integration 三张 C 票。
-- 没有合并 Wave3 到 main；push 时保留分支边界是为了不丢失并行 worktree 的实现与审查上下文。
+1. 在 Linux 主机验证 `deploy/xxt.service`（`systemd-analyze verify`、启动、SIGTERM 停机）与 `docker build -f deploy/Dockerfile .`。
+2. 按 [m1-spike.md](m1-spike.md) 的未答项在真账号上收口 `isdrag` / `multimedia/log`、真实听力 fixture 与真 DFS 文件下载；收口前保持 `listening_auto=false`。
+3. 用真实账号补一次端到端冒烟（读、`--dry-run`、低风险写提交与回查），把证据回填本文。

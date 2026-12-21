@@ -73,12 +73,15 @@ pub fn temp_clean(ctx: &mut Context, args: TempCleanArgs) -> Result<CommandResul
     let older_than_secs = parse_older_than(args.older_than.as_deref())?;
     let now = ctx.now();
     let temp = ctx.temp.clone();
+    // 带 profile 的调用（HTTP 等）只清理该 profile 自己的 scope：其他 profile 与 `_login`
+    // 的 assets / staging / agent 目录整体加入保护集，行为与保护集规则保持不变。
+    let profile_scope = ctx.profile_id();
     let report = if args.dry_run {
-        run_clean(&temp, ctx, now, older_than_secs, true)?
+        run_clean(&temp, ctx, now, older_than_secs, true, profile_scope)?
     } else {
         // 先按当前保护集预扫一遍，再重建保护集后真正删除：缩小检查与删除之间的 TOCTOU 窗口。
-        let _preview = run_clean(&temp, ctx, now, older_than_secs, true)?;
-        run_clean(&temp, ctx, now, older_than_secs, false)?
+        let _preview = run_clean(&temp, ctx, now, older_than_secs, true, profile_scope)?;
+        run_clean(&temp, ctx, now, older_than_secs, false, profile_scope)?
     };
     let data = TempCleanData {
         files: report.files,
@@ -139,9 +142,10 @@ fn run_clean(
     now: i64,
     older_than_secs: i64,
     dry_run: bool,
+    profile_scope: Option<i64>,
 ) -> Result<CleanCounts, KernelError> {
     let protection = collect_protection(ctx, now)?;
-    let protect = build_protect_paths(temp, &protection);
+    let protect = build_protect_paths(temp, &protection, profile_scope);
     let mut report = temp
         .clean(now, older_than_secs, &protect, dry_run)
         .map_err(map_temp_error)?;
@@ -237,12 +241,36 @@ fn collect_protection(ctx: &mut Context, now: i64) -> Result<Protection, KernelE
 }
 
 /// 把保护集展开成 TempRoot 内的真实路径：受保护 blob（按已存在的 `<sha>.<ext>` 文件）与工作区。
-fn build_protect_paths(temp: &TempRoot, protection: &Protection) -> Vec<PathBuf> {
+fn build_protect_paths(
+    temp: &TempRoot,
+    protection: &Protection,
+    profile_scope: Option<i64>,
+) -> Vec<PathBuf> {
     let root = temp.root();
     let assets_root = root.join("assets");
     let mut paths: Vec<PathBuf> =
         Vec::with_capacity(protection.workspaces.len() + protection.whole_scopes.len());
     paths.extend(protection.workspaces.iter().cloned());
+
+    if let Some(profile_id) = profile_scope {
+        let own = profile_id.to_string();
+        // profile 作用域清理：把其他 profile / `_login` 的整个目录子树加入保护集。
+        for area in ["assets", "staging", "agent"] {
+            let top = root.join(area);
+            let Ok(entries) = std::fs::read_dir(&top) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_str() != Some(own.as_str()) {
+                    let path = entry.path();
+                    if path.starts_with(root) {
+                        paths.push(path);
+                    }
+                }
+            }
+        }
+    }
 
     for scope in &protection.whole_scopes {
         if is_scope_key(scope) {

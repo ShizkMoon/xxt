@@ -284,7 +284,7 @@ pub enum Verdict {
     /// 被 9010 拦住且重试阶梯用尽：把端点交给人过验证码。
     Captcha { endpoint: String },
     /// 端点级退避未到期。`classify` 不产出它：一条响应给不出到期时刻，`until` 由
-    /// run 层的闸门填（`src/run/gate.rs` 的 `AccountGate::acquire`）。
+    /// 内核闸门（`kernel::gate`）填。
     Risk {
         endpoint: String,
         until: Option<i64>,

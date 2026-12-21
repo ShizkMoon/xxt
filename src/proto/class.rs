@@ -4,7 +4,7 @@
 //! 退避只写在 `endpoint:<id>` 行上（D47）。这一层不落盘、不睡眠、不认识时钟，
 //! 只回答两件事：这个端点是哪一类；它的行键拼什么。
 //!
-//! 六个类别名就是 `rate_state.class` 的取值，`BUDGETS` 在 `src/run/gate.rs` 里按
+//! 六个类别名就是 `rate_state.class` 的取值，内核闸门的 `DEFAULT_BUDGETS` 按
 //! `RateClass` 的判别值索引，所以判别值改了等于改表。
 
 /// 六类请求。判别值是 `BUDGETS` 的下标，不要重排。

@@ -5,7 +5,7 @@
 //! `waiting(answer)`（同步 `study.start --input` 由调用方追加提交）。
 //!
 //! 所有出网都经 `Platform`（Gate Permit 在 `GateTransport` 里取）；单跳间隔可注入
-//! [`Sleeper`]，生产默认 30–90 s 抖动（`pacing::SECONDS_MIN..SECONDS_MAX`）。
+//! [`Sleeper`]，生产默认 30–90 s 抖动。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,6 +38,17 @@ use super::tx;
 
 /// 风控/限流没有给出 `until` 时的回退等待秒数。
 const RISK_WAIT_FALLBACK_SECS: i64 = 60;
+
+/// 相邻两跳默认等待区间（秒）。
+const HOP_WAIT_MIN_SECS: u64 = 30;
+const HOP_WAIT_MAX_SECS: u64 = 90;
+
+/// 把 [0,1] 采样映射到默认等待区间；随机源留在调用方。
+fn hop_wait(unit_sample: f64) -> Duration {
+    let unit = unit_sample.clamp(0.0, 1.0);
+    let secs = HOP_WAIT_MIN_SECS as f64 + unit * (HOP_WAIT_MAX_SECS - HOP_WAIT_MIN_SECS) as f64;
+    Duration::from_secs_f64(secs)
+}
 
 /// 跳间隔等待缝：生产用 tokio sleep，测试注入记录型实现。
 pub trait Sleeper: Send + Sync {
@@ -479,7 +490,7 @@ async fn advance_media(
         }
         persist_state(ctx, run_id, owner, state)?;
         let wait_secs = options.hop_secs.unwrap_or_else(|| {
-            crate::engine::hop_wait(rand::random::<f64>())
+            hop_wait(rand::random::<f64>())
                 .as_secs()
                 .min(u64::from(u32::MAX)) as u32
         });

@@ -1,5 +1,7 @@
 # xxt 设计决策记录（定稿）
 
+> **历史文档，已被 [ai-core-architecture-proposal.md](ai-core-architecture-proposal.md)（v2 设计契约）、[architecture.md](architecture.md)（v2 实现架构）与 [implementation-status.md](implementation-status.md)（当前实现状态）取代。** 以下为 R3（2026-12-08）原文，保留作决策追溯，不再代表现行设计。
+
 - 日期：2026-12-08（修订 R3：Agent-first 重写）。状态：设计定稿，编号到 D67。实现期允许追加条目（顺延编号），修订已有条目须写明理由。
 - R3 的读法：D0 到 D41 中未被标注的条目继续有效；D42 到 D46、D49 到 D51 已 superseded，D47、D48 部分修订，均由 D52 到 D67 承接。被废止的条目原文保留，只加状态行，便于追溯当年为什么那样选。
 - 输入：草案 v1（docs/input/REDESIGN-v1.md，只读，下称「草案」）；scout 全量勘察（路径见草案 §12，下称「scout」）；参考实现整仓只读（C:\Repos\xuexitong-submit 与 site-packages 的 xuexitong_mcp）。

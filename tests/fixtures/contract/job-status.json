@@ -1,1 +1,0 @@
-{"schema_version":"xxt.job-status/v1","event":null,"jobid":null,"play_time":null,"duration":null,"is_passed":null,"daemon":{"alive":true,"pid":4242,"window":"2h"},"jobs":[{"jobid":"3394078","kind":"video","state":"paused","paused_reason":"manual","checkpoint_secs":412,"attempts":2,"course_id":"23456789"}]}

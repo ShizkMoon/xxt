@@ -36,6 +36,7 @@ const CHALLENGE_SCOPE_PREFIX: &str = "homework.submit";
 const MAX_IN_CALL_ROUNDS: usize = 2;
 
 /// 提交入口：先校验，再在事务里登记写意图，最后只发一次 POST。
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn commit(
     ctx: &mut Context,
     platform: &Platform,
@@ -104,6 +105,7 @@ pub(super) async fn commit(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_first_attempt(
     ctx: &mut Context,
     platform: &Platform,
@@ -664,6 +666,7 @@ fn intent_view(state: WriteIntentState) -> WriteIntentStateView {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_challenge(
     ctx: &mut Context,
     platform: &Platform,
@@ -686,24 +689,24 @@ async fn handle_challenge(
     });
     for _round in 0..MAX_IN_CALL_ROUNDS {
         let now = ctx.now();
-        let challenge =
-            match create_work_challenge(ctx, profile_id, &run.id, &current, &course, now) {
-                Ok(challenge) => challenge,
-                Err(err) => {
-                    let _ = finalize_handoff(
-                        ctx,
-                        profile_id,
-                        &run.id,
-                        &owner,
-                        &current,
-                        None,
-                        course_keyword,
-                        vec![format!("创建挑战失败：{}", err.code().as_str())],
-                        now,
-                    );
-                    return Err(err);
-                }
-            };
+        let challenge = match create_work_challenge(ctx, profile_id, &run.id, &current, course, now)
+        {
+            Ok(challenge) => challenge,
+            Err(err) => {
+                let _ = finalize_handoff(
+                    ctx,
+                    profile_id,
+                    &run.id,
+                    &owner,
+                    &current,
+                    None,
+                    course_keyword,
+                    vec![format!("创建挑战失败：{}", err.code().as_str())],
+                    now,
+                );
+                return Err(err);
+            }
+        };
         let claimed = {
             let services = ctx.require_services()?;
             let mut challenges = Challenges::new(&mut ctx.store, &services.secrets);
@@ -1087,6 +1090,7 @@ fn rerun_next(course_keyword: &str, index: u32) -> NextStep {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_handoff(
     ctx: &mut Context,
     profile_id: i64,
@@ -1166,6 +1170,7 @@ fn finalize_handoff(
 }
 
 /// 对已存在的写意图做只读处理：confirmed 直接返回原结果；其它状态不发写请求。
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn reconcile_existing_intent(
     ctx: &mut Context,
     platform: &Platform,

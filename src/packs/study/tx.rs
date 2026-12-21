@@ -34,6 +34,7 @@ pub(crate) fn reason_to_store(reason: PauseKind) -> WaitingReason {
 
 /// `running -> waiting`：在单个 `BEGIN IMMEDIATE` 事务里更新 run（可选 result）、清租约、
 /// 追加 `run.waiting` 与额外事件。调用方必须持有有效租约。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn wait_run(
     store: &mut Store,
     notify: &NotifyConfig,

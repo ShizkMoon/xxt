@@ -158,6 +158,7 @@ impl Env {
             .unwrap()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_challenge(
         &self,
         profile_id: Option<i64>,

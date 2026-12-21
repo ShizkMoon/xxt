@@ -2,7 +2,7 @@
 //!
 //! 错误码与映射表在 `xxt_core::contract::v2::error`（设计 §4.2：`xxt-core` 拥有错误与
 //! 退出码映射）；这里只把一次失败的现场信息（message / next / details）收成 `KernelError`。
-//! 退出码沿用旧表的 12 个非零码，与 `src/cli/exit.rs` 的一致性由本模块测试守卫。
+//! 退出码沿用冻结的旧表 12 个非零码，一致性由本模块测试守卫。
 //! `message` 与 `details` 不得放密码、令牌、cookie、密钥等敏感材料。
 
 use std::fmt;
@@ -51,7 +51,7 @@ impl KernelError {
         self.code.category()
     }
 
-    /// CLI 退出码：12 个非零码之一（与 `src/cli/exit.rs` 的旧表一致）。
+    /// CLI 退出码：12 个非零码之一（沿用冻结的旧表）。
     pub fn exit_code(&self) -> u8 {
         exit_code(self.category())
     }
@@ -146,22 +146,35 @@ impl std::error::Error for KernelError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::exit::ExitCode;
     use xxt_core::contract::ErrorType;
 
     #[test]
-    fn exit_code_table_matches_legacy_cli_mapping() {
-        for category in ErrorType::ALL {
-            let legacy = ExitCode::from(category).code();
+    fn exit_code_table_matches_frozen_legacy_mapping() {
+        let frozen = [
+            (ErrorType::Ok, 0u8),
+            (ErrorType::Transport, 1),
+            (ErrorType::Usage, 2),
+            (ErrorType::InputInvalid, 2),
+            (ErrorType::Auth, 3),
+            (ErrorType::ParseDrift, 4),
+            (ErrorType::WriteUncertain, 5),
+            (ErrorType::AmbiguousTarget, 6),
+            (ErrorType::PartialResult, 7),
+            (ErrorType::Captcha, 8),
+            (ErrorType::WaitingExternalAnswer, 9),
+            (ErrorType::RiskControl, 10),
+            (ErrorType::Interrupted, 130),
+        ];
+        assert_eq!(frozen.len(), ErrorType::ALL.len());
+        for (category, code) in frozen {
             assert_eq!(
                 exit_code(category),
-                legacy,
-                "{category:?} 的退出码必须与 src/cli/exit.rs 一致"
+                code,
+                "{category:?} 的退出码必须保持冻结的旧表"
             );
-            assert_eq!(
-                exit_code(category),
-                ExitCode::from(category).code(),
-                "反向映射同样一致"
+            assert!(
+                ErrorType::ALL.contains(&category),
+                "{category:?} 不在 ErrorType::ALL 中"
             );
         }
         assert_eq!(exit_code(ErrorType::Ok), 0);

@@ -127,7 +127,7 @@ pub fn commands() -> Vec<Box<dyn Command>> {
                 id: "homework.files",
                 cli: &["homework", "files"],
                 summary: "物化题目引用资产到 CAS（xxt.asset-manifest/v1 或 xxt.job-status/v1）",
-                scope: Scope::Act,
+                scope: Scope::Read,
                 requires_profile: true,
                 effect: Effect::Materialize,
                 idempotent: true,

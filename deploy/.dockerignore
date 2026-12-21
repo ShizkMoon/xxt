@@ -1,0 +1,12 @@
+.git
+.github
+target
+out
+docs
+tests
+deploy
+*.log
+*.md
+!README.md
+.cargo
+rust-toolchain.toml

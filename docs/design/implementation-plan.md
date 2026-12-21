@@ -1,5 +1,7 @@
 # xxt Agent-first 实施计划
 
+> **历史文档，已被 [ai-core-architecture-proposal.md](ai-core-architecture-proposal.md)（v2 设计契约）、[architecture.md](architecture.md)（v2 实现架构）与 [implementation-status.md](implementation-status.md)（当前实现状态）取代。** 以下为 R3（2026-12-09）实施计划原文，其中的 `schemas/`、`src/contract`、`src/app` 等路径属于当时的 R3 设计，保留作追溯，不再代表现行实现。
+
 - 日期：2026-12-09。状态：可执行，票已开。
 - 上游：`docs/design/architecture.md`（架构正本）、`docs/design/roadmap-prd.md`（里程碑与验收）、`docs/design/decisions.md`（D0..D67 权威）。
 - 票在 `docs/design/tickets/agent-first-v1/`，一票一文件，编号即依赖序。本文件只回答四件事：先做哪个、谁写哪些文件、怎么验、验不过退到哪。

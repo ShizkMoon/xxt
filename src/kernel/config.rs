@@ -1,7 +1,6 @@
 //! v2 内核配置：`config.toml` 加载、校验、默认值与数据目录 / 配置文件路径解析（设计 §5.5、§5.8）。
 //!
-//! 配置是 profile 无关的（`server` / `limits` / `solver` / `notify` / `study` / `agent`），
-//! 与旧 `src/config.rs`（`config.json` + 默认手机号）并存、互不依赖。
+//! 配置是 profile 无关的（`server` / `limits` / `solver` / `notify` / `study` / `agent`）。
 //!
 //! 规则：
 //! - 未知字段与越界值在加载时显式报错（`#[serde(deny_unknown_fields)]` + [`Config::validate`]），

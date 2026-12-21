@@ -10,7 +10,62 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::ErrorVersion;
-use crate::contract::error::ErrorType;
+
+/// 旧表的十三个错误类别（architecture.md §11）：退出码经 [`exit_code`] 映射。
+/// `Ok` 不是错误，列在这里是为了与旧表逐行对应。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ErrorType {
+    Ok,
+    Transport,
+    Usage,
+    InputInvalid,
+    Auth,
+    ParseDrift,
+    WriteUncertain,
+    AmbiguousTarget,
+    PartialResult,
+    Captcha,
+    WaitingExternalAnswer,
+    RiskControl,
+    Interrupted,
+}
+
+impl ErrorType {
+    pub const ALL: [ErrorType; 13] = [
+        ErrorType::Ok,
+        ErrorType::Transport,
+        ErrorType::Usage,
+        ErrorType::InputInvalid,
+        ErrorType::Auth,
+        ErrorType::ParseDrift,
+        ErrorType::WriteUncertain,
+        ErrorType::AmbiguousTarget,
+        ErrorType::PartialResult,
+        ErrorType::Captcha,
+        ErrorType::WaitingExternalAnswer,
+        ErrorType::RiskControl,
+        ErrorType::Interrupted,
+    ];
+
+    /// 与 serde 的线上名字同值，给人读消息用；serde 那份是权威，这里只省一次 `json!`。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ErrorType::Ok => "Ok",
+            ErrorType::Transport => "Transport",
+            ErrorType::Usage => "Usage",
+            ErrorType::InputInvalid => "InputInvalid",
+            ErrorType::Auth => "Auth",
+            ErrorType::ParseDrift => "ParseDrift",
+            ErrorType::WriteUncertain => "WriteUncertain",
+            ErrorType::AmbiguousTarget => "AmbiguousTarget",
+            ErrorType::PartialResult => "PartialResult",
+            ErrorType::Captcha => "Captcha",
+            ErrorType::WaitingExternalAnswer => "WaitingExternalAnswer",
+            ErrorType::RiskControl => "RiskControl",
+            ErrorType::Interrupted => "Interrupted",
+        }
+    }
+}
 
 /// 稳定错误码。序列化为 PascalCase 字符串（如 `"UnknownCommand"`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -79,7 +134,7 @@ pub enum ErrorCode {
     BlobCorrupt,
 }
 
-/// 旧表的全部非零退出码（architecture.md §11，`src/cli/exit.rs`）：类别到退出码只有这一张表。
+/// 旧表的全部非零退出码（architecture.md §11）：类别到退出码只有这一张表。
 pub const fn exit_code(category: ErrorType) -> u8 {
     match category {
         ErrorType::Ok => 0,

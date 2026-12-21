@@ -265,7 +265,7 @@ fn multiple_packs_merge_in_stable_manifest_order() {
         noop_command(noop_meta("pack.beta", &["pack", "beta"])),
     ];
 
-    let registry = Registry::builtin_with(pack_a.into_iter().chain(pack_b.into_iter())).unwrap();
+    let registry = Registry::builtin_with(pack_a.into_iter().chain(pack_b)).unwrap();
     let manifest = registry.manifest();
     let ids: Vec<&str> = manifest
         .commands

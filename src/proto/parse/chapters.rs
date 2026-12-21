@@ -17,7 +17,7 @@ use crate::proto::model::{ChapterNode, ChapterTree, Progress};
 
 /// 从章节目录页提取全部 `knowledgeid`，按页面顺序去重。
 ///
-/// 与探针同一口径（`src/app/probe.rs`）：只认 `onclick="toOld('...','<knowledgeid>','...',...)"`
+/// 与探针同一口径：只认 `onclick="toOld('...','<knowledgeid>','...',...)"`
 /// 里第二个引号串，纯数字才收。
 /// 这是媒体任务链的入口：`knowledge/cards` 需要 `knowledgeid`。
 pub fn parse_knowledge_ids(html: &str) -> Vec<String> {

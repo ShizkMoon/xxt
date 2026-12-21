@@ -87,8 +87,23 @@ pub async fn run_worker_with(
     run_id: &str,
     options: WorkerOptions,
 ) -> Result<JobStatus, KernelError> {
+    let owner = format!("worker:{}", random_token_hex());
+    run_worker_with_owner(ctx, run_id, &owner, options).await
+}
+
+/// 同 [`run_worker_with`]，但由调用方提供租约 owner：serve supervisor 在停机取消任务时
+/// 用同一 owner 释放租约，使 run 可被下次启动接管。owner 必须非空。
+pub async fn run_worker_with_owner(
+    ctx: &mut Context,
+    run_id: &str,
+    owner: &str,
+    options: WorkerOptions,
+) -> Result<JobStatus, KernelError> {
     if run_id.trim().is_empty() {
         return Err(KernelError::invalid_args("run 不能为空"));
+    }
+    if owner.trim().is_empty() {
+        return Err(KernelError::invalid_args("owner 不能为空"));
     }
     let run = ctx
         .store
@@ -97,7 +112,7 @@ pub async fn run_worker_with(
         .ok_or_else(|| KernelError::new(ErrorCode::NotFound, format!("找不到 run：{run_id}")))?;
     let profile_id = run.profile_id;
     let now = ctx.now();
-    let owner = format!("worker:{}", random_token_hex());
+    let owner = owner.to_string();
 
     match run.state {
         StoreRunState::Done

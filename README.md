@@ -1,66 +1,157 @@
 # xxt
 
-学习通协议适配层。把课程、作业、考试、章节任务点这些页面变成稳定的命令与 JSON，交给外部 Agent 处理，再把答案与附件送回平台。Rust 实现，单个二进制，CLI 加 `--json` 就是它的全部接口。
+学习通适配层与 Agent 原生单二进制：`xxt` 是唯一平台出口，负责会话、协议、文件物化、节奏风控、挑战、状态、证据与送达；看题、听音频、理解与出答案交给外部 Agent。
 
-状态：M0、M1、M2 已实施，M3 起待做（作业 Agent 契约与写侧）。进展与验收记录见 docs/design/roadmap-prd.md 与 docs/design/acceptance/。
+- 2 个 package：纯库 `xxt-core` + 运行时 `xxt`；1 个 bin `xxt`。
+- 两种运行模式：本机一次性 CLI；`xxt serve` 常驻 HTTP 服务（Bearer key + 作用域 + 限流）。
+- 26 条 Agent 命令 + 隐藏 `__worker`；本机管理面 `serve` / `key` / `notify` / `agent run` 不进远程 manifest。
+- 本地 / 远程解题 runner：`xxt agent run` 认领 `study claim`，驱动 Pi / Codex / command，答案只经内存提交，不落库。
+- stdout 只有 JSON（`events wait` 为单页 JSON，HTTP `stream=1` 为 NDJSON）；诊断、进度与警告走 stderr。
+- 不内置模型、转写、OCR 或答题；不存密码、答案、验证码答案；只存加密 cookie。
 
-xxt 不做的事：不内置模型 API，不做语音转写与 OCR，不做 TUI，不调用外部 Agent，不接管任何答题逻辑。它只负责协议、解析、文件物化、答案校验与写入回查。
+## 核心能力
 
-## 用法
+| 面 | 内容 |
+|---|---|
+| 看 | 课程、资料、章节任务点、作业、question-set；稳定 id 与分页游标 |
+| 取 | 资产物化为 `path` + `sha256` + `bytes` + `mime` + `role`；CAS 单文件 200 MiB、每 profile 2 GiB |
+| 做 | 作业两段式提交（`--dry-run` / `--yes`）；study 五类任务点推进到服务端 `isPassed`；`--detach` 可暂停恢复 |
+| 过 | 统一 challenge 生命周期 + Solver 链（`agent` / `http:<name>` / `command:<name>`）；Gate 六类预算与退避 |
+| 报 | `events` 日志 + 事务 outbox + Webhook（HMAC-SHA256、指数退避、死信）；`events wait` 长轮询 |
+| 接 | HTTP `/v1`：manifest / schema / commands / events / runs / blobs；健康与 Prometheus 指标 |
+
+## 构建与安装
+
+需要 Rust 1.88+（`Cargo.toml` 的 `rust-version`）与 C 编译器（bundled SQLite、rustls/ring）。
 
 ```bash
-# 登录与读
-xxt login --phone 13800000000 --password-stdin
-xxt course list --json
-xxt homework list 高数 --json
-xxt schedule week --json
-
-# 作业：出题、出文件、交答案（M3）
-xxt homework questions 高数 3 --json > question-set.json
-xxt homework files 高数 3 --json > asset-manifest.json
-xxt homework submit 高数 3 --input answers.json --dry-run --json
-xxt homework submit 高数 3 --input answers.json --yes --json
-
-# 考试：同一套形状（M7）
-xxt exam questions 高数 1 --json
-xxt exam submit 高数 1 --input answers.json --dry-run --json
-
-# study：把章节任务点跑完（视频、音频、文档、阅读、测验），缺答案就停下等补
-xxt study start 高数 --json
-xxt study status --json
-xxt study pending --json
-xxt study answer 3394078 --input answers.json --json
-
-# 验证码与临时文件
-xxt captcha image --json
-xxt captcha answer --input captcha-answer.json --json
-xxt temp clean --older-than 7d --json
+cargo build --release --locked --bin xxt
 ```
 
-`study` 指完成章节任务点的自动化任务，不表示模型学习。`homework files` 给出的本地文件来自平台侧题目资料（题干图片、选项图片、音频、视频、附件），schema 里仍叫 asset，因为它描述的是题目资产而不是 xxt 的产物。
+生成的二进制在 `target/release/xxt`，可直接安装或按 [deploy/README.md](deploy/README.md) 部署为 systemd 服务或容器。仓库 `rust-toolchain.toml` 固定的是 Windows 开发宿主工具链；Linux 主机用 rustup 构建时加 `RUSTUP_TOOLCHAIN=stable`，或直接用 `deploy/Dockerfile`。
 
-三条约定：
+## 本机用法
 
-- `--json` 时 stdout 只有一个 JSON 对象，对应 `schemas/` 下十一份 schema 之一；诊断、进度、警告全在 stderr。
-- 输出形状由 `schemas/` 定义，字段只增不改。未知字段、未知版本、相对路径、重复 qid 一律拒收，退出码 2。
-- 带答案的写入永远两段式：`--dry-run` 出预览，`--yes` 才上传与提交，提交后回读页面确认结果。
+最小路径：登录 → 选 profile → 读 → 提交。`--profile` 在本机接受数字 id、`profiles.name` 或手机号；除 `login`、`doctor`、`manifest`、`schema`、`captcha`、`temp clean` 外都需要它。
 
-退出码：0 成功、1 传输或内部错误、2 用法与校验失败、3 未登录、4 解析漂移、5 写结果不确定、6 目标歧义、7 部分结果、8 平台挑战（验证码）、9 等外部答案、10 风控退避、130 中断。权威表见 docs/design/architecture.md §11。
+```bash
+# 登录：TTY 隐藏输入密码；非 TTY 从 stdin 第一行读。密码不落盘，只存加密 cookie。
+xxt login --phone 13800000000
 
-临时文件全在系统 Temp 的 `xxt/` 下，asset 按 sha256 内容寻址，CWD 零写入；验证码图片也在那里，命令结束不删，Agent 要读它；`xxt temp clean --older-than 7d --json` 清理过期文件。
+# 账号与课程
+xxt account status --profile 13800000000
+xxt course list --profile 13800000000
+xxt course show <course> --profile 13800000000
+xxt course materials <course> --profile 13800000000
+xxt course download <course> --material <id> --profile 13800000000
 
-## 设计哲学
+# 作业：列表、详情、题目、资产、两段式提交
+xxt homework list <course> --profile 13800000000
+xxt homework show <course> 1 --profile 13800000000
+xxt homework questions <course> 1 --profile 13800000000 > questions.json
+xxt homework files <course> 1 --profile 13800000000
+xxt homework submit <course> 1 --input answers.json --dry-run --profile 13800000000
+xxt homework submit <course> 1 --input answers.json --yes --profile 13800000000
 
-极简、优雅、全方位超越现有同类项目。每加一层抽象、一个依赖、一条配置，都要能回答「删掉它会损失什么」；回答不了就删。
+# 刷课：不带 --detach 同步推进到 waiting / done / failed；--detach 拉起隐藏 __worker
+xxt study start <course> --profile 13800000000
+xxt study start <course> --detach --profile 13800000000
+xxt study pending --profile 13800000000
+xxt study files <run> --profile 13800000000
+xxt study claim --run <run> --lease 600 --profile 13800000000
+xxt study answer <run> --input answers.json --profile 13800000000
+xxt study pause --reason manual --profile 13800000000
+
+# 状态、续跑、事件与验证码
+xxt run status <run> --profile 13800000000
+xxt run resume <run> --profile 13800000000
+xxt events wait --run <run> --after <cursor> --timeout 30 --profile 13800000000
+xxt captcha pending --profile 13800000000
+xxt captcha answer <challenge> --input challenge-answer.json --profile 13800000000
+
+# 临时目录
+xxt temp clean --dry-run
+xxt temp clean --older-than 7d
+```
+
+`homework submit` 的 `--dry-run` 与 `--yes` 互斥；只预览用前者，确认提交用后者。`study answer` 不接受 `--detach`，当场提交并回查；含音频的 quiz 在 `[study] listening_auto = false` 时不发放自动 claim，人工仍可提交。
+
+## 远程部署调用
+
+服务端按 [deploy/README.md](deploy/README.md) 部署，由反代终止 TLS。key 明文只在 `xxt key create` 输出一次，保存在权限 `0600` 的文件里或环境变量 `XXT_API_KEY`。
+
+```bash
+# 远程调用：--server + --key-file（或 XXT_API_KEY）
+xxt --server https://xxt.example.invalid --key-file ~/.config/xxt/api.key manifest
+xxt --server https://xxt.example.invalid --key-file ~/.config/xxt/api.key \
+  --profile <profile id 或名称> course list
+xxt --server https://xxt.example.invalid --key-file ~/.config/xxt/api.key \
+  --profile <profile id 或名称> homework files <course> 1
+
+# 或环境变量
+export XXT_API_KEY='xxt_<prefix>_<secret>'
+xxt --server https://xxt.example.invalid --profile <profile id 或名称> course list
+```
+
+- `--key-file` 必须与 `--server` 同时使用；远程 `--profile` / HTTP 头 `X-XXT-Profile` 只接受数字 id 或 profile 名称。
+- 绑定 profile 的 key 固定该 profile，可省略 `--profile`；未绑定 key 必须显式给出。
+- 非回环 HTTP 需要 `--allow-insecure`；生产只用 HTTPS。
+- `xxt.asset-manifest/v1` 里的 blob 自动下载到调用端本机 TempRoot 并本地化 `path`；服务端路径不出现在响应中。
+- scope 精确匹配：只读客户端给 `read`；Agent 与写操作给 `read,act`。
+
+本机管理面：
+
+```bash
+xxt serve --config /etc/xxt/xxt.toml        # 默认监听 127.0.0.1:7777
+xxt serve --metrics off                     # 关闭 /metrics，返回 404
+xxt key create --label agent --scope read,act --profile <profile id 或名称>
+xxt key list
+xxt key revoke <key id>
+xxt notify test
+xxt notify test ops
+xxt agent run --driver pi --profile <profile> --once
+xxt agent run --driver command --driver-path /usr/local/bin/my-agent --once
+```
+
+`xxt agent run` 默认常驻循环，`--once` 只处理一轮；可加 `--server` + `--key-file` 走远程 HTTP。stdout 只输出 `xxt.agent-pass/v1` NDJSON，诊断走 stderr。`xxt serve` 启动后输出一行 `xxt.serve/v1` 就绪 JSON，收到 SIGINT / SIGTERM 优雅停机。
+
+## 配置与数据目录
+
+数据目录优先级：`--data-dir` > `XXT_HOME` > `[server].data_dir` > 平台默认（Unix `$XDG_DATA_HOME/xxt` 或 `~/.local/share/xxt`，Windows `%LOCALAPPDATA%\xxt`）。配置文件路径：`--config` 优先，否则 `<数据目录>/config.toml`；默认路径缺文件时用内置默认值，显式路径缺文件报错。
+
+数据目录只放 `xxt.db`、`master.key`、`config.toml`（可选）、`serve.lock`。`master.key` 首次使用自动生成（32 字节，`0600`），是 cookie 与登录 challenge 上下文的唯一加密层；备份时与 `xxt.db` 分开保管。
+
+临时文件固定写到系统临时目录下的 `xxt/`（Unix `/tmp/xxt` 或 `$TMPDIR/xxt`，Windows `%TEMP%\xxt`），不设应用级覆盖；资产按 sha256 内容寻址，Agent 工作区固定 24 小时 TTL，`temp clean` 按保护集清理。配置字段与取值范围见 [deploy/xxt.toml.example](deploy/xxt.toml.example)。
 
 ## 文档
 
-- docs/design/architecture.md：架构正本。Agent 契约、临时文件、asset、上传、study、验证码、退出码、命令面都在这里。
-- docs/design/roadmap-prd.md：M0 到 M8 的交付物、验收命令与未验证清单。
-- docs/design/decisions.md：D0 到 D67，含废止条目与废止理由。
-- docs/design/m1-spike.md：study 协议实测记录。
-- docs/input/REDESIGN-v1.md：输入稿，只读。
+- [docs/design/architecture.md](docs/design/architecture.md)：已实现架构（模块、存储、状态机、API、26 命令、未验证项）。
+- [docs/design/implementation-status.md](docs/design/implementation-status.md)：当前实现状态与验证证据。
+- [docs/design/ai-core-architecture-proposal.md](docs/design/ai-core-architecture-proposal.md)：v2 设计契约（方案）。
+- [docs/design/decisions.md](docs/design/decisions.md)：历史决策记录（R3，已被 v2 取代）。
+- [docs/design/roadmap-prd.md](docs/design/roadmap-prd.md)：历史 Roadmap PRD（R3，已被 v2 取代）。
+- [docs/design/m1-spike.md](docs/design/m1-spike.md)：M1 刷课协议实测记录（含未验证项）。
+- [docs/operations.md](docs/operations.md)：运维速查（表、备份、Webhook 死信、清理、轮换、故障排查）。
+- [deploy/README.md](deploy/README.md)：从零部署（systemd、Docker、反代 TLS、API key、备份升级）。
+- [deploy/xxt.toml.example](deploy/xxt.toml.example)：配置样例。
 
-## 边界
+## 测试
 
-不做签到（一切形态）。不做 HTTP 自动交卷。不做多租户与代刷。不内置答题模型，答案由外部 Agent 给出；平台侧的 AI 实践任务类型只做协议取证，没有证据就不实现。
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+```
+
+测试以页面 fixture、fake / replay transport 与脚本化 HTTP mock 为主，不访问真实外网学习通。
+
+## 已知边界（未验证）
+
+- 真实听力页 fixture 缺失：音频解析与下载链已实现，`[study] listening_auto` 默认 `false`，真听力页验收后才建议开启自动认领。
+- 登录二次校验协议未取证：`purpose=login` 的短信 / 图形校验 challenge 返回 `Unsupported`，不能自动续跑登录。
+- `document` / `reading` 任务点没有已取证的进度上报端点，worker 停在 `waiting(manual)`，不伪造完成。
+- M1 刷课上报：`isdrag` 最终取值与 `multimedia/log` 全部参数是否必需仍未完全验证（`isdrag=3` 未翻 `isPassed`，见 [docs/design/m1-spike.md](docs/design/m1-spike.md)）。
+- Pi / Codex driver 未在真机完成端到端认领→作答→提交；测试用假 driver 验证探测、超时、进程树清理与答案校验。
+- 没有对真实学习通账号做端到端验证；写侧提交与验证码验证同样只按 fixture / mock 验证。
+- `xxt serve` 不内置 TLS：非回环监听必须由本机反代终止 TLS，或在可信网络下显式 `--allow-insecure`。
+- 跨进程 CAS 配额（每 profile 2 GiB、单文件 200 MiB）与 Gate 并发未做多进程压测；配额与限流逻辑有单进程测试。
