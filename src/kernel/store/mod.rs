@@ -14,13 +14,13 @@ mod captchas;
 mod events;
 mod outbox;
 mod profiles;
-mod runs;
+pub(crate) mod runs;
 mod types;
 mod write_intents;
 
 use std::path::Path;
 
-use rusqlite::{Connection, ErrorCode};
+use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 
 pub use captchas::CAPTCHA_LEASE_SECS;
 pub use types::{
@@ -112,6 +112,22 @@ impl Store {
 
     pub(super) fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    /// 开启 `BEGIN IMMEDIATE` 写事务：用于状态机迁移 + 条件更新 + 同事务事件的组合。
+    pub(crate) fn begin_immediate(&self) -> Result<Transaction<'_>, StoreError> {
+        Ok(Transaction::new_unchecked(
+            &self.conn,
+            TransactionBehavior::Immediate,
+        )?)
+    }
+
+    /// 开启 `BEGIN DEFERRED` 只读事务：用于在同一快照里读 run 与该 profile 的事件游标。
+    pub(crate) fn begin_deferred(&self) -> Result<Transaction<'_>, StoreError> {
+        Ok(Transaction::new_unchecked(
+            &self.conn,
+            TransactionBehavior::Deferred,
+        )?)
     }
 
     /// 数据库健康检查：能读且 `user_version` 与当前支持版本一致（`account doctor` 用）。

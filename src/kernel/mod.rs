@@ -15,6 +15,7 @@ pub mod error;
 pub mod events;
 pub mod gate;
 pub mod registry;
+pub mod runs;
 pub mod secrets;
 pub mod services;
 pub mod solver;
