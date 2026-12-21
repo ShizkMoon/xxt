@@ -94,8 +94,12 @@ impl Dispatcher {
         &self.registry
     }
 
-    /// 校验并执行一条命令。
-    pub fn invoke(&self, ctx: &mut Context, request: CommandRequest) -> Result<Value, KernelError> {
+    /// 校验并异步执行一条命令。返回的 future 是 `Send`，可直接交给 `tokio::spawn` 或 HTTP 服务。
+    pub async fn invoke(
+        &self,
+        ctx: &mut Context,
+        request: CommandRequest,
+    ) -> Result<Value, KernelError> {
         let entry = self
             .registry
             .entry(&request.command)
@@ -129,7 +133,10 @@ impl Dispatcher {
             return Err(KernelError::invalid_args(message).with_details(Value::Array(details)));
         }
 
-        entry.command.invoke(ctx, &self.registry, request.args)
+        entry
+            .command
+            .invoke(ctx, &self.registry, request.args)
+            .await
     }
 }
 
@@ -186,8 +193,8 @@ mod tests {
         (Dispatcher::builtin().unwrap(), TestEnv::new("builtin"))
     }
 
-    #[test]
-    fn manifest_and_schema_commands_work_end_to_end() {
+    #[tokio::test]
+    async fn manifest_and_schema_commands_work_end_to_end() {
         let (dispatcher, mut env) = builtin();
 
         let manifest = dispatcher
@@ -195,6 +202,7 @@ mod tests {
                 &mut env.ctx,
                 CommandRequest::new("manifest", json!({}), InvocationSource::Local),
             )
+            .await
             .unwrap();
         assert_eq!(manifest["schema_version"], "xxt.manifest/v1");
         let commands = manifest["commands"].as_array().unwrap();
@@ -223,6 +231,7 @@ mod tests {
                 &mut env.ctx,
                 CommandRequest::new("schema", json!({ "id": "schema" }), InvocationSource::Http),
             )
+            .await
             .unwrap();
         assert_eq!(doc["schema_version"], "xxt.schema/v1");
         assert_eq!(doc["id"], "schema");
@@ -233,8 +242,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unknown_command_and_unknown_schema_id_return_stable_errors() {
+    #[tokio::test]
+    async fn unknown_command_and_unknown_schema_id_return_stable_errors() {
         let (dispatcher, mut env) = builtin();
 
         let err = dispatcher
@@ -242,6 +251,7 @@ mod tests {
                 &mut env.ctx,
                 CommandRequest::new("nope", json!({}), InvocationSource::Local),
             )
+            .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::UnknownCommand);
         assert_eq!(err.exit_code(), 2);
@@ -253,14 +263,15 @@ mod tests {
                 &mut env.ctx,
                 CommandRequest::new("schema", json!({ "id": "nope" }), InvocationSource::Agent),
             )
+            .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::UnknownCommand);
         assert_eq!(err.http_status(), 404);
         assert!(err.message().contains("nope"));
     }
 
-    #[test]
-    fn invalid_arguments_are_rejected_before_the_handler_without_echoing_values() {
+    #[tokio::test]
+    async fn invalid_arguments_are_rejected_before_the_handler_without_echoing_values() {
         let (dispatcher, mut env) = builtin();
 
         // manifest 不接受任何参数。
@@ -269,6 +280,7 @@ mod tests {
                 &mut env.ctx,
                 CommandRequest::new("manifest", json!({ "bogus": 1 }), InvocationSource::Local),
             )
+            .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidArgs);
         assert_eq!(err.exit_code(), 2);
@@ -282,6 +294,7 @@ mod tests {
                 &mut env.ctx,
                 CommandRequest::new("schema", json!({ "id": "" }), InvocationSource::Local),
             )
+            .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidArgs);
 
@@ -294,6 +307,7 @@ mod tests {
                     InvocationSource::Local,
                 ),
             )
+            .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidArgs);
         let rendered = serde_json::to_string(&err.envelope()).unwrap();
@@ -315,7 +329,7 @@ mod tests {
         n: u32,
     }
 
-    fn echo_handler(
+    async fn echo_handler_async(
         _ctx: &mut Context,
         _registry: &Registry,
         args: RangeArgs,
@@ -323,7 +337,15 @@ mod tests {
         Ok(EchoOut { n: args.n })
     }
 
-    fn counting_echo_handler(
+    fn echo_handler<'a>(
+        ctx: &'a mut Context,
+        registry: &'a Registry,
+        args: RangeArgs,
+    ) -> crate::kernel::command::BoxFuture<'a, Result<EchoOut, KernelError>> {
+        Box::pin(echo_handler_async(ctx, registry, args))
+    }
+
+    async fn counting_echo_handler_async(
         _ctx: &mut Context,
         _registry: &Registry,
         args: RangeArgs,
@@ -332,8 +354,16 @@ mod tests {
         Ok(EchoOut { n: args.n })
     }
 
+    fn counting_echo_handler<'a>(
+        ctx: &'a mut Context,
+        registry: &'a Registry,
+        args: RangeArgs,
+    ) -> crate::kernel::command::BoxFuture<'a, Result<EchoOut, KernelError>> {
+        Box::pin(counting_echo_handler_async(ctx, registry, args))
+    }
+
     fn echo_dispatcher(requires_profile: bool) -> Dispatcher {
-        echo_dispatcher_with(requires_profile, echo_handler)
+        echo_dispatcher_with(requires_profile, Arc::new(echo_handler))
     }
 
     fn echo_dispatcher_with(
@@ -352,14 +382,15 @@ mod tests {
             pauses: &[],
         };
         let registry =
-            Registry::from_commands(vec![Box::new(TypedCommand::new(meta, handler))]).unwrap();
+            Registry::from_commands(vec![Box::new(TypedCommand::from_handler(meta, handler))])
+                .unwrap();
         Dispatcher::new(registry)
     }
 
-    #[test]
-    fn schema_validation_enforces_types_ranges_and_unknown_fields_before_handler() {
+    #[tokio::test]
+    async fn schema_validation_enforces_types_ranges_and_unknown_fields_before_handler() {
         RANGE_CALLS.store(0, Ordering::SeqCst);
-        let dispatcher = echo_dispatcher_with(false, counting_echo_handler);
+        let dispatcher = echo_dispatcher_with(false, Arc::new(counting_echo_handler));
         let mut env = TestEnv::new("range");
 
         let ok = dispatcher
@@ -367,6 +398,7 @@ mod tests {
                 &mut env.ctx,
                 CommandRequest::new("echo", json!({ "n": 7 }), InvocationSource::Agent),
             )
+            .await
             .unwrap();
         assert_eq!(ok, json!({ "n": 7 }));
 
@@ -375,6 +407,7 @@ mod tests {
                 &mut env.ctx,
                 CommandRequest::new("echo", json!({ "n": 11 }), InvocationSource::Local),
             )
+            .await
             .unwrap_err();
         assert_eq!(too_large.code(), ErrorCode::InvalidArgs);
         assert_eq!(too_large.details().unwrap()[0]["path"], "/n");
@@ -384,6 +417,7 @@ mod tests {
                 &mut env.ctx,
                 CommandRequest::new("echo", json!({ "n": "7" }), InvocationSource::Local),
             )
+            .await
             .unwrap_err();
         assert_eq!(wrong_type.code(), ErrorCode::InvalidArgs);
 
@@ -396,6 +430,7 @@ mod tests {
                     InvocationSource::Local,
                 ),
             )
+            .await
             .unwrap_err();
         assert_eq!(unknown.code(), ErrorCode::InvalidArgs);
 
@@ -406,8 +441,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn profile_requirement_is_enforced_for_all_sources() {
+    #[tokio::test]
+    async fn profile_requirement_is_enforced_for_all_sources() {
         let dispatcher = echo_dispatcher(true);
         let mut env = TestEnv::new("profile");
 
@@ -421,6 +456,7 @@ mod tests {
                     &mut env.ctx,
                     CommandRequest::new("echo", json!({ "n": 1 }), source),
                 )
+                .await
                 .unwrap_err();
             assert_eq!(err.code(), ErrorCode::ProfileRequired);
             assert_eq!(err.http_status(), 400);
@@ -433,6 +469,7 @@ mod tests {
                 CommandRequest::new("echo", json!({ "n": 1 }), InvocationSource::Http)
                     .with_profile(0),
             )
+            .await
             .unwrap_err();
         assert_eq!(bad_profile.code(), ErrorCode::InvalidArgs);
 
@@ -446,6 +483,7 @@ mod tests {
                     &mut env.ctx,
                     CommandRequest::new("echo", json!({ "n": 2 }), source).with_profile(5),
                 )
+                .await
                 .unwrap();
             assert_eq!(ok, json!({ "n": 2 }));
         }

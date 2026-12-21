@@ -3,10 +3,11 @@
 //! 注册表构造后只读：每个注册项在构造时编译一次输入 JSON Schema 校验器，dispatcher 每次
 //! 调用只需查表。没有全局可变状态；`Registry` 由调用方显式持有。
 //!
-//! 本任务只注册已实现的内置命令 `manifest` 与 `schema`。`temp.clean` 依赖跨表保护集
-//! （未消费 challenge、非终态 run checkpoint、活跃 `write_intents`、有效 study claim 引用的
-//! blob 与工作区），保护集来源的表结构与读取接口未定，留待清理命令任务一起落地；这里不
-//! 放占位实现。
+//! 内置命令只有 `manifest` 与 `schema`；能力包通过 [`Registry::builtin_with`] 追加命令，
+//! 或通过 [`Registry::from_commands`] 自建集合。构造时按 id 排序并拒绝重复 id，因此 manifest
+//! 顺序稳定、`schema <id>` 可查任意已注册命令。`temp.clean` 依赖跨表保护集（未消费
+//! challenge、非终态 run checkpoint、活跃 `write_intents`、有效 study claim 引用的 blob 与
+//! 工作区），保护集来源的表结构与读取接口未定，留待清理命令任务一起落地；这里不放占位实现。
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -14,7 +15,7 @@ use xxt_core::contract::v2::manifest::{Effect, Manifest, Scope};
 use xxt_core::contract::v2::schema::SchemaDoc;
 use xxt_core::contract::v2::SchemaDocVersion;
 
-use crate::kernel::command::{Command, CommandMeta, CommandSpec, TypedCommand};
+use crate::kernel::command::{BoxFuture, Command, CommandMeta, CommandSpec, TypedCommand};
 use crate::kernel::dispatcher::Context;
 use crate::kernel::error::KernelError;
 
@@ -46,43 +47,58 @@ pub struct Registry {
     entries: Vec<Entry>,
 }
 
+fn builtin_commands() -> Vec<Box<dyn Command>> {
+    vec![
+        Box::new(TypedCommand::new(
+            CommandMeta {
+                id: "manifest",
+                cli: &["manifest"],
+                summary: "列出全部命令与元数据（xxt.manifest/v1）",
+                scope: Scope::Read,
+                requires_profile: false,
+                effect: Effect::Read,
+                idempotent: true,
+                durable: false,
+                pauses: &[],
+            },
+            manifest_handler,
+        )),
+        Box::new(TypedCommand::new(
+            CommandMeta {
+                id: "schema",
+                cli: &["schema"],
+                summary: "输出指定命令的输入与输出 JSON Schema（xxt.schema/v1）",
+                scope: Scope::Read,
+                requires_profile: false,
+                effect: Effect::Read,
+                idempotent: true,
+                durable: false,
+                pauses: &[],
+            },
+            schema_handler,
+        )),
+    ]
+}
+
 impl Registry {
     /// 全部内置命令。顺序在构造时按 id 归一，manifest 输出稳定。
     pub fn builtin() -> Result<Self, RegistryError> {
-        let commands: Vec<Box<dyn Command>> = vec![
-            Box::new(TypedCommand::new(
-                CommandMeta {
-                    id: "manifest",
-                    cli: &["manifest"],
-                    summary: "列出全部命令与元数据（xxt.manifest/v1）",
-                    scope: Scope::Read,
-                    requires_profile: false,
-                    effect: Effect::Read,
-                    idempotent: true,
-                    durable: false,
-                    pauses: &[],
-                },
-                manifest_handler,
-            )),
-            Box::new(TypedCommand::new(
-                CommandMeta {
-                    id: "schema",
-                    cli: &["schema"],
-                    summary: "输出指定命令的输入与输出 JSON Schema（xxt.schema/v1）",
-                    scope: Scope::Read,
-                    requires_profile: false,
-                    effect: Effect::Read,
-                    idempotent: true,
-                    durable: false,
-                    pauses: &[],
-                },
-                schema_handler,
-            )),
-        ];
+        Self::builtin_with(Vec::new())
+    }
+
+    /// 内置命令加上若干 pack 的命令。可以传入 `pack_a.into_iter().chain(pack_b)` 合并多个包；
+    /// 与内置命令或彼此之间重复的命令 id 在构造时返回 [`RegistryError::DuplicateId`]。
+    /// 合并后仍按 id 排序，manifest 输出稳定。
+    pub fn builtin_with<I>(extra: I) -> Result<Self, RegistryError>
+    where
+        I: IntoIterator<Item = Box<dyn Command>>,
+    {
+        let mut commands = builtin_commands();
+        commands.extend(extra);
         Self::from_commands(commands)
     }
 
-    /// 从任意命令集合构造注册表（能力包与测试用）。构造时编译每条命令的输入 schema 校验器。
+    /// 从任意命令集合构造注册表（不含内置命令；测试与自定义组合用）。构造时编译每条命令的输入 schema 校验器。
     pub fn from_commands(mut commands: Vec<Box<dyn Command>>) -> Result<Self, RegistryError> {
         commands.sort_by_key(|command| command.spec().id());
         for pair in commands.windows(2) {
@@ -166,7 +182,15 @@ struct SchemaArgs {
     id: String,
 }
 
-fn manifest_handler(
+fn manifest_handler<'a>(
+    ctx: &'a mut Context,
+    registry: &'a Registry,
+    args: ManifestArgs,
+) -> BoxFuture<'a, Result<Manifest, KernelError>> {
+    Box::pin(async move { manifest_handler_async(ctx, registry, args).await })
+}
+
+async fn manifest_handler_async(
     _ctx: &mut Context,
     registry: &Registry,
     _args: ManifestArgs,
@@ -174,7 +198,15 @@ fn manifest_handler(
     Ok(registry.manifest())
 }
 
-fn schema_handler(
+fn schema_handler<'a>(
+    ctx: &'a mut Context,
+    registry: &'a Registry,
+    args: SchemaArgs,
+) -> BoxFuture<'a, Result<SchemaDoc, KernelError>> {
+    Box::pin(async move { schema_handler_async(ctx, registry, args).await })
+}
+
+async fn schema_handler_async(
     _ctx: &mut Context,
     registry: &Registry,
     args: SchemaArgs,
@@ -269,12 +301,12 @@ mod tests {
             durable: false,
             pauses: &[],
         };
-        fn handler(
-            _ctx: &mut Context,
-            _registry: &Registry,
+        fn handler<'a>(
+            _ctx: &'a mut Context,
+            _registry: &'a Registry,
             _args: ManifestArgs,
-        ) -> Result<Value, KernelError> {
-            Ok(json!({}))
+        ) -> BoxFuture<'a, Result<Value, KernelError>> {
+            Box::pin(async { Ok(json!({})) })
         }
         let commands: Vec<Box<dyn Command>> = vec![
             Box::new(TypedCommand::new(meta, handler)),
