@@ -298,6 +298,7 @@ fn all_passed_checkpoint() -> String {
             object_id: None,
             jobid: Some("5001".to_string()),
             other_info: None,
+            jtoken: None,
             duration_secs: 0,
             status: TaskStatus::Passed,
             playing_secs: 0,
@@ -305,7 +306,6 @@ fn all_passed_checkpoint() -> String {
         }],
         current: 0,
         quiz: None,
-        blocked: None,
     };
     state.encode().unwrap()
 }
@@ -1065,6 +1065,9 @@ fn answers_for(html: &str) -> xxt_core::contract::v2::AnswerSet {
                     text: "SECRET_ANSWER_TOKEN_9f3a".to_string(),
                 }),
                 QuestionResponse::Unsupported { .. } => panic!("fixture 不应含 unsupported 题"),
+                QuestionResponse::Composite {} => {
+                    panic!("fixture 不应含组合题，组合题用例单独构造答案")
+                }
             };
             Answer {
                 qid: question.qid.clone(),

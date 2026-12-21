@@ -13,9 +13,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use xxt_core::contract::v2::manifest::{Effect, PauseKind, Scope};
 use xxt_core::contract::v2::{
-    answer_set_digest, validate_answers, AnswerError, AnswerSet, ErrorCode, NextStep, QuestionSet,
-    ValidatedAnswer, WriteMode, WriteOutput, WritePreview, WritePreviewVersion,
-    WriteQuestionSummary, WriteRequestSummary, WriteTarget,
+    answer_set_digest, validate_answers, AnswerError, AnswerSet, CompositeChildAnswer, ErrorCode,
+    NextStep, Question, QuestionSet, ValidatedAnswer, WriteMode, WriteOutput, WritePreview,
+    WritePreviewVersion, WriteQuestionSummary, WriteRequestSummary, WriteTarget,
 };
 
 use crate::chaoxing::Platform;
@@ -394,6 +394,22 @@ pub(crate) fn fill_form(
                     fields.push(field);
                 }
             }
+            ValidatedAnswer::Composite { answers, .. } => {
+                let question = question_set
+                    .questions
+                    .iter()
+                    .find(|question| question.qid == qid)
+                    .ok_or_else(|| {
+                        KernelError::new(
+                            ErrorCode::ValidationFailed,
+                            format!("题 {qid} 不在题目集中"),
+                        )
+                    })?;
+                let encoded = encode_composite_answer(question, answers)?;
+                let field = require_answer_field(&slot, qid)?;
+                set_field(&mut form, &field, &encoded)?;
+                fields.push(field);
+            }
         }
         let number = question_set
             .questions
@@ -409,6 +425,68 @@ pub(crate) fn fill_form(
         });
     }
     Ok((form, summaries))
+}
+
+/// 组合题 19：生成 `answer{父qid}` 的原生 JSON 字符串。
+///
+/// 形状与参考 `encode_combined_answer` 一致：单个数组、单个对象，对象按页面子题顺序
+/// 插入子题 qid，每项为 `{"type":<子题原码>,"answer":<编码>}`；0 为提交值字符串、
+/// 1 为按字母序拼接的字符串、3 为 JSON bool。JSON 由本函数按插入顺序拼装，不依赖
+/// `serde_json::Map` 的键顺序；qid 与字符串值用 JSON 转义，表单 URL 编码交给提交层。
+fn encode_composite_answer(
+    question: &Question,
+    answers: &std::collections::BTreeMap<String, CompositeChildAnswer>,
+) -> Result<String, KernelError> {
+    let mut out = String::from("[{");
+    for (index, child) in question.children.iter().enumerate() {
+        let value = answers.get(&child.qid).ok_or_else(|| {
+            KernelError::new(
+                ErrorCode::ValidationFailed,
+                format!("组合题 {} 缺少子题 {} 的答案", question.qid, child.qid),
+            )
+        })?;
+        if index > 0 {
+            out.push(',');
+        }
+        let key = serde_json::to_string(&child.qid)
+            .map_err(|err| KernelError::internal(format!("组合题子题 qid JSON 编码失败：{err}")))?;
+        out.push_str(&key);
+        out.push_str(":{\"type\":");
+        out.push_str(&child.raw_answer_type.to_string());
+        out.push_str(",\"answer\":");
+        match (child.raw_answer_type, value) {
+            (0, CompositeChildAnswer::Choice(option_key)) => {
+                let encoded = serde_json::to_string(option_key).map_err(|err| {
+                    KernelError::internal(format!("组合题选项 JSON 编码失败：{err}"))
+                })?;
+                out.push_str(&encoded);
+            }
+            (1, CompositeChildAnswer::MultiChoice(option_keys)) => {
+                let mut keys = option_keys.clone();
+                keys.sort();
+                let joined = keys.concat();
+                let encoded = serde_json::to_string(&joined).map_err(|err| {
+                    KernelError::internal(format!("组合题多选 JSON 编码失败：{err}"))
+                })?;
+                out.push_str(&encoded);
+            }
+            (3, CompositeChildAnswer::Judge(value)) => {
+                out.push_str(if *value { "true" } else { "false" });
+            }
+            _ => {
+                return Err(KernelError::new(
+                    ErrorCode::ValidationFailed,
+                    format!(
+                        "组合题 {} 子题 {} 的答案类型与原码 {} 不匹配",
+                        question.qid, child.qid, child.raw_answer_type
+                    ),
+                ));
+            }
+        }
+        out.push('}');
+    }
+    out.push_str("}]");
+    Ok(out)
 }
 
 fn require_answer_field(

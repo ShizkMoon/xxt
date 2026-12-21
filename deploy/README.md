@@ -2,6 +2,8 @@
 
 面向 Linux 单节点自托管。`xxt serve` 一个进程同时承担 HTTP API、worker supervisor、outbox 派发与 GC；存储是单个 SQLite 文件（WAL）加 `master.key`。TLS 由本机 Caddy / Nginx 终止，xxt 只监听回环 `127.0.0.1:7777`。
 
+产品边界：手机端只做手机专属签到（人脸、扫码、手势、密码等）、位置选择与上传，以及向服务器派发刷课任务 / 查看状态 / 处理人工与验证码；手机不在本地执行刷课。刷课 worker 只运行在电脑或服务器。
+
 ## 1 构建与安装
 
 前置：Rust 1.88+、C 编译器（`rusqlite` 的 bundled SQLite 与 `rustls` 的 ring 需要 cc）与 `pkg-config`。仓库的 `rust-toolchain.toml` 固定的是 Windows 开发宿主工具链；Linux 主机用 rustup 时加 `RUSTUP_TOOLCHAIN=stable` 覆盖，或直接用 `deploy/Dockerfile` 构建。
@@ -60,6 +62,17 @@ Environment=XXT_WEBHOOK_OPS_SECRET=<webhook secret>
 EOF
 sudo chmod 0640 /etc/systemd/system/xxt.service.d/env.conf
 ```
+
+### 听力转写（可选）
+
+默认 `[agent] audio_mode = "transcribe"`、`[agent.transcribe].provider = "none"`。此时非音频题照常处理，带音频题 fail-closed：自动任务不调用 driver，释放 claim，不写答案；人工 `study answer` 仍可提交。`audio_mode = "native"` 当前对所有驱动都拒绝。
+
+需要自动处理音频题时配置外部转写：
+
+- `provider = "http"`：OpenAI 兼容 `POST /audio/transcriptions` multipart，字段 `url`、`model`，可选 `language`、`timeout_ms`（默认 60000）、`max_output_bytes`（默认 1048576），以及 `api_key_env` 或 `api_key_file` 二选一。非回环地址必须是 HTTPS；不跟随重定向。
+- `provider = "command"`：无 shell 的 `argv`，必须包含 `{audio}`，可选 `{workspace}`；stdout 作为转写文本。
+
+转写密钥只写环境变量名或 `0600` 文件路径，不写入配置文件正文、Agent 工作区、日志或错误信息。转写文本仅写入当前 attempt 工作区的 `transcripts/<sha256>.txt`（`0600`），随工作区清理，不进入 CAS、数据库、事件或 pass 输出。`[study] listening_auto = true` 且 `provider = "none"` 时，`xxt serve` 启动预检失败。
 
 启动前自检（创建数据库、临时目录探测与主密钥自检）：
 
@@ -246,7 +259,7 @@ xxt --server https://xxt.example.invalid --key-file ~/.config/xxt/api.key manife
 
 ## 9 备份与恢复
 
-需要备份：`xxt.db` 与 `master.key`（必须成对，且两者分开保管）、`config.toml` 与 secret 文件。不备份：`serve.lock`、`/tmp/xxt`。
+需要备份：`xxt.db` 与 `master.key`（必须成对，且两者分开保管）、`config.toml` 与 secret 文件。不备份：`serve.lock`、`/tmp/xxt`。`xxt.db` 含 `checkin_locations` 中的 profile 签到经纬度与地址，备份按敏感位置数据保管。
 
 ```bash
 sudo systemctl stop xxt
@@ -283,7 +296,7 @@ sudo -u xxt env XXT_HOME=/var/lib/xxt xxt --config /etc/xxt/xxt.toml doctor
 curl -fsS http://127.0.0.1:7777/readyz
 ```
 
-数据库 schema 版本记录在 `PRAGMA user_version`（当前为 1）。旧程序打开更新版本库会报 `SchemaTooNew`，不做降级。回滚前先看 `/readyz` 与 `doctor` 输出；需要回滚时安装旧二进制并恢复升级前的 `xxt.db` 快照。`master.key` 不随升级变化，无需替换。
+数据库 schema 版本记录在 `PRAGMA user_version`（当前为 2；v1→v2 自动新增 `checkin_locations`）。旧程序打开更新版本库会报 `SchemaTooNew`，不做降级。回滚前先看 `/readyz` 与 `doctor` 输出；需要回滚时安装旧二进制并恢复升级前的 `xxt.db` 快照。`master.key` 不随升级变化，无需替换。
 
 ## 11 常见故障
 
@@ -303,3 +316,8 @@ curl -fsS http://127.0.0.1:7777/readyz
 | Webhook 一直投递失败 | 接收端不可达、签名密钥不一致或超时（10 s） | `xxt notify test` 验证一次；查 `outbox.state='dead'` 与 `last_error` |
 | 反代后 `/metrics` 可被外网访问 | 反代连接来自回环被放行 | 在反代屏蔽 `/metrics` 或用 `--metrics off` |
 | 同机 CLI 看不到 serve 的临时资产 | CLI 与 serve 的 `TMPDIR` 或用户不同 | 用同一用户、同一系统临时目录运行；不要给 unit 开 `PrivateTmp` |
+| Agent 启动报转写未配置 | `[study] listening_auto = true` 且 `[agent.transcribe].provider = "none"` | 配置外部转写，或关闭 `listening_auto` 改用人工 `study answer` |
+| Agent 启动报原生音频不可用 | `[agent] audio_mode = "native"` | 改回 `transcribe`；当前所有驱动都没有音频输入通道 |
+| 音频题转写失败 | 外部服务不可达、超时、返回空文本或输出超限 | 检查 `url`、密钥、`timeout_ms` 与 `max_output_bytes`；失败时不会写答案 |
+| 签到返回 `PhoneOnly` / `LocationRequired` | 该签到只能在手机端完成，或当前 profile 未保存位置 | 到手机端处理；或先执行 `xxt checkin location` 保存位置 |
+| 签到返回 `WriteUnknown` | 签到写请求超时或平台 5xx；请求单发不重放 | 先 `xxt checkin list` 核对活动状态，再决定是否重新提交 |

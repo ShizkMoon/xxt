@@ -387,7 +387,7 @@ fn command_spec(options: &AgentOptions, workspace: &Path) -> Result<DriverSpec, 
     Ok(DriverSpec { program, args })
 }
 
-fn resolve_program(program: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_program(program: &Path) -> Option<PathBuf> {
     if is_path_like(program) {
         if !is_executable_file(program) {
             return None;

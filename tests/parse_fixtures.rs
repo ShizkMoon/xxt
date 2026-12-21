@@ -319,6 +319,72 @@ fn composite_question_has_children() {
     assert_eq!(parsed.assets[0].filename.as_deref(), Some("../sample.mp3"));
 }
 
+/// 父题缺少隐藏题型码时，明确存在的 `div.reading_answer` 子题结构可判定 raw 19。
+#[test]
+fn missing_hidden_answer_type_with_reading_answer_children_is_inferred_as_19() {
+    let html = page("synthetic-dowork-listening.html").replace(
+        r#"<input type="hidden" id="answertype99" value="19" />"#,
+        "",
+    );
+    assert!(!html.contains("id=\"answertype99\""));
+    let parsed = dowork::parse_dowork(&html).expect("结构可判定的 raw 19 应可解析");
+    let parent = parsed
+        .questions
+        .iter()
+        .find(|question| question.qid == "99")
+        .expect("应有 qid 99 父题");
+    assert_eq!(parent.answer_type, "19");
+    assert_eq!(parent.response, Response::Composite);
+    assert_eq!(parent.children.len(), 2);
+    assert!(parent.options.is_empty());
+    assert!(!parent.stem.contains("alpha") && !parent.stem.contains("red"));
+    let audio = parsed
+        .assets
+        .iter()
+        .find(|asset| asset.role == AssetRole::Audio)
+        .expect("父题音频应归属父题");
+    assert_eq!(audio.qid, "99");
+    assert_eq!(audio.child_id, None);
+}
+
+/// 没有 `div.reading_answer` 子题结构时，即使题型名像听力题也不把缺码猜成 19。
+#[test]
+fn missing_hidden_answer_type_without_children_is_not_guessed_as_19() {
+    let html = r#"<html><body>
+<form id="submitForm" action="/mooc-ans/work/addStudentWorkNewWeb">
+<h2 class="mark_title">合成页：听力题名但无子题</h2>
+<div class="questionLi" id="question604" typeName="听力题">
+<h3 class="mark_name">没有 answertype 隐藏域</h3>
+<iframe class="ans-insertaudio-module audio" data="cccccccccccccccccccccccccccccccc" filename="no-guess.mp3"></iframe>
+</div>
+</form></body></html>"#;
+    let err = dowork::parse_dowork(html).expect_err("无子题结构时不得猜成 raw 19");
+    let message = err.to_string();
+    assert!(
+        message.contains("604") && message.contains("answertype"),
+        "{message}"
+    );
+}
+
+/// `div.reading_answer` 缺 itemId 时子题无法识别，必须报错而不是把子题内容漏进父题。
+#[test]
+fn reading_answer_without_item_id_fails_instead_of_leaking_into_parent() {
+    let html = r#"<html><body>
+<input type="hidden" id="answertype99" value="19" />
+<form id="submitForm" action="/mooc-ans/work/addStudentWorkNewWeb">
+<h2 class="mark_title">合成页：缺 itemId</h2>
+<div class="questionLi" id="question99" typeName="听力题">
+<h3 class="mark_name">父题题干</h3>
+<div class="reading_answer" qtype="0">
+<div class="answer"><span class="num_option">A</span><div class="answer_p"><p>不应泄漏的选项</p></div></div>
+</div>
+</div>
+</form></body></html>"#;
+    let err = dowork::parse_dowork(html).expect_err("缺 itemId 的子题容器必须失败");
+    let message = err.to_string();
+    assert!(message.contains("itemId"), "{message}");
+}
+
 /// 非组合题的 children 必须是空数组，不是 null 也不是塞了一层的自己。
 #[test]
 fn non_composite_questions_have_no_children() {

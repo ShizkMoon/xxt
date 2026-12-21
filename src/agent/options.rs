@@ -4,8 +4,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::kernel::config::{
-    AgentDriver, DEFAULT_AGENT_CLAIM_LEASE_S, DEFAULT_AGENT_MAX_ATTEMPTS, MAX_AGENT_CLAIM_LEASE_S,
+    AgentDriver, AudioMode, Config, TranscribeConfig, TranscribeProvider,
+    DEFAULT_AGENT_CLAIM_LEASE_S, DEFAULT_AGENT_MAX_ATTEMPTS, MAX_AGENT_CLAIM_LEASE_S,
     MAX_AGENT_MAX_ATTEMPTS, MIN_AGENT_CLAIM_LEASE_S, MIN_AGENT_MAX_ATTEMPTS,
+    NATIVE_AUDIO_UNAVAILABLE,
 };
 
 use super::error::AgentError;
@@ -38,6 +40,12 @@ pub struct AgentOptions {
     pub max_attempts: u32,
     /// `driver = "command"` 的完整 argv 模板；不含 shell，支持 `{workspace}` 占位符。
     pub command_argv: Vec<String>,
+    /// 听力音频处理方式（默认 `transcribe`；`native` 当前不可用）。
+    pub audio_mode: AudioMode,
+    /// 音频转写配置（默认 `provider = "none"`）。
+    pub transcribe: TranscribeConfig,
+    /// 对齐 `[study].listening_auto`：为 true 且没有转写后端时启动即拒绝。
+    pub listening_auto: bool,
 }
 
 impl AgentOptions {
@@ -54,27 +62,30 @@ impl AgentOptions {
             poll_interval: DEFAULT_AGENT_POLL_INTERVAL,
             max_attempts: DEFAULT_AGENT_MAX_ATTEMPTS,
             command_argv: Vec::new(),
+            audio_mode: AudioMode::Transcribe,
+            transcribe: TranscribeConfig::default(),
+            listening_auto: false,
         }
     }
 
-    /// 由内核 `AgentConfig` 装配；`lease_s` 与 `max_attempts` 取自配置。
-    pub fn from_agent_config(
-        config: &crate::kernel::config::AgentConfig,
-        profile_id: i64,
-        once: bool,
-    ) -> Self {
+    /// 由内核 `Config` 装配：agent 段与 `study.listening_auto` 一起决定启动预检。
+    pub fn from_agent_config(config: &Config, profile_id: i64, once: bool) -> Self {
+        let agent = &config.agent;
         Self {
-            driver: config.driver,
-            profile: config.profile.clone(),
+            driver: agent.driver,
+            profile: agent.profile.clone(),
             profile_id,
             once,
-            pass_env: config.pass_env.clone(),
+            pass_env: agent.pass_env.clone(),
             driver_path: None,
             driver_args: Vec::new(),
-            lease_s: config.claim_lease_s as u32,
+            lease_s: agent.claim_lease_s as u32,
             poll_interval: DEFAULT_AGENT_POLL_INTERVAL,
-            max_attempts: config.max_attempts,
-            command_argv: config.command.argv.clone(),
+            max_attempts: agent.max_attempts,
+            command_argv: agent.command.argv.clone(),
+            audio_mode: agent.audio_mode,
+            transcribe: agent.transcribe.clone(),
+            listening_auto: config.study.listening_auto,
         }
     }
 
@@ -139,6 +150,20 @@ impl AgentOptions {
         {
             return Err(AgentError::Config(
                 "driver = \"command\" 时需要非空的 agent.command.argv 模板".to_string(),
+            ));
+        }
+        if self.audio_mode == AudioMode::Native {
+            return Err(AgentError::Config(NATIVE_AUDIO_UNAVAILABLE.to_string()));
+        }
+        if let Some(error) = self.transcribe.field_errors().into_iter().next() {
+            return Err(AgentError::Config(error.to_string()));
+        }
+        if self.listening_auto
+            && self.audio_mode == AudioMode::Transcribe
+            && self.transcribe.provider == TranscribeProvider::None
+        {
+            return Err(AgentError::Config(
+                "study.listening_auto = true 时需要配置音频转写：[agent.transcribe] provider = \"http\" 或 \"command\"（当前 provider = \"none\"）".to_string(),
             ));
         }
         Ok(())

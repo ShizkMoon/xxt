@@ -75,10 +75,10 @@ pub async fn run(cli: &Cli, command: &AgentCommand) -> Result<(), CliError> {
         } else {
             selected.name.clone()
         };
-        let mut options =
-            AgentOptions::from_agent_config(&locations.config.agent, profile_id, once);
+        let mut options = AgentOptions::from_agent_config(&locations.config, profile_id, once);
         options.profile = profile_name;
         apply_overrides(&mut options, *driver, driver_path.as_deref(), driver_args);
+        options.validate().map_err(agent_failure)?;
         let port = remote_port(base_url, api_key, cli.profile.clone()).map_err(agent_failure)?;
         return run_agent(options, port, once).await;
     }
@@ -101,13 +101,14 @@ pub async fn run(cli: &Cli, command: &AgentCommand) -> Result<(), CliError> {
     )
     .with_services(services);
     let dispatcher = crate::cli::local::dispatcher().map_err(kernel_failure)?;
-    let mut options = AgentOptions::from_agent_config(&locations.config.agent, profile_id, once);
+    let mut options = AgentOptions::from_agent_config(&locations.config, profile_id, once);
     options.profile = if profile.name.is_empty() {
         raw
     } else {
         profile.name
     };
     apply_overrides(&mut options, *driver, driver_path.as_deref(), driver_args);
+    options.validate().map_err(agent_failure)?;
     let port = local_port(dispatcher, ctx, profile_id);
     run_agent(options, port, once).await
 }
@@ -201,6 +202,11 @@ fn kernel_failure(error: KernelError) -> CliError {
 }
 
 fn agent_failure(error: AgentError) -> CliError {
-    let code = ErrorCode::parse(&error.error_code()).unwrap_or(ErrorCode::Internal);
+    let raw = error.error_code();
+    let code = match raw.as_str() {
+        "TranscriptionUnavailable" => ErrorCode::Unsupported,
+        "TranscriptionFailed" => ErrorCode::InputMissing,
+        _ => ErrorCode::parse(&raw).unwrap_or(ErrorCode::Internal),
+    };
     kernel_failure(KernelError::new(code, error.to_string()))
 }

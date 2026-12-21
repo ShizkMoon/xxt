@@ -67,6 +67,16 @@ pub const DEFAULT_AGENT_CLAIM_LEASE_S: u64 = 600;
 pub const MIN_AGENT_CLAIM_LEASE_S: u64 = 60;
 pub const MAX_AGENT_CLAIM_LEASE_S: u64 = 3600;
 
+/// `agent.transcribe.timeout_ms` 默认值与上限（单条音频转写）。
+pub const DEFAULT_TRANSCRIBE_TIMEOUT_MS: u64 = 60_000;
+pub const MAX_TRANSCRIBE_TIMEOUT_MS: u64 = 300_000;
+/// 转写输出文本上限：默认 1 MiB，最大 8 MiB。
+pub const DEFAULT_TRANSCRIBE_MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
+pub const MAX_TRANSCRIBE_MAX_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// `audio_mode = "native"` 的统一拒绝原因：当前没有任何驱动具备音频输入通道。
+pub const NATIVE_AUDIO_UNAVAILABLE: &str = "audio_mode = \"native\" 当前不可用：Pi 1.10.0 只有 text/image 输入，codex 与 command 也未实现音频输入通道；请使用 audio_mode = \"transcribe\" 并配置 [agent.transcribe]";
+
 /// 配置校验失败时的单个字段错误。`path` 是点分路径（如 `agent.max_attempts`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldError {
@@ -421,6 +431,165 @@ impl AgentDriver {
     }
 }
 
+/// `[agent].audio_mode`：听力音频交给驱动前如何处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioMode {
+    /// 先转写为文本再交给驱动（默认）。
+    #[default]
+    Transcribe,
+    /// 由驱动/模型直接读取音频。当前是留给未来具备音频输入通道的 Pi 的接缝，
+    /// 现阶段配置校验与启动校验都明确拒绝。
+    Native,
+}
+
+impl AudioMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AudioMode::Transcribe => "transcribe",
+            AudioMode::Native => "native",
+        }
+    }
+}
+
+/// `[agent.transcribe].provider`：音频转写后端。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TranscribeProvider {
+    /// 不转写；非音频题照常运行，遇到音频题在调用驱动前失败并释放 claim。
+    #[default]
+    None,
+    /// OpenAI 兼容 `POST` multipart 接口（`response_format=text`）。
+    Http,
+    /// 本机 argv 命令，stdout 为转写文本。
+    Command,
+}
+
+impl TranscribeProvider {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TranscribeProvider::None => "none",
+            TranscribeProvider::Http => "http",
+            TranscribeProvider::Command => "command",
+        }
+    }
+}
+
+/// `[agent.transcribe]`：听力音频转写配置（默认 `provider = "none"`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TranscribeConfig {
+    pub provider: TranscribeProvider,
+    pub url: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    pub timeout_ms: u64,
+    pub max_output_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_file: Option<PathBuf>,
+    pub argv: Vec<String>,
+}
+
+impl Default for TranscribeConfig {
+    fn default() -> Self {
+        Self {
+            provider: TranscribeProvider::None,
+            url: String::new(),
+            model: String::new(),
+            language: None,
+            timeout_ms: DEFAULT_TRANSCRIBE_TIMEOUT_MS,
+            max_output_bytes: DEFAULT_TRANSCRIBE_MAX_OUTPUT_BYTES,
+            api_key_env: None,
+            api_key_file: None,
+            argv: Vec::new(),
+        }
+    }
+}
+
+impl TranscribeConfig {
+    /// 密钥来源（只允许二选一；密钥值只在内存中使用）。
+    pub fn secret(&self) -> Option<SecretRef> {
+        match (&self.api_key_file, &self.api_key_env) {
+            (Some(path), None) => Some(SecretRef::File(path.clone())),
+            (None, Some(name)) => Some(SecretRef::Env(name.clone())),
+            _ => None,
+        }
+    }
+
+    /// Provider 相关的字段校验；配置加载与 Agent 启动共用同一套规则。
+    pub fn field_errors(&self) -> Vec<FieldError> {
+        let mut fields = Vec::new();
+        check_range(
+            &mut fields,
+            "agent.transcribe.timeout_ms",
+            self.timeout_ms,
+            1,
+            MAX_TRANSCRIBE_TIMEOUT_MS,
+        );
+        check_range(
+            &mut fields,
+            "agent.transcribe.max_output_bytes",
+            self.max_output_bytes,
+            1,
+            MAX_TRANSCRIBE_MAX_OUTPUT_BYTES,
+        );
+        match (&self.api_key_file, &self.api_key_env) {
+            (Some(_), Some(_)) => fields.push(FieldError::new(
+                "agent.transcribe.api_key_env",
+                "api_key_file 与 api_key_env 只能配置一个",
+            )),
+            (Some(file), None) if file.as_os_str().is_empty() => {
+                fields.push(FieldError::new("agent.transcribe.api_key_file", "不能为空"))
+            }
+            (None, Some(name)) if !valid_env_name(name) => fields.push(FieldError::new(
+                "agent.transcribe.api_key_env",
+                format!("不是合法的环境变量名：{name:?}"),
+            )),
+            _ => {}
+        }
+        if let Some(language) = &self.language {
+            if language.is_empty() || language.len() > 64 || language.chars().any(char::is_control)
+            {
+                fields.push(FieldError::new(
+                    "agent.transcribe.language",
+                    "必须是非空、≤64 字节且不含控制字符的语言代码",
+                ));
+            }
+        }
+        match self.provider {
+            TranscribeProvider::None => {}
+            TranscribeProvider::Http => {
+                validate_url("agent.transcribe.url", &self.url, &mut fields);
+                if self.model.trim().is_empty() {
+                    fields.push(FieldError::new(
+                        "agent.transcribe.model",
+                        "provider = \"http\" 时 model 不能为空",
+                    ));
+                }
+            }
+            TranscribeProvider::Command => {
+                validate_argv(&mut fields, "agent.transcribe.argv", &self.argv);
+                if !self.argv.is_empty() && !self.argv.iter().any(|arg| arg.contains("{audio}")) {
+                    fields.push(FieldError::new(
+                        "agent.transcribe.argv",
+                        "必须包含 {audio} 占位符",
+                    ));
+                }
+            }
+        }
+        fields
+    }
+}
+
+/// 驱动是否具备原生音频输入通道。Pi 1.10.0 只有 text/image，codex/command 未实现；
+/// 这里是 Pi 驱动/模型能力判别的接缝，未来 Pi 支持音频内容类型后再按驱动/模型放行。
+fn native_audio_supported(_driver: AgentDriver) -> bool {
+    false
+}
+
 /// `[agent]`：本地自动解题 runner（设计 §5.3 / §5.9）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -432,6 +601,8 @@ pub struct AgentConfig {
     pub claim_lease_s: u64,
     pub pass_env: Vec<String>,
     pub command: CommandDriverConfig,
+    pub audio_mode: AudioMode,
+    pub transcribe: TranscribeConfig,
 }
 
 impl Default for AgentConfig {
@@ -444,6 +615,8 @@ impl Default for AgentConfig {
             claim_lease_s: DEFAULT_AGENT_CLAIM_LEASE_S,
             pass_env: Vec::new(),
             command: CommandDriverConfig::default(),
+            audio_mode: AudioMode::Transcribe,
+            transcribe: TranscribeConfig::default(),
         }
     }
 }
@@ -772,6 +945,13 @@ impl AgentConfig {
         if self.driver == AgentDriver::Command {
             validate_argv(fields, "agent.command.argv", &self.command.argv);
         }
+        if self.audio_mode == AudioMode::Native && !native_audio_supported(self.driver) {
+            fields.push(FieldError::new(
+                "agent.audio_mode",
+                NATIVE_AUDIO_UNAVAILABLE,
+            ));
+        }
+        fields.extend(self.transcribe.field_errors());
     }
 }
 
@@ -1064,6 +1244,12 @@ claim_lease_s = 600
         assert_eq!(config.agent.claim_lease_s, 600);
         assert!(config.agent.pass_env.is_empty());
         assert!(config.agent.command.argv.is_empty());
+        assert_eq!(config.agent.audio_mode, AudioMode::Transcribe);
+        assert_eq!(config.agent.transcribe.provider, TranscribeProvider::None);
+        assert_eq!(config.agent.transcribe.timeout_ms, 60_000);
+        assert_eq!(config.agent.transcribe.max_output_bytes, 1024 * 1024);
+        assert_eq!(config.agent.transcribe.secret(), None);
+        assert!(config.agent.transcribe.argv.is_empty());
     }
 
     #[test]
@@ -1490,6 +1676,157 @@ timeout_ms = 5000
         let missing = scratch.0.join("nope.toml");
         let err = Locations::discover_with(None, Some(&missing), &env).unwrap_err();
         assert!(matches!(err, ConfigError::Missing { .. }));
+    }
+
+    #[test]
+    fn transcribe_http_and_command_configs_parse_with_defaults() {
+        let http = Config::from_toml(
+            r#"
+[agent]
+audio_mode = "transcribe"
+
+[agent.transcribe]
+provider = "http"
+url = "https://asr.example/v1/audio/transcriptions"
+model = "whisper-1"
+language = "zh"
+timeout_ms = 30000
+max_output_bytes = 2048
+api_key_env = "ASR_KEY"
+"#,
+        )
+        .unwrap();
+        let transcribe = &http.agent.transcribe;
+        assert_eq!(transcribe.provider, TranscribeProvider::Http);
+        assert_eq!(
+            transcribe.url,
+            "https://asr.example/v1/audio/transcriptions"
+        );
+        assert_eq!(transcribe.model, "whisper-1");
+        assert_eq!(transcribe.language.as_deref(), Some("zh"));
+        assert_eq!(transcribe.timeout_ms, 30_000);
+        assert_eq!(transcribe.max_output_bytes, 2048);
+        assert_eq!(
+            transcribe.secret(),
+            Some(SecretRef::Env("ASR_KEY".to_string()))
+        );
+
+        let loopback = Config::from_toml(
+            "[agent.transcribe]\nprovider = \"http\"\nurl = \"http://127.0.0.1:9000/v1/audio/transcriptions\"\nmodel = \"whisper-1\"\n",
+        )
+        .unwrap();
+        assert_eq!(loopback.agent.transcribe.provider, TranscribeProvider::Http);
+
+        let command = Config::from_toml(
+            r#"
+[agent]
+driver = "command"
+command.argv = ["/usr/bin/collector"]
+
+[agent.transcribe]
+provider = "command"
+timeout_ms = 5000
+argv = ["/usr/bin/whisper-cli", "--file", "{audio}", "--out-dir", "{workspace}"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            command.agent.transcribe.provider,
+            TranscribeProvider::Command
+        );
+        assert_eq!(command.agent.transcribe.argv.len(), 5);
+
+        // 默认值不破坏现有配置：不写 audio_mode/transcribe 时解析为 transcribe + none。
+        let partial = Config::from_toml("[agent]\nenabled = true\n").unwrap();
+        assert_eq!(partial.agent.audio_mode, AudioMode::Transcribe);
+        assert_eq!(partial.agent.transcribe.provider, TranscribeProvider::None);
+    }
+
+    #[test]
+    fn native_audio_mode_is_rejected_for_every_driver() {
+        for driver in ["pi", "codex", "command"] {
+            let mut text = format!("[agent]\ndriver = \"{driver}\"\naudio_mode = \"native\"\n");
+            if driver == "command" {
+                text.push_str("command.argv = [\"/usr/bin/collector\"]\n");
+            }
+            let err = Config::from_toml(&text).unwrap_err();
+            let rendered = err.to_string();
+            assert!(
+                rendered.contains("agent.audio_mode"),
+                "driver {driver}: {rendered}"
+            );
+            assert!(rendered.contains("native"), "driver {driver}: {rendered}");
+        }
+        let err = Config::from_toml(
+            "[agent]\naudio_mode = \"native\"\n[agent.transcribe]\nprovider = \"command\"\nargv = [\"whisper\", \"{audio}\"]\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("agent.audio_mode"));
+    }
+
+    #[test]
+    fn transcribe_validation_covers_url_timeout_secret_and_argv() {
+        let bad_url = Config::from_toml(
+            "[agent.transcribe]\nprovider = \"http\"\nurl = \"http://asr.example/v1\"\nmodel = \"m\"\n",
+        )
+        .unwrap_err();
+        let rendered = bad_url.to_string();
+        assert!(rendered.contains("agent.transcribe.url"), "{rendered}");
+        assert!(rendered.contains("https"), "{rendered}");
+
+        let empty_model = Config::from_toml(
+            "[agent.transcribe]\nprovider = \"http\"\nurl = \"https://asr.example/v1\"\nmodel = \" \"\n",
+        )
+        .unwrap_err();
+        assert!(empty_model.to_string().contains("agent.transcribe.model"));
+
+        let ranges = Config::from_toml(
+            "[agent.transcribe]\nprovider = \"http\"\nurl = \"https://asr.example/v1\"\nmodel = \"m\"\ntimeout_ms = 0\nmax_output_bytes = 8388609\n",
+        )
+        .unwrap_err();
+        let rendered = ranges.to_string();
+        assert!(
+            rendered.contains("agent.transcribe.timeout_ms"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("agent.transcribe.max_output_bytes"),
+            "{rendered}"
+        );
+
+        let too_long = Config::from_toml(&format!(
+            "[agent.transcribe]\nprovider = \"http\"\nurl = \"https://asr.example/v1\"\nmodel = \"m\"\ntimeout_ms = {}\n",
+            MAX_TRANSCRIBE_TIMEOUT_MS + 1
+        ))
+        .unwrap_err();
+        assert!(too_long.to_string().contains("agent.transcribe.timeout_ms"));
+
+        let both_keys = Config::from_toml(
+            "[agent.transcribe]\nprovider = \"http\"\nurl = \"https://asr.example/v1\"\nmodel = \"m\"\napi_key_env = \"ASR_KEY\"\napi_key_file = \"/tmp/asr.key\"\n",
+        )
+        .unwrap_err();
+        assert!(both_keys.to_string().contains("agent.transcribe.api_key"));
+
+        let bad_env = Config::from_toml(
+            "[agent.transcribe]\nprovider = \"http\"\nurl = \"https://asr.example/v1\"\nmodel = \"m\"\napi_key_env = \"bad-name\"\n",
+        )
+        .unwrap_err();
+        assert!(bad_env.to_string().contains("agent.transcribe.api_key_env"));
+
+        let empty_argv =
+            Config::from_toml("[agent.transcribe]\nprovider = \"command\"\nargv = []\n")
+                .unwrap_err();
+        assert!(empty_argv.to_string().contains("agent.transcribe.argv"));
+
+        let no_placeholder = Config::from_toml(
+            "[agent.transcribe]\nprovider = \"command\"\nargv = [\"whisper\", \"--out\", \"{workspace}\"]\n",
+        )
+        .unwrap_err();
+        assert!(no_placeholder.to_string().contains("{audio}"));
+
+        // provider = none 时不要求转写配置。
+        let none = Config::from_toml("[study]\nlistening_auto = true\n").unwrap();
+        assert_eq!(none.agent.transcribe.provider, TranscribeProvider::None);
     }
 
     #[test]

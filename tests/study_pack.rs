@@ -20,10 +20,11 @@ use xxt::kernel::registry::Registry;
 use xxt::kernel::secrets::Secrets;
 use xxt::kernel::services::RuntimeServices;
 use xxt::kernel::solver::SolverChain;
-use xxt::kernel::store::{NewProfile, Profile, RunState, Store};
+use xxt::kernel::store::{NewProfile, NewRun, Profile, RunKind, RunState, Store};
 use xxt::kernel::temp::TempRoot;
 use xxt::kernel::FixedClock;
 use xxt::packs;
+use xxt::packs::study::state::{StudyState, TaskStatus};
 use xxt::packs::study::{resume_study_run, run_study_with, RecordingSleeper, StudyOptions};
 use xxt::proto::media::Report;
 use xxt::proto::transport::{BinaryResponse, Response};
@@ -391,6 +392,62 @@ fn quiz_audio_html() -> String {
 </div>
 </form></body></html>"#
         .to_string()
+}
+
+fn quiz_listening_19_html() -> String {
+    r#"<!doctype html><html><body>
+<form id="submitForm" name="submitForm" action="/mooc-ans/work/addStudentWorkNewWeb" method="post">
+<input type="hidden" id="courseId" name="courseId" value="23456789" />
+<input type="hidden" id="classId" name="classId" value="1122334" />
+<input type="hidden" id="cpi" name="cpi" value="99" />
+<input type="hidden" id="workId" name="workRelationId" value="5001" />
+<input type="hidden" id="answerId" name="workAnswerId" value="0" />
+<input type="hidden" id="userId" value="1" />
+<input type="hidden" id="uploadEnc" value="u" />
+<input type="hidden" id="uploadTimeStamp" value="1" />
+<input type="hidden" id="uploadtype" value="work" />
+<input type="hidden" id="enc" value="e" />
+<input type="hidden" id="workTimesEnc" name="workTimesEnc" value="" />
+<input type="hidden" id="answerwqbid" name="answerwqbid" value="" />
+<input type="hidden" id="answertype501" name="answertype501" value="19" />
+<input type="hidden" id="answer501" name="answer501" value="" />
+<h2 class="mark_title">听力组合题测验</h2>
+<div class="questionLi" id="question501" typeName="听力题">
+<h3 class="mark_name"><p>听音频后完成三道小题</p></h3>
+<iframe class="ans-insertaudio-module audio" data="dddddddddddddddddddddddddddddddd" filename="sample.mp3"></iframe>
+<div class="reading_answer" itemId="11111111-1111-4111-8111-111111111111" qtype="0">
+<div class="reader_answer_tit"><p>第一小题</p></div>
+<div class="answer"><span class="num_option" data="A">A</span><div class="answer_p"><p>alpha</p></div></div>
+<div class="answer"><span class="num_option" data="B">B</span><div class="answer_p"><p>beta</p></div></div>
+</div>
+<div class="reading_answer" itemId="22222222-2222-4222-8222-222222222222" qtype="1">
+<div class="reader_answer_tit"><p>第二小题</p></div>
+<ul class="mark_letter"><li>A. <p>red</p></li><li>B. <p>blue</p></li></ul>
+</div>
+<div class="reading_answer" itemId="33333333-3333-4333-8333-333333333333" qtype="3">
+<div class="reader_answer_tit"><p>第三小题</p></div>
+<div class="answer"><span class="num_option" data="T">A</span><div class="answer_p"><p>对</p></div></div>
+<div class="answer"><span class="num_option" data="F">B</span><div class="answer_p"><p>错</p></div></div>
+</div>
+</div>
+</form></body></html>"#
+        .to_string()
+}
+
+fn listening_19_answers() -> Value {
+    json!({
+        "schema_version": "xxt.answer-set/v1",
+        "answers": [{
+            "qid": "501",
+            "composite": {
+                "answers": {
+                    "11111111-1111-4111-8111-111111111111": "B",
+                    "22222222-2222-4222-8222-222222222222": ["B", "A"],
+                    "33333333-3333-4333-8333-333333333333": false
+                }
+            }
+        }]
+    })
 }
 
 fn unsupported_quiz_html() -> String {
@@ -913,13 +970,67 @@ async fn detach_reuses_active_run_and_pause_handles_single_and_all() {
     ));
 }
 
+const DOC_OBJECT: &str = "cccccccccccccccccccccccccccccccc";
+const DOC_JOB: &str = "7001";
+const DOC_JTOKEN: &str = "jtoken-document-7001";
+const READ_CARD_JOB: &str = "7002";
+const READ_JTOKEN: &str = "jtoken-reading-7002";
+
+fn document_task_card(jobid: &str, jtoken: &str) -> String {
+    format!(
+        r#"{{"type":"document","job":true,"jobid":"{jobid}","jtoken":"{jtoken}","otherInfo":"nodeId_1001-cpi_100000002","property":{{"module":"insertdoc","objectid":"{DOC_OBJECT}","name":"文档任务点"}}}}"#
+    )
+}
+
+fn document_non_task_card() -> String {
+    format!(
+        r#"{{"type":"document","jtoken":"jtoken-nontask","property":{{"module":"insertdoc","objectid":"{DOC_OBJECT}","name":"普通文档"}}}}"#
+    )
+}
+
+fn reading_task_card(jobid: &str, jtoken: &str) -> String {
+    format!(
+        r#"{{"type":"read","job":true,"jobid":"{jobid}","jtoken":"{jtoken}","property":{{"read":false,"id":"888","name":"阅读任务点"}}}}"#
+    )
+}
+
+async fn start_detached_cards(env: &Env, profile_id: i64, attachments: &str) -> String {
+    env.push_ok(&one_course());
+    let created = invoke(
+        env,
+        profile_id,
+        "study.start",
+        json!({"course": "数据结构", "detach": true}),
+    )
+    .await
+    .unwrap();
+    let run_id = created["run_id"].as_str().unwrap().to_string();
+    env.push_ok(&chapter_html(&["1001"]));
+    env.push_ok(&cards_html(attachments));
+    run_id
+}
+
+fn job_call(env: &Env, path: &str) -> xxt::chaoxing::RecordedCall {
+    env.replay
+        .calls()
+        .into_iter()
+        .find(|call| call.url.ends_with(path))
+        .unwrap_or_else(|| panic!("缺少对 {path} 的请求"))
+}
+
 #[tokio::test]
-async fn document_and_reading_wait_manual_without_faking_progress_and_unknown_fails_closed() {
-    let env = Env::new("doc-fail-closed");
-    let profile = env.create_profile("13800002006", 1_760_000_000);
+async fn document_job_completion_sends_exact_params_and_marks_passed_only_after_confirmation() {
+    let env = Env::new("doc-job-pass");
+    let profile = env.create_profile("13800002061", 1_760_000_000);
     push_course_and_chapter(&env);
-    let doc_card = r#"{"objectId":"cccccccccccccccccccccccccccccccc","jobid":"7001","property":{"module":"insertdoc"}}"#;
-    env.push_ok(&cards_html(doc_card));
+    let cards = format!(
+        "{},{}",
+        document_non_task_card(),
+        document_task_card(DOC_JOB, DOC_JTOKEN)
+    );
+    env.push_ok(&cards_html(&cards));
+    env.push_ok(r#"{"status":true,"msg":"ok"}"#);
+
     let out = invoke(
         &env,
         profile.id,
@@ -929,40 +1040,629 @@ async fn document_and_reading_wait_manual_without_faking_progress_and_unknown_fa
     .await
     .unwrap();
     let status: JobStatus = serde_json::from_value(out).unwrap();
-    assert_eq!(status.state, ContractRunState::Waiting);
-    assert_eq!(status.waiting_reason, Some(PauseKind::Manual));
-    let result = status.result.expect("应给出 blocked/next");
-    assert_eq!(result["blocked"]["reason"], "no_verified_progress_endpoint");
-    assert_eq!(result["blocked"]["kind"], "document");
-    assert_eq!(result["next"]["kind"], "fix");
-    assert_eq!(env.replay.call_count(), 3, "不得请求未取证进度端点");
-    assert_eq!(env.count("SELECT COUNT(*) FROM write_intents"), 0);
+    assert_eq!(status.state, ContractRunState::Done);
+    let result = status.result.expect("完成应返回安全摘要");
+    assert_eq!(result["passed"], 1);
+    assert_eq!(result["total"], 1);
+    assert_eq!(result["task_points"][0]["kind"], "document");
+    assert_eq!(result["task_points"][0]["status"], "passed");
+    assert_eq!(env.replay.call_count(), 4, "课程+章节+任务卡+一次完成上报");
 
-    let env2 = Env::new("reading-fail-closed");
-    let profile2 = env2.create_profile("13800002007", 1_760_000_000);
-    push_course_and_chapter(&env2);
-    let read_card = r#"{"objectId":"dddddddddddddddddddddddddddddddd","jobid":"7002","property":{"module":"read"}}"#;
-    env2.push_ok(&cards_html(read_card));
+    let job = job_call(&env, "/ananas/job/document");
+    assert_eq!(job.method, xxt::proto::transport::Method::Get);
+    assert_eq!(job.url, "https://mooc1.chaoxing.com/ananas/job/document");
+    assert_eq!(job.scope, "endpoint:ananas/job/document");
+    assert_eq!(job.class, xxt::kernel::gate::GateClass::Media);
+    let keys: Vec<&str> = job.query.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            "jobid",
+            "knowledgeid",
+            "courseid",
+            "clazzid",
+            "jtoken",
+            "_dc"
+        ]
+    );
+    let value = |name: &str| {
+        job.query
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_default()
+    };
+    assert_eq!(value("jobid"), DOC_JOB);
+    assert_eq!(value("knowledgeid"), "1001");
+    assert_eq!(value("courseid"), "23456789");
+    assert_eq!(value("clazzid"), "1122334");
+    assert_eq!(value("jtoken"), DOC_JTOKEN);
+    assert_eq!(value("_dc"), "1760000000000");
+
+    let store = env.open_store();
+    let run = store.run(&status.run_id).unwrap().unwrap();
+    assert_eq!(run.state, RunState::Done);
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert_eq!(checkpoint["current"], 1);
+    let points = checkpoint["task_points"].as_array().unwrap();
+    assert_eq!(points.len(), 1, "非任务点文档不得进入任务点列表");
+    assert_eq!(points[0]["status"], "passed");
+    assert_eq!(points[0]["key"], "document:1001:7001");
+    assert!(checkpoint.get("blocked").is_none());
+    assert_eq!(env.count("SELECT COUNT(*) FROM write_intents"), 0);
+}
+
+#[tokio::test]
+async fn reading_job_completion_sends_readv2_params_and_marks_passed() {
+    let env = Env::new("read-job-pass");
+    let profile = env.create_profile("13800002062", 1_760_000_000);
+    push_course_and_chapter(&env);
+    env.push_ok(&cards_html(&reading_task_card(READ_CARD_JOB, READ_JTOKEN)));
+    env.push_ok(r#"{"status":true,"msg":"ok"}"#);
+
     let out = invoke(
-        &env2,
-        profile2.id,
+        &env,
+        profile.id,
         "study.start",
         json!({"course": "数据结构"}),
     )
     .await
     .unwrap();
     let status: JobStatus = serde_json::from_value(out).unwrap();
-    assert_eq!(status.waiting_reason, Some(PauseKind::Manual));
-    assert_eq!(status.result.unwrap()["blocked"]["kind"], "reading");
+    assert_eq!(status.state, ContractRunState::Done);
+    let result = status.result.expect("完成应返回安全摘要");
+    assert_eq!(result["passed"], 1);
+    assert_eq!(result["total"], 1);
+    assert_eq!(result["task_points"][0]["kind"], "reading");
+    assert_eq!(result["task_points"][0]["status"], "passed");
+    assert_eq!(env.replay.call_count(), 4);
 
-    let env3 = Env::new("unknown-fail-closed");
-    let profile3 = env3.create_profile("13800002008", 1_760_000_000);
-    push_course_and_chapter(&env3);
-    let unknown_card = r#"{"objectId":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","jobid":"7003","property":{"module":"live"}}"#;
-    env3.push_ok(&cards_html(unknown_card));
-    let err = invoke(
-        &env3,
+    let job = job_call(&env, "/ananas/job/readv2");
+    assert_eq!(job.method, xxt::proto::transport::Method::Get);
+    assert_eq!(job.url, "https://mooc1.chaoxing.com/ananas/job/readv2");
+    assert_eq!(job.scope, "endpoint:ananas/job/readv2");
+    assert_eq!(job.class, xxt::kernel::gate::GateClass::Media);
+    let keys: Vec<&str> = job.query.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(
+        keys,
+        ["jobid", "knowledgeid", "jtoken", "courseid", "clazzid"]
+    );
+    let value = |name: &str| {
+        job.query
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_default()
+    };
+    assert_eq!(value("jobid"), READ_CARD_JOB);
+    assert_eq!(value("knowledgeid"), "1001");
+    assert_eq!(value("jtoken"), READ_JTOKEN);
+    assert_eq!(value("courseid"), "23456789");
+    assert_eq!(value("clazzid"), "1122334");
+
+    let store = env.open_store();
+    let run = store.run(&status.run_id).unwrap().unwrap();
+    assert_eq!(run.state, RunState::Done);
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert_eq!(checkpoint["current"], 1);
+    assert_eq!(checkpoint["task_points"][0]["status"], "passed");
+    assert_eq!(checkpoint["task_points"][0]["key"], "reading:1001:7002");
+    assert_eq!(env.count("SELECT COUNT(*) FROM write_intents"), 0);
+}
+
+#[tokio::test]
+async fn document_and_reading_business_failure_never_mark_passed() {
+    for (tag, card, body) in [
+        (
+            "doc-rejected",
+            document_task_card(DOC_JOB, DOC_JTOKEN),
+            r#"{"error":"任务点未开放"}"#,
+        ),
+        (
+            "read-rejected",
+            reading_task_card(READ_CARD_JOB, READ_JTOKEN),
+            r#"{"status":false,"msg":"阅读任务点未开放"}"#,
+        ),
+    ] {
+        let env = Env::new(tag);
+        let profile = env.create_profile("13800002063", 1_760_000_000);
+        let run_id = start_detached_cards(&env, profile.id, &card).await;
+        env.push_ok(body);
+        let sleeper = Arc::new(RecordingSleeper::new());
+        let mut ctx = env.context(1_760_000_000);
+        let err = run_study_with(
+            &mut ctx,
+            profile.id,
+            &run_id,
+            "test-worker",
+            &wait_options(sleeper, None),
+        )
+        .await
+        .expect_err("平台业务失败不能成功");
+        assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::Conflict);
+        let run = env.open_store().run(&run_id).unwrap().unwrap();
+        assert_eq!(run.state, RunState::Failed);
+        let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+        assert_eq!(checkpoint["task_points"][0]["status"], "pending");
+        let calls: Vec<_> = env
+            .replay
+            .calls()
+            .into_iter()
+            .filter(|call| call.url.contains("/ananas/job/"))
+            .collect();
+        assert_eq!(calls.len(), 1, "业务失败不重试");
+        assert_eq!(env.count("SELECT COUNT(*) FROM write_intents"), 0);
+    }
+}
+
+#[tokio::test]
+async fn document_login_expiry_pauses_auth_and_never_marks_passed() {
+    // 200 登录页正文。
+    let env = Env::new("doc-login-page");
+    let profile = env.create_profile("13800002064", 1_760_000_000);
+    let run_id =
+        start_detached_cards(&env, profile.id, &document_task_card(DOC_JOB, DOC_JTOKEN)).await;
+    env.push(env.status(
+        403,
+        r#"<html><body><a href="https://passport2.chaoxing.com/login">用户登录</a></body></html>"#,
+    ));
+    let sleeper = Arc::new(RecordingSleeper::new());
+    let mut ctx = env.context(1_760_000_000);
+    let status = run_study_with(
+        &mut ctx,
+        profile.id,
+        &run_id,
+        "test-worker",
+        &wait_options(sleeper, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status.waiting_reason, Some(PauseKind::Auth));
+    let run = env.open_store().run(&run_id).unwrap().unwrap();
+    assert_eq!(run.state, RunState::Waiting);
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert_eq!(checkpoint["task_points"][0]["status"], "pending");
+
+    // 302 跳登录域名。
+    let env2 = Env::new("doc-login-redirect");
+    let profile2 = env2.create_profile("13800002065", 1_760_000_000);
+    let run2 =
+        start_detached_cards(&env2, profile2.id, &document_task_card(DOC_JOB, DOC_JTOKEN)).await;
+    env2.push(ReplayReply::Response(Response {
+        status: 302,
+        location: Some("https://passport2.chaoxing.com/login?refer=x".to_string()),
+        body: String::new(),
+        set_cookies: Vec::new(),
+    }));
+    let sleeper2 = Arc::new(RecordingSleeper::new());
+    let mut ctx2 = env2.context(1_760_000_000);
+    let status2 = run_study_with(
+        &mut ctx2,
+        profile2.id,
+        &run2,
+        "test-worker",
+        &wait_options(sleeper2, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status2.waiting_reason, Some(PauseKind::Auth));
+    let run2_row = env2.open_store().run(&run2).unwrap().unwrap();
+    assert_eq!(run2_row.state, RunState::Waiting);
+    let checkpoint2: Value = serde_json::from_str(&run2_row.checkpoint).unwrap();
+    assert_eq!(checkpoint2["task_points"][0]["status"], "pending");
+
+    // 401 由 GateTransport 转 Auth。
+    let env3 = Env::new("doc-login-401");
+    let profile3 = env3.create_profile("13800002066", 1_760_000_000);
+    let run3 =
+        start_detached_cards(&env3, profile3.id, &document_task_card(DOC_JOB, DOC_JTOKEN)).await;
+    env3.push(env3.status(401, ""));
+    let sleeper3 = Arc::new(RecordingSleeper::new());
+    let mut ctx3 = env3.context(1_760_000_000);
+    let status3 = run_study_with(
+        &mut ctx3,
         profile3.id,
+        &run3,
+        "test-worker",
+        &wait_options(sleeper3, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status3.waiting_reason, Some(PauseKind::Auth));
+    let checkpoint3: Value =
+        serde_json::from_str(&env3.open_store().run(&run3).unwrap().unwrap().checkpoint).unwrap();
+    assert_eq!(checkpoint3["task_points"][0]["status"], "pending");
+}
+
+#[tokio::test]
+async fn document_9010_challenge_and_rate_never_mark_passed() {
+    let env = Env::new("doc-9010");
+    let profile = env.create_profile("13800002067", 1_760_000_000);
+    let run_id =
+        start_detached_cards(&env, profile.id, &document_task_card(DOC_JOB, DOC_JTOKEN)).await;
+    env.push_ok("<html><body>9010 请完成验证码</body></html>");
+    let sleeper = Arc::new(RecordingSleeper::new());
+    let mut ctx = env.context(1_760_000_000);
+    let status = run_study_with(
+        &mut ctx,
+        profile.id,
+        &run_id,
+        "test-worker",
+        &wait_options(sleeper, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status.waiting_reason, Some(PauseKind::Captcha));
+    let run = env.open_store().run(&run_id).unwrap().unwrap();
+    assert_eq!(run.state, RunState::Waiting);
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert_eq!(checkpoint["task_points"][0]["status"], "pending");
+
+    let env2 = Env::new("read-rate");
+    let profile2 = env2.create_profile("13800002068", 1_760_000_000);
+    let run2 = start_detached_cards(
+        &env2,
+        profile2.id,
+        &reading_task_card(READ_CARD_JOB, READ_JTOKEN),
+    )
+    .await;
+    env2.push(env2.status(503, "unavailable"));
+    let sleeper2 = Arc::new(RecordingSleeper::new());
+    let mut ctx2 = env2.context(1_760_000_000);
+    let status2 = run_study_with(
+        &mut ctx2,
+        profile2.id,
+        &run2,
+        "test-worker",
+        &wait_options(sleeper2, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status2.waiting_reason, Some(PauseKind::Rate));
+    let checkpoint2: Value =
+        serde_json::from_str(&env2.open_store().run(&run2).unwrap().unwrap().checkpoint).unwrap();
+    assert_eq!(checkpoint2["task_points"][0]["status"], "pending");
+}
+
+#[tokio::test]
+async fn document_response_drift_fails_closed_and_never_marks_passed() {
+    for (tag, body) in [
+        ("doc-drift-html", "<html><body>changed</body></html>"),
+        ("doc-drift-empty-object", "{}"),
+        ("doc-drift-array", "[]"),
+        ("doc-drift-msg-only", r#"{"msg":"操作成功"}"#),
+        ("doc-drift-error-false-msg", r#"{"error":false,"msg":"ok"}"#),
+        ("doc-drift-msg-failure-text", r#"{"msg":"任务点未开放"}"#),
+    ] {
+        let env = Env::new(tag);
+        let profile = env.create_profile("13800002069", 1_760_000_000);
+        let run_id =
+            start_detached_cards(&env, profile.id, &document_task_card(DOC_JOB, DOC_JTOKEN)).await;
+        env.push_ok(body);
+        let sleeper = Arc::new(RecordingSleeper::new());
+        let mut ctx = env.context(1_760_000_000);
+        let err = run_study_with(
+            &mut ctx,
+            profile.id,
+            &run_id,
+            "test-worker",
+            &wait_options(sleeper, None),
+        )
+        .await
+        .expect_err("响应漂移不能当成成功");
+        assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::ParseDrift);
+        let run = env.open_store().run(&run_id).unwrap().unwrap();
+        assert_eq!(run.state, RunState::Failed);
+        let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+        assert_eq!(checkpoint["task_points"][0]["status"], "pending");
+    }
+}
+
+#[tokio::test]
+async fn document_missing_jtoken_fails_before_sending_request() {
+    let env = Env::new("doc-missing-jtoken");
+    let profile = env.create_profile("13800002070", 1_760_000_000);
+    let card = format!(
+        r#"{{"type":"document","job":true,"jobid":"{DOC_JOB}","otherInfo":"nodeId_1001-cpi_100000002","property":{{"module":"insertdoc","objectid":"{DOC_OBJECT}"}}}}"#
+    );
+    let run_id = start_detached_cards(&env, profile.id, &card).await;
+    env.push_ok(&cards_html(&card));
+    let sleeper = Arc::new(RecordingSleeper::new());
+    let mut ctx = env.context(1_760_000_000);
+    let err = run_study_with(
+        &mut ctx,
+        profile.id,
+        &run_id,
+        "test-worker",
+        &wait_options(sleeper, None),
+    )
+    .await
+    .expect_err("缺 jtoken 不能发出完成上报");
+    assert_eq!(
+        err.code(),
+        xxt_core::contract::v2::ErrorCode::ValidationFailed
+    );
+    assert_eq!(
+        env.replay.call_count(),
+        4,
+        "课程+章节+任务卡+刷新任务卡，不发完成上报"
+    );
+    let run = env.open_store().run(&run_id).unwrap().unwrap();
+    assert_eq!(run.state, RunState::Failed);
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert_eq!(checkpoint["task_points"][0]["status"], "pending");
+}
+
+#[tokio::test]
+async fn legacy_blocked_checkpoint_decodes_and_resumes_through_document_job() {
+    let env = Env::new("legacy-blocked-doc");
+    let profile = env.create_profile("13800002072", 1_760_000_000);
+    let legacy = json!({
+        "version": 1,
+        "course": {
+            "course_id": "23456789",
+            "clazz_id": "1122334",
+            "cpi": "99",
+            "name": "数据结构"
+        },
+        "phase": "run",
+        "task_points": [{
+            "key": "document:1001:7001",
+            "kind": "document",
+            "knowledge_id": "1001",
+            "object_id": DOC_OBJECT,
+            "jobid": DOC_JOB,
+            "other_info": "nodeId_1001-cpi_100000002",
+            "duration_secs": 0,
+            "status": "blocked",
+            "playing_secs": 0,
+            "reports": 0
+        }],
+        "current": 0,
+        "quiz": null,
+        "blocked": {
+            "reason": "no_verified_progress_endpoint",
+            "task_point_key": "document:1001:7001",
+            "kind": "document",
+            "hint": "缺少已取证的进度上报端点"
+        }
+    });
+    let legacy_text = legacy.to_string();
+    let decoded = StudyState::decode(&legacy_text).unwrap();
+    assert_eq!(decoded.task_points[0].status, TaskStatus::Pending);
+    assert_eq!(
+        decoded.task_points[0].jtoken, None,
+        "旧 checkpoint 缺 jtoken 不得注入空串哨兵"
+    );
+    assert!(!decoded.all_passed(), "旧 blocked 任务不得当成已通过");
+    assert_eq!(decoded.passed_count(), 0);
+    assert_eq!(
+        decoded.result_value()["task_points"][0]["status"],
+        "pending"
+    );
+    let encoded: Value = serde_json::from_str(&decoded.encode().unwrap()).unwrap();
+    assert!(
+        encoded.get("blocked").is_none(),
+        "新 checkpoint 不再输出 blocked"
+    );
+    assert_eq!(encoded["task_points"][0]["status"], "pending");
+    assert!(encoded["task_points"][0].get("jtoken").is_none());
+
+    let run_id = format!("legacy-doc-{}", profile.id);
+    {
+        let mut store = env.open_store();
+        store
+            .create_run(
+                NewRun {
+                    id: run_id.clone(),
+                    profile_id: profile.id,
+                    kind: RunKind::Study,
+                    input_digest: "legacy-doc-digest".to_string(),
+                    checkpoint: legacy_text,
+                },
+                1_760_000_000,
+            )
+            .unwrap();
+        let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+        conn.execute(
+            "UPDATE runs SET state='waiting', waiting_reason='manual' WHERE id=?1",
+            rusqlite::params![run_id],
+        )
+        .unwrap();
+    }
+    env.push_ok(&cards_html(&document_task_card(DOC_JOB, DOC_JTOKEN)));
+    env.push_ok(r#"{"status":true,"msg":"ok"}"#);
+    let mut ctx = env.context(1_760_000_010);
+    let status = resume_study_run(&mut ctx, profile.id, &run_id)
+        .await
+        .unwrap();
+    assert_eq!(status.state, ContractRunState::Done);
+    let result = status.result.expect("续跑完成应返回安全摘要");
+    assert_eq!(result["passed"], 1);
+    assert_eq!(result["total"], 1);
+    assert_eq!(env.replay.call_count(), 2, "只刷新任务卡并上报一次");
+    let job = job_call(&env, "/ananas/job/document");
+    let value = |name: &str| {
+        job.query
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_default()
+    };
+    assert_eq!(value("jobid"), DOC_JOB);
+    assert_eq!(value("jtoken"), DOC_JTOKEN);
+    assert_eq!(value("knowledgeid"), "1001");
+    let run = env.open_store().run(&run_id).unwrap().unwrap();
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert!(checkpoint.get("blocked").is_none());
+    assert_eq!(checkpoint["current"], 1);
+    assert_eq!(checkpoint["task_points"][0]["status"], "passed");
+    assert_eq!(checkpoint["task_points"][0]["jtoken"], DOC_JTOKEN);
+}
+
+#[tokio::test]
+async fn legacy_pending_jobs_checkpoint_without_blocked_refreshes_each_jtoken() {
+    let env = Env::new("legacy-pending-jobs");
+    let profile = env.create_profile("13800002073", 1_760_000_000);
+    let legacy = json!({
+        "version": 1,
+        "course": {
+            "course_id": "23456789",
+            "clazz_id": "1122334",
+            "cpi": "99",
+            "name": "数据结构"
+        },
+        "phase": "run",
+        "task_points": [
+            {
+                "key": format!("video:1001:{VIDEO_JOB}"),
+                "kind": "video",
+                "knowledge_id": "1001",
+                "object_id": VIDEO_OBJECT,
+                "jobid": VIDEO_JOB,
+                "other_info": VIDEO_OTHER,
+                "duration_secs": 60,
+                "status": "pending",
+                "playing_secs": 0,
+                "reports": 0
+            },
+            {
+                "key": "document:1001:7001",
+                "kind": "document",
+                "knowledge_id": "1001",
+                "object_id": DOC_OBJECT,
+                "jobid": DOC_JOB,
+                "other_info": "nodeId_1001-cpi_100000002",
+                "duration_secs": 0,
+                "status": "pending",
+                "playing_secs": 0,
+                "reports": 0
+            },
+            {
+                "key": "reading:1001:7002",
+                "kind": "reading",
+                "knowledge_id": "1001",
+                "jobid": READ_CARD_JOB,
+                "duration_secs": 0,
+                "status": "pending",
+                "playing_secs": 0,
+                "reports": 0,
+                "jtoken": ""
+            }
+        ],
+        "current": 0,
+        "quiz": null
+    });
+    let legacy_text = legacy.to_string();
+    let decoded = StudyState::decode(&legacy_text).unwrap();
+    assert!(decoded
+        .task_points
+        .iter()
+        .all(|point| point.status == TaskStatus::Pending));
+    assert_eq!(
+        decoded.task_points[1].jtoken, None,
+        "缺 jtoken 不得注入空串哨兵"
+    );
+    assert_eq!(decoded.task_points[2].jtoken, None, "旧空串哨兵解码为缺失");
+    let encoded: Value = serde_json::from_str(&decoded.encode().unwrap()).unwrap();
+    assert!(encoded.get("blocked").is_none());
+    assert!(
+        encoded["task_points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|point| point.get("jtoken").is_none()),
+        "解码后 checkpoint 不得保留空串 jtoken"
+    );
+
+    let run_id = format!("legacy-pending-{}", profile.id);
+    {
+        let mut store = env.open_store();
+        store
+            .create_run(
+                NewRun {
+                    id: run_id.clone(),
+                    profile_id: profile.id,
+                    kind: RunKind::Study,
+                    input_digest: "legacy-pending-digest".to_string(),
+                    checkpoint: legacy_text,
+                },
+                1_760_000_000,
+            )
+            .unwrap();
+        let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+        conn.execute(
+            "UPDATE runs SET state='waiting', waiting_reason='manual' WHERE id=?1",
+            rusqlite::params![run_id],
+        )
+        .unwrap();
+    }
+    let cards = format!(
+        "{},{}",
+        document_task_card(DOC_JOB, DOC_JTOKEN),
+        reading_task_card(READ_CARD_JOB, READ_JTOKEN)
+    );
+    env.push_ok(&media_status_json(60));
+    env.push_ok(r#"{"isPassed":true,"playTime":60,"duration":60}"#);
+    env.push_ok(&cards_html(&cards));
+    env.push_ok(r#"{"status":true,"msg":"ok"}"#);
+    env.push_ok(&cards_html(&cards));
+    env.push_ok(r#"{"status":true,"msg":"ok"}"#);
+
+    let mut ctx = env.context(1_760_000_020);
+    let status = resume_study_run(&mut ctx, profile.id, &run_id)
+        .await
+        .unwrap();
+    assert_eq!(status.state, ContractRunState::Done);
+    let result = status.result.expect("续跑完成应返回安全摘要");
+    assert_eq!(result["passed"], 3);
+    assert_eq!(result["total"], 3);
+    assert_eq!(
+        env.replay.call_count(),
+        6,
+        "媒体状态+媒体上报+两次任务卡刷新+两次完成上报"
+    );
+    let query_value = |call: &xxt::chaoxing::RecordedCall, name: &str| {
+        call.query
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str().to_owned())
+            .unwrap_or_default()
+    };
+    let doc_job = job_call(&env, "/ananas/job/document");
+    assert_eq!(query_value(&doc_job, "jobid"), DOC_JOB);
+    assert_eq!(query_value(&doc_job, "jtoken"), DOC_JTOKEN);
+    let read_job = job_call(&env, "/ananas/job/readv2");
+    assert_eq!(query_value(&read_job, "jobid"), READ_CARD_JOB);
+    assert_eq!(query_value(&read_job, "jtoken"), READ_JTOKEN);
+    let run = env.open_store().run(&run_id).unwrap().unwrap();
+    assert_eq!(run.state, RunState::Done);
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert!(checkpoint.get("blocked").is_none());
+    assert_eq!(checkpoint["current"], 3);
+    let points = checkpoint["task_points"].as_array().unwrap();
+    assert!(points.iter().all(|point| point["status"] == "passed"));
+    assert_eq!(points[0].get("jtoken"), None);
+    assert_eq!(points[1]["jtoken"], DOC_JTOKEN);
+    assert_eq!(points[2]["jtoken"], READ_JTOKEN);
+    assert!(
+        points
+            .iter()
+            .all(|point| point.get("jtoken").and_then(Value::as_str) != Some("")),
+        "checkpoint 不得持久化空串 jtoken"
+    );
+}
+
+#[tokio::test]
+async fn unknown_task_kind_fails_closed() {
+    let env = Env::new("unknown-fail-closed");
+    let profile = env.create_profile("13800002071", 1_760_000_000);
+    push_course_and_chapter(&env);
+    let unknown_card = r#"{"objectId":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","jobid":"7003","property":{"module":"live"}}"#;
+    env.push_ok(&cards_html(unknown_card));
+    let err = invoke(
+        &env,
+        profile.id,
         "study.start",
         json!({"course": "数据结构"}),
     )
@@ -970,10 +1670,10 @@ async fn document_and_reading_wait_manual_without_faking_progress_and_unknown_fa
     .unwrap_err();
     assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::Unsupported);
     assert_eq!(
-        env3.count("SELECT COUNT(*) FROM runs WHERE state='failed'"),
+        env.count("SELECT COUNT(*) FROM runs WHERE state='failed'"),
         1
     );
-    assert_eq!(env3.count("SELECT COUNT(*) FROM write_intents"), 0);
+    assert_eq!(env.count("SELECT COUNT(*) FROM write_intents"), 0);
 }
 
 #[tokio::test]
@@ -1248,6 +1948,229 @@ async fn listening_auto_enabled_makes_audio_quiz_claimable() {
         .unwrap();
     let claim: AgentClaim = serde_json::from_value(claim).unwrap();
     assert!(claim.claim.is_some());
+}
+
+#[tokio::test]
+async fn listening_19_default_blocks_claim_but_manual_answer_submits_encoded_children() {
+    let env = Env::new("quiz-listening-19-default");
+    let profile = env.create_profile("13800002015", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_listening_19_html()).await;
+
+    let pending = invoke(&env, profile.id, "study.pending", json!({}))
+        .await
+        .unwrap();
+    let pending: StudyPending = serde_json::from_value(pending).unwrap();
+    let item = &pending.runs[0];
+    assert!(!item.claimable);
+    assert_eq!(
+        item.blocked_reason,
+        Some(BlockedReason::ListeningAutoDisabled)
+    );
+    let question = &item.question_set.questions[0];
+    assert_eq!(question.qid, "501");
+    assert_eq!(question.raw_answer_type, 19);
+    assert!(!question.is_unsupported());
+    assert!(matches!(
+        question.response,
+        xxt_core::contract::v2::QuestionResponse::Composite {}
+    ));
+    assert_eq!(question.children.len(), 3);
+    assert_eq!(
+        question
+            .children
+            .iter()
+            .map(|child| child.raw_answer_type)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 3]
+    );
+    let audio = question
+        .assets
+        .iter()
+        .find(|asset| asset.role == xxt_core::contract::v2::AssetRole::Audio)
+        .expect("题集应带音频素材占位");
+    assert_eq!(audio.qid, "501");
+    let serialized = serde_json::to_string(&pending).unwrap();
+    assert!(!serialized.contains("dddddddddddddddddddddddddddddddd"));
+    assert!(!serialized.contains("sample.mp3"));
+    assert!(!question.stem.contains("alpha"));
+    assert!(!question.stem.contains("red"));
+
+    let claim = invoke(&env, profile.id, "study.claim", json!({}))
+        .await
+        .unwrap();
+    let claim: AgentClaim = serde_json::from_value(claim).unwrap();
+    assert!(claim.claim.is_none());
+    let store = env.open_store();
+    let types: Vec<String> = store
+        .events_after(profile.id, 0, Some(&run_id), 50)
+        .unwrap()
+        .into_iter()
+        .map(|event| event.event_type)
+        .collect();
+    assert_eq!(types, vec!["run.waiting"]);
+
+    env.push_ok(&quiz_listening_19_html());
+    env.push_ok(r#"{"status":3}"#);
+    env.push_ok(r#"{"status":true}"#);
+    env.push_ok(&cards_html(
+        r#"{"jobid":"5001","isPassed":true,"property":{"module":"work"}}"#,
+    ));
+    let out = invoke(
+        &env,
+        profile.id,
+        "study.answer",
+        json!({"run": run_id, "answers": listening_19_answers()}),
+    )
+    .await
+    .unwrap();
+    let status: JobStatus = serde_json::from_value(out).unwrap();
+    assert_eq!(status.state, ContractRunState::Done);
+    assert_eq!(status.result.as_ref().unwrap()["passed"], 1);
+
+    let calls = env.replay.calls();
+    let post = calls
+        .iter()
+        .find(|call| matches!(call.method, xxt::proto::transport::Method::Post))
+        .expect("应发出一次提交 POST");
+    let encoded = r#"[{"11111111-1111-4111-8111-111111111111":{"type":0,"answer":"B"},"22222222-2222-4222-8222-222222222222":{"type":1,"answer":"AB"},"33333333-3333-4333-8333-333333333333":{"type":3,"answer":false}}]"#;
+    assert!(
+        post.form
+            .iter()
+            .any(|(name, value)| name == "answer501" && value == encoded),
+        "表单答案编码不符：{:?}",
+        post.form
+    );
+    assert!(post
+        .form
+        .iter()
+        .any(|(name, value)| name == "answertype501" && value == "19"));
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.url.contains("addStudentWorkNewWeb"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn listening_19_auto_enabled_claim_and_answer_complete_with_token() {
+    let mut config = Config::default();
+    config.study.listening_auto = true;
+    let env = Env::with_config("quiz-listening-19-auto", config);
+    let profile = env.create_profile("13800002016", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_listening_19_html()).await;
+    let pending = invoke(&env, profile.id, "study.pending", json!({}))
+        .await
+        .unwrap();
+    let pending: StudyPending = serde_json::from_value(pending).unwrap();
+    assert!(pending.runs[0].claimable);
+    assert_eq!(pending.runs[0].blocked_reason, None);
+
+    let claim = invoke(
+        &env,
+        profile.id,
+        "study.claim",
+        json!({"run": run_id, "lease": 600}),
+    )
+    .await
+    .unwrap();
+    let claim: AgentClaim = serde_json::from_value(claim).unwrap();
+    let token = claim.claim.unwrap().claim_token;
+
+    env.push_ok(&quiz_listening_19_html());
+    env.push_ok(r#"{"status":3}"#);
+    env.push_ok(r#"{"status":true}"#);
+    env.push_ok(&cards_html(
+        r#"{"jobid":"5001","isPassed":true,"property":{"module":"work"}}"#,
+    ));
+    let out = invoke(
+        &env,
+        profile.id,
+        "study.answer",
+        json!({
+            "run": run_id,
+            "answers": listening_19_answers(),
+            "claim_token": token
+        }),
+    )
+    .await
+    .unwrap();
+    let status: JobStatus = serde_json::from_value(out).unwrap();
+    assert_eq!(status.state, ContractRunState::Done);
+    assert_eq!(status.result.as_ref().unwrap()["passed"], 1);
+    let calls = env.replay.calls();
+    let post = calls
+        .iter()
+        .find(|call| matches!(call.method, xxt::proto::transport::Method::Post))
+        .expect("应发出一次提交 POST");
+    assert!(post.form.iter().any(|(name, value)| {
+        name == "answer501"
+            && value == r#"[{"11111111-1111-4111-8111-111111111111":{"type":0,"answer":"B"},"22222222-2222-4222-8222-222222222222":{"type":1,"answer":"AB"},"33333333-3333-4333-8333-333333333333":{"type":3,"answer":false}}]"#
+    }));
+}
+
+#[tokio::test]
+async fn listening_19_invalid_child_blocks_claim_emits_event_once_and_rejects_answer() {
+    let html = quiz_listening_19_html().replace(
+        "itemId=\"33333333-3333-4333-8333-333333333333\" qtype=\"3\"",
+        "itemId=\"33333333-3333-4333-8333-333333333333\" qtype=\"2\"",
+    );
+    assert_ne!(html, quiz_listening_19_html());
+    let env = Env::new("quiz-listening-19-invalid-child");
+    let profile = env.create_profile("13800002017", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &html).await;
+
+    let pending = invoke(&env, profile.id, "study.pending", json!({}))
+        .await
+        .unwrap();
+    let pending: StudyPending = serde_json::from_value(pending).unwrap();
+    let item = &pending.runs[0];
+    assert!(!item.claimable);
+    assert_eq!(item.blocked_reason, Some(BlockedReason::Unsupported));
+    let parent = &item.question_set.questions[0];
+    assert_eq!(parent.raw_answer_type, 19);
+    assert!(parent.is_unsupported());
+    assert_eq!(parent.children.len(), 3);
+    assert_eq!(parent.children[2].raw_answer_type, 2);
+
+    let store = env.open_store();
+    let events = store
+        .events_after(profile.id, 0, Some(&run_id), 50)
+        .unwrap();
+    let types: Vec<&str> = events
+        .iter()
+        .map(|event| event.event_type.as_str())
+        .collect();
+    assert_eq!(types, vec!["run.waiting", "question.unsupported"]);
+    let payload: Value = serde_json::from_str(&events[1].payload).unwrap();
+    assert_eq!(payload["unsupported_count"], 1);
+    assert_eq!(payload["raw_types"]["19"], 1);
+    assert_eq!(payload["qids"], json!(["501"]));
+
+    for _ in 0..2 {
+        let claim = invoke(&env, profile.id, "study.claim", json!({}))
+            .await
+            .unwrap();
+        let claim: AgentClaim = serde_json::from_value(claim).unwrap();
+        assert!(claim.claim.is_none());
+    }
+    let events = store
+        .events_after(profile.id, 0, Some(&run_id), 50)
+        .unwrap();
+    assert_eq!(events.len(), 2);
+
+    let err = invoke(
+        &env,
+        profile.id,
+        "study.answer",
+        json!({"run": run_id, "answers": listening_19_answers()}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::Unsupported);
+    assert_eq!(err.http_status(), 422);
+    assert_eq!(env.count("SELECT COUNT(*) FROM write_intents"), 0);
 }
 
 #[tokio::test]

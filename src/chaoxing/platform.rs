@@ -1106,7 +1106,7 @@ impl Platform {
                 let page = match parse_dowork(&body) {
                     Ok(page) => page,
                     Err(err) => {
-                        if location.is_none() && is_read_only_work(&body) {
+                        if is_read_only_work(&body) {
                             return Ok(None);
                         }
                         return Err(proto_error_to_kernel(err, "解析作答页", Some(phone), None));
@@ -1195,8 +1195,15 @@ impl Platform {
                     .call_url(Method::Get, target, Vec::new(), Some(task_url.clone()))
                     .await
                     .map_err(|err| proto_error_to_kernel(err, "读取作答页", Some(phone), None))?;
-                let page = parse_dowork(&page_response.body)
-                    .map_err(|err| proto_error_to_kernel(err, "解析作答页", Some(phone), None))?;
+                let page = match parse_dowork(&page_response.body) {
+                    Ok(page) => page,
+                    Err(err) => {
+                        if is_read_only_work(&page_response.body) {
+                            return Ok(None);
+                        }
+                        return Err(proto_error_to_kernel(err, "解析作答页", Some(phone), None));
+                    }
+                };
                 Ok(Some(page))
             })
         })

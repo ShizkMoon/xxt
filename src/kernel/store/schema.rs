@@ -1,7 +1,7 @@
-//! v1 schema：5 张核心表 + 3 张服务表（设计 §5.7）。
+//! schema：v1 的 8 张核心/服务表 + v2 的签到位置表。
 //!
 //! 这里只有一份 DDL，列、CHECK、UNIQUE 与索引逐字对应设计文档。迁移用
-//! `PRAGMA user_version`：0 → 1 在一个 `IMMEDIATE` 事务里全量建表并写版本号，重复打开幂等；
+//! `PRAGMA user_version`：每段迁移在 `IMMEDIATE` 事务里只追加新对象并更新版本号，重复打开幂等；
 //! 版本高于当前程序支持的值直接报 `SchemaTooNew`，不尝试降级。
 
 use rusqlite::{Connection, TransactionBehavior};
@@ -9,10 +9,10 @@ use rusqlite::{Connection, TransactionBehavior};
 use super::StoreError;
 
 /// 当前 schema 版本。加表或加列时 +1，并在 `migrate` 里追加一段。
-pub const SCHEMA_VERSION: i32 = 1;
+pub const SCHEMA_VERSION: i32 = 2;
 
-/// v1 的 8 张表；测试按它核对「该有的都有、旧表没有留下」。
-pub const TABLES: [&str; 8] = [
+/// 当前全部 9 张表；测试按它核对「该有的都有、旧表没有留下」。
+pub const TABLES: [&str; 9] = [
     "profiles",
     "runs",
     "gates",
@@ -21,6 +21,7 @@ pub const TABLES: [&str; 8] = [
     "api_keys",
     "events",
     "outbox",
+    "checkin_locations",
 ];
 
 /// 设计文档列出的全部索引（`runs_active` 为部分唯一索引）。
@@ -94,6 +95,16 @@ CREATE INDEX captchas_state ON captchas(state, expires_at);
 CREATE INDEX captchas_profile_state ON captchas(profile_id, state);
 "#;
 
+const V2: &str = r#"
+CREATE TABLE checkin_locations(
+    profile_id INTEGER PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+    latitude REAL NOT NULL,
+    longitude REAL NOT NULL,
+    address TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+"#;
+
 /// 连接级 PRAGMA 与迁移。每次开库都跑，开销是一次 pragma 读。
 ///
 /// `busy_timeout` 最先设：并发打开同一个新库时，其余 pragma 与迁移本身也要等锁。
@@ -117,9 +128,14 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     if version == SCHEMA_VERSION {
         return Ok(());
     }
-    // 当前只有 v1：走到这里 version 必为 0（0 → 1 全量建表）。
+    // 按版本逐段追加；每段只创建新对象，不重建或改写旧表数据。
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute_batch(V1)?;
+    if version < 1 {
+        tx.execute_batch(V1)?;
+    }
+    if version < 2 {
+        tx.execute_batch(V2)?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -182,11 +198,11 @@ mod tests {
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .unwrap();
         assert_eq!(journal, "wal");
-        assert_eq!(pragma_i64(&conn, "user_version"), 1);
+        assert_eq!(pragma_i64(&conn, "user_version"), 2);
 
         // 重复 initialize 不改版本、不重建表。
         initialize(&mut conn).unwrap();
-        assert_eq!(pragma_i64(&conn, "user_version"), 1);
+        assert_eq!(pragma_i64(&conn, "user_version"), 2);
         conn.execute(
             "INSERT INTO profiles(phone, uid, fid, cookie_blob_enc, created_at)
              VALUES ('13800000000', 'u', 'f', x'00', 1)",
@@ -205,14 +221,14 @@ mod tests {
         let db = TestDb::new("too-new");
         let mut conn = Connection::open(&db.path).unwrap();
         initialize(&mut conn).unwrap();
-        conn.pragma_update(None, "user_version", 2).unwrap();
+        conn.pragma_update(None, "user_version", 3).unwrap();
 
         let err = initialize(&mut conn).unwrap_err();
         assert!(matches!(
             err,
             StoreError::SchemaTooNew {
-                found: 2,
-                supported: 1
+                found: 3,
+                supported: 2
             }
         ));
     }

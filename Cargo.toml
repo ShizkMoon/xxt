@@ -11,7 +11,7 @@ license = "MIT"
 [workspace.dependencies]
 # 协议层（D19）
 tokio = { version = "1.54", default-features = false }
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "webpki-roots", "form", "query"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "webpki-roots", "form", "multipart", "query"] }
 # reqwest 的 `rustls` feature 绑的是 aws-lc-rs，它在 Windows 上要 cmake + nasm 才能编。
 # 本机没有两者，改用 rustls 的 ring provider（只需要 C 编译器），启动时装入进程默认 provider。
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

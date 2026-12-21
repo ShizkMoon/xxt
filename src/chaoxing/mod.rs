@@ -1,6 +1,7 @@
 //! Chaoxing 平台适配层（v2）：Gate 授权出网、加密会话池、挑战校验。
 
 pub mod assets;
+pub mod checkin;
 pub mod dowork;
 pub mod platform;
 pub mod study;

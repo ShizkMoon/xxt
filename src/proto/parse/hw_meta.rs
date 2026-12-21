@@ -78,18 +78,23 @@ fn title(body: &str) -> Option<String> {
 }
 
 /// `智能分析 12.5 分` / `得分: 88 分`。取不到就是 None，不猜 0 分。
+/// 数字必须紧跟标签（只允许冒号与空白），且后面有「分」：题干正文里的
+/// 「学生成绩必须在0-100分之间」不能被当成得分。
 fn score(body: &str) -> Option<String> {
     for label in ["智能分析", "得分", "成绩", "总评"] {
-        let Some(rest) = body.split_once(label).map(|(_, rest)| rest) else {
-            continue;
-        };
-        let digits: String = rest
-            .trim_start_matches(|c: char| !c.is_ascii_digit() && c != '-')
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '.')
-            .collect();
-        if !digits.is_empty() {
-            return Some(digits);
+        let mut rest = body;
+        while let Some(pos) = rest.find(label) {
+            let after = &rest[pos + label.len()..];
+            let after =
+                after.trim_start_matches(|c: char| c == ':' || c == '：' || c.is_whitespace());
+            let digits: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if !digits.is_empty() && after[digits.len()..].trim_start().starts_with('分') {
+                return Some(digits);
+            }
+            rest = after;
         }
     }
     None

@@ -8,6 +8,7 @@ mod error;
 mod options;
 mod port;
 mod runner;
+mod transcribe;
 mod workspace;
 
 pub use crate::kernel::config::AgentDriver;
@@ -21,4 +22,5 @@ pub use port::{
 pub use runner::{AgentOutcome, AgentPass, AgentRunner, AGENT_PASS_VERSION};
 pub use workspace::{
     AgentTask, AgentTaskAsset, WorkspaceGuard, AGENT_TASK_VERSION, ASSETS_DIR, MAX_ANSWERS_BYTES,
+    TRANSCRIPTS_DIR,
 };

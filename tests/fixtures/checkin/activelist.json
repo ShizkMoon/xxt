@@ -1,0 +1,67 @@
+{
+  "result": 1,
+  "data": {
+    "activeList": [
+      {
+        "activeId": "900100001",
+        "activeType": 2,
+        "status": 1,
+        "otherId": "0",
+        "nameOne": "合成点击签到",
+        "startTime": 1700000000000,
+        "endTime": 1700003600000
+      },
+      {
+        "id": 900100002,
+        "activeType": "sign",
+        "status": "1",
+        "otherId": "4",
+        "nameFour": "合成定位签到",
+        "startTime": "1700000100000",
+        "endTime": "1700003700000"
+      },
+      {
+        "activeId": "900100003",
+        "activeType": 2,
+        "status": 1,
+        "otherId": "2",
+        "nameOne": "合成二维码签到"
+      },
+      {
+        "id": "900100004",
+        "activeType": 2,
+        "status": 1,
+        "otherId": "3",
+        "name": "合成手势签到"
+      },
+      {
+        "activeId": 900100005,
+        "activeType": 2,
+        "status": 1,
+        "otherId": 5,
+        "nameOne": "合成密码签到"
+      },
+      {
+        "activeId": "900100006",
+        "activeType": 2,
+        "status": 1,
+        "otherId": "9",
+        "nameOne": "合成未知签到"
+      },
+      {
+        "activeId": "900100007",
+        "activeType": 2,
+        "status": 0,
+        "otherId": "0",
+        "nameOne": "合成已结束签到"
+      },
+      {
+        "activeId": "900100008",
+        "activeType": 1,
+        "status": 1,
+        "otherId": "0",
+        "nameOne": "合成非签到活动"
+      }
+    ]
+  }
+}

@@ -125,6 +125,12 @@ pub enum Command {
         command: CaptchaCommand,
     },
 
+    /// 签到列表、服务端允许的签到与 profile 位置。
+    Checkin {
+        #[command(subcommand)]
+        command: CheckinCommand,
+    },
+
     /// 输出命令清单。
     Manifest,
 
@@ -331,6 +337,27 @@ pub enum CaptchaCommand {
         id: String,
         #[arg(long)]
         input: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CheckinCommand {
+    List {
+        course_id: String,
+        class_id: String,
+    },
+    Answer {
+        course_id: String,
+        class_id: String,
+        active_id: String,
+    },
+    Location {
+        #[arg(long)]
+        latitude: Option<f64>,
+        #[arg(long)]
+        longitude: Option<f64>,
+        #[arg(long)]
+        address: Option<String>,
     },
 }
 

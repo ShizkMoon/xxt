@@ -106,7 +106,7 @@ fn sha256_hex(input: &str) -> String {
 }
 
 #[test]
-fn schema_v1_tables_indexes_checks_and_idempotent_open() {
+fn schema_tables_indexes_checks_and_idempotent_open() {
     let db = TestDb::new("schema");
     let mut store = db.open();
     let profile = store
@@ -118,7 +118,7 @@ fn schema_v1_tables_indexes_checks_and_idempotent_open() {
         let version: i32 = raw
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
         let journal: String = raw
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .unwrap();
@@ -140,6 +140,7 @@ fn schema_v1_tables_indexes_checks_and_idempotent_open() {
             vec![
                 "api_keys",
                 "captchas",
+                "checkin_locations",
                 "events",
                 "gates",
                 "outbox",
@@ -147,7 +148,7 @@ fn schema_v1_tables_indexes_checks_and_idempotent_open() {
                 "runs",
                 "write_intents",
             ],
-            "v1 严格 8 张表，不含旧库表"
+            "当前 schema 严格 9 张表，不含旧库表"
         );
 
         let mut indexes: Vec<String> = raw
@@ -240,8 +241,8 @@ fn schema_v1_tables_indexes_checks_and_idempotent_open() {
     let version: i32 = raw
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 1);
-    raw.pragma_update(None, "user_version", 2).unwrap();
+    assert_eq!(version, 2);
+    raw.pragma_update(None, "user_version", 3).unwrap();
     drop(raw);
     drop(reopened);
     let err = match Store::open(&db.path) {
@@ -251,10 +252,89 @@ fn schema_v1_tables_indexes_checks_and_idempotent_open() {
     assert!(matches!(
         err,
         StoreError::SchemaTooNew {
-            found: 2,
-            supported: 1
+            found: 3,
+            supported: 2
         }
     ));
+}
+
+#[test]
+fn schema_v1_database_migrates_to_v2_without_losing_profiles() {
+    let db = TestDb::new("migrate-v1");
+    {
+        let raw = Connection::open(db.path()).unwrap();
+        raw.execute_batch(
+            "CREATE TABLE profiles(
+                id INTEGER PRIMARY KEY, phone TEXT NOT NULL UNIQUE, name TEXT NOT NULL DEFAULT '',
+                uid TEXT NOT NULL, fid TEXT NOT NULL, cookie_blob_enc BLOB NOT NULL,
+                created_at INTEGER NOT NULL, last_login_at INTEGER);
+             INSERT INTO profiles(phone, name, uid, fid, cookie_blob_enc, created_at)
+             VALUES ('13800000011', '旧用户', 'uid-old', 'fid-old', x'AA', 123);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+    let mut store = Store::open(&db.path).unwrap();
+    let raw = db.raw();
+    let version: i32 = raw
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    let profile = store.profile_by_phone("13800000011").unwrap().unwrap();
+    assert_eq!(profile.name, "旧用户");
+    assert_eq!(profile.uid, "uid-old");
+    assert_eq!(profile.fid, "fid-old");
+    assert_eq!(profile.cookie_blob_enc, vec![0xAA]);
+    assert!(store.checkin_location(profile.id).unwrap().is_none());
+    let stored = store
+        .upsert_checkin_location(profile.id, 31.25, 121.5, "合成地址", 456)
+        .unwrap();
+    assert_eq!(stored.latitude, 31.25);
+    assert_eq!(stored.updated_at, 456);
+}
+
+#[test]
+fn checkin_location_is_per_profile_and_cascades_on_profile_delete() {
+    let db = TestDb::new("checkin-location");
+    let mut store = db.open();
+    let first = make_profile(&mut store, "13800000021");
+    let second = make_profile(&mut store, "13800000022");
+    assert!(store.checkin_location(first).unwrap().is_none());
+    assert!(store.checkin_location(second).unwrap().is_none());
+
+    let saved = store
+        .upsert_checkin_location(first, 31.1234567, 121.7654321, "合成地址甲", 1_000)
+        .unwrap();
+    assert_eq!(saved.profile_id, first);
+    assert_eq!(saved.address, "合成地址甲");
+    assert_eq!(store.checkin_location(first).unwrap().unwrap(), saved);
+    assert!(store.checkin_location(second).unwrap().is_none());
+    let debug = format!("{saved:?}");
+    assert!(!debug.contains("31.1234567"));
+    assert!(!debug.contains("121.7654321"));
+    assert!(!debug.contains("合成地址甲"));
+
+    let updated = store
+        .upsert_checkin_location(first, -12.5, 130.25, "合成地址乙", 2_000)
+        .unwrap();
+    assert_eq!(updated.latitude, -12.5);
+    assert_eq!(updated.longitude, 130.25);
+    assert_eq!(updated.address, "合成地址乙");
+    assert_eq!(updated.updated_at, 2_000);
+    assert!(store.checkin_location(second).unwrap().is_none());
+
+    let other = store
+        .upsert_checkin_location(second, 1.0, 2.0, "合成地址丙", 3_000)
+        .unwrap();
+    assert_eq!(other.profile_id, second);
+    assert_eq!(store.checkin_location(first).unwrap().unwrap(), updated);
+
+    let raw = db.raw();
+    raw.pragma_update(None, "foreign_keys", "ON").unwrap();
+    raw.execute("DELETE FROM profiles WHERE id = ?1", [first])
+        .unwrap();
+    assert!(store.checkin_location(first).unwrap().is_none());
+    assert_eq!(store.checkin_location(second).unwrap().unwrap(), other);
 }
 
 #[test]

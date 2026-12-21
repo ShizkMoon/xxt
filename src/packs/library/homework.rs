@@ -335,12 +335,16 @@ async fn show_async(
     } else {
         item.status
     };
+    let title = meta.title.or_else(|| {
+        let title = item.title.trim();
+        (!title.is_empty()).then(|| title.to_owned())
+    });
     Ok(HomeworkDetail {
         schema_version: HomeworkDetailVersion,
         course: course.name,
         index,
         status,
-        title: meta.title,
+        title,
         question_count: meta.question_count,
         full_score: meta.full_score,
         start_time: clean_text(meta.start_time),

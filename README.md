@@ -4,10 +4,11 @@
 
 - 2 个 package：纯库 `xxt-core` + 运行时 `xxt`；1 个 bin `xxt`。
 - 两种运行模式：本机一次性 CLI；`xxt serve` 常驻 HTTP 服务（Bearer key + 作用域 + 限流）。
-- 26 条 Agent 命令 + 隐藏 `__worker`；本机管理面 `serve` / `key` / `notify` / `agent run` 不进远程 manifest。
+- 29 条 Agent 命令 + 隐藏 `__worker`；本机管理面 `serve` / `key` / `notify` / `agent run` 不进远程 manifest。
 - 本地 / 远程解题 runner：`xxt agent run` 认领 `study claim`，驱动 Pi / Codex / command，答案只经内存提交，不落库。
 - stdout 只有 JSON（`events wait` 为单页 JSON，HTTP `stream=1` 为 NDJSON）；诊断、进度与警告走 stderr。
-- 不内置模型、转写、OCR 或答题；不存密码、答案、验证码答案；只存加密 cookie。
+- 不内置模型、OCR 或答题；听力转写可选外部 HTTP / 命令服务（默认关闭）；不存密码、答案、验证码答案；只存加密 cookie。
+- 产品边界：手机端只做手机专属签到、位置选择与上传、向服务器派发刷课任务 / 查看状态 / 处理人工与验证码；手机不在本地执行刷课，刷课 worker 只在电脑或服务器运行。
 
 ## 核心能力
 
@@ -15,7 +16,8 @@
 |---|---|
 | 看 | 课程、资料、章节任务点、作业、question-set；稳定 id 与分页游标 |
 | 取 | 资产物化为 `path` + `sha256` + `bytes` + `mime` + `role`；CAS 单文件 200 MiB、每 profile 2 GiB |
-| 做 | 作业两段式提交（`--dry-run` / `--yes`）；study 五类任务点推进到服务端 `isPassed`；`--detach` 可暂停恢复 |
+| 做 | 作业两段式提交（`--dry-run` / `--yes`）；study 五类任务点推进（视频 / 音频认服务端 `isPassed`，文档 / 阅读认完成响应确认，quiz 认领与提交）；`--detach` 可暂停恢复 |
+| 签到 | `checkin list` 实时活动；仅提交无需拍照的点击签到与已保存位置的定位签到；手机专属类型返回 `PhoneOnly` |
 | 过 | 统一 challenge 生命周期 + Solver 链（`agent` / `http:<name>` / `command:<name>`）；Gate 六类预算与退避 |
 | 报 | `events` 日志 + 事务 outbox + Webhook（HMAC-SHA256、指数退避、死信）；`events wait` 长轮询 |
 | 接 | HTTP `/v1`：manifest / schema / commands / events / runs / blobs；健康与 Prometheus 指标 |
@@ -62,6 +64,12 @@ xxt study claim --run <run> --lease 600 --profile 13800000000
 xxt study answer <run> --input answers.json --profile 13800000000
 xxt study pause --reason manual --profile 13800000000
 
+# 签到：实时列表、保存当前 profile 位置、提交允许的服务端签到
+xxt checkin list <course_id> <class_id> --profile 13800000000
+xxt checkin location --latitude 30.000000 --longitude 120.000000 --address '<地址>' --profile 13800000000
+xxt checkin location --profile 13800000000
+xxt checkin answer <course_id> <class_id> <active_id> --profile 13800000000
+
 # 状态、续跑、事件与验证码
 xxt run status <run> --profile 13800000000
 xxt run resume <run> --profile 13800000000
@@ -74,7 +82,7 @@ xxt temp clean --dry-run
 xxt temp clean --older-than 7d
 ```
 
-`homework submit` 的 `--dry-run` 与 `--yes` 互斥；只预览用前者，确认提交用后者。`study answer` 不接受 `--detach`，当场提交并回查；含音频的 quiz 在 `[study] listening_auto = false` 时不发放自动 claim，人工仍可提交。
+`homework submit` 的 `--dry-run` 与 `--yes` 互斥；只预览用前者，确认提交用后者。`study answer` 不接受 `--detach`，当场提交并回查；含音频的 quiz 在 `[study] listening_auto = false` 时不发放自动 claim，人工仍可提交。`checkin answer` 只提交无需拍照的点击签到或已保存位置的定位签到，其他类型返回 `PhoneOnly`，未保存位置返回 `LocationRequired`，写请求单发不重放。
 
 ## 远程部署调用
 
@@ -123,9 +131,11 @@ xxt agent run --driver command --driver-path /usr/local/bin/my-agent --once
 
 临时文件固定写到系统临时目录下的 `xxt/`（Unix `/tmp/xxt` 或 `$TMPDIR/xxt`，Windows `%TEMP%\xxt`），不设应用级覆盖；资产按 sha256 内容寻址，Agent 工作区固定 24 小时 TTL，`temp clean` 按保护集清理。配置字段与取值范围见 [deploy/xxt.toml.example](deploy/xxt.toml.example)。
 
+本地 Agent 默认 `[agent] audio_mode = "transcribe"`；`[agent.transcribe].provider` 默认 `none`，可配外部 `http`（OpenAI 兼容 `POST /audio/transcriptions`）或 `command`（无 shell argv）。转写文本只写入当前 attempt 工作区的 `transcripts/<sha256>.txt`，不进入 CAS、数据库、事件或日志。`audio_mode = "native"` 当前对所有驱动都拒绝；`listening_auto = true` 且未配置转写时 Agent 启动预检失败。
+
 ## 文档
 
-- [docs/design/architecture.md](docs/design/architecture.md)：已实现架构（模块、存储、状态机、API、26 命令、未验证项）。
+- [docs/design/architecture.md](docs/design/architecture.md)：已实现架构（模块、存储、状态机、API、29 命令、未验证项）。
 - [docs/design/implementation-status.md](docs/design/implementation-status.md)：当前实现状态与验证证据。
 - [docs/design/ai-core-architecture-proposal.md](docs/design/ai-core-architecture-proposal.md)：v2 设计契约（方案）。
 - [docs/design/decisions.md](docs/design/decisions.md)：历史决策记录（R3，已被 v2 取代）。
@@ -147,11 +157,14 @@ cargo fmt --all -- --check
 
 ## 已知边界（未验证）
 
-- 真实听力页 fixture 缺失：音频解析与下载链已实现，`[study] listening_auto` 默认 `false`，真听力页验收后才建议开启自动认领。
+- 真实听力页 fixture 缺失：quiz 类型 19 组合题仅由合成 fixture 与页面 JS 覆盖，children 仅 0/1/3 启用；`[study] listening_auto` 默认 `false`，带音频题不自动认领但可人工作答。
+- 真实外部转写服务与 Pi 原生音频未打通：Pi 1.10.0 只有 text/image 输入，`audio_mode = "native"` 在配置与启动预检拒绝；转写只有离线 mock / helper 测试，`listening_auto = true` 且 `provider = "none"` 会预检失败。
 - 登录二次校验协议未取证：`purpose=login` 的短信 / 图形校验 challenge 返回 `Unsupported`，不能自动续跑登录。
-- `document` / `reading` 任务点没有已取证的进度上报端点，worker 停在 `waiting(manual)`，不伪造完成。
+- `document` / `reading` 已完成上报并严格确认响应（`status` / `success` / `isPassed` 为真或 `code` 成功；纯 `msg` 或无显式正向信号按 `ParseDrift`）：真实账号验证了 2 个 Document 任务点（写后卡片 `job` 字段消失），Reading 只有离线 fixture；未知任务类型 fail closed。
+- 真实账号 `checkin list` 仅只读验证 8 个 course / class 均成功，当时无活动；`checkin answer` 未做真实提交，签到协议仅由合成 fixture 验证。
 - M1 刷课上报：`isdrag` 最终取值与 `multimedia/log` 全部参数是否必需仍未完全验证（`isdrag=3` 未翻 `isPassed`，见 [docs/design/m1-spike.md](docs/design/m1-spike.md)）。
 - Pi / Codex driver 未在真机完成端到端认领→作答→提交；测试用假 driver 验证探测、超时、进程树清理与答案校验。
-- 没有对真实学习通账号做端到端验证；写侧提交与验证码验证同样只按 fixture / mock 验证。
+- 真实学习通账号只做了有限验证：Document 2 个任务点与 `checkin list` 只读；其余写提交、验证码验证与真 DFS 文件下载仍只按 fixture / mock 验证。
 - `xxt serve` 不内置 TLS：非回环监听必须由本机反代终止 TLS，或在可信网络下显式 `--allow-insecure`。
+- Linux systemd / Docker 未在实机运行；历史 work/view 结果页题目未解析。
 - 跨进程 CAS 配额（每 profile 2 GiB、单文件 200 MiB）与 Gate 并发未做多进程压测；配额与限流逻辑有单进程测试。

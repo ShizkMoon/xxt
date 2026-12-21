@@ -96,6 +96,10 @@ pub enum ErrorCode {
     InputMissing,
     /// 题型或能力不受支持（如 `unsupported{raw_answer_type}`）。
     Unsupported,
+    /// 该签到只能由手机端完成（人脸、拍照、二维码、手势、密码或无法确认类型）。
+    PhoneOnly,
+    /// 当前 profile 尚未保存定位签到所需的坐标与地址。
+    LocationRequired,
     /// 单文件超过 200 MiB 上限。
     BlobTooLarge,
     /// 上传字节的 sha256 与声明的值不一致。
@@ -168,6 +172,8 @@ impl ErrorCode {
         ErrorCode::ValidationFailed,
         ErrorCode::InputMissing,
         ErrorCode::Unsupported,
+        ErrorCode::PhoneOnly,
+        ErrorCode::LocationRequired,
         ErrorCode::BlobTooLarge,
         ErrorCode::BlobDigestMismatch,
         ErrorCode::QuotaExceeded,
@@ -204,6 +210,8 @@ impl ErrorCode {
             ErrorCode::ValidationFailed => "ValidationFailed",
             ErrorCode::InputMissing => "InputMissing",
             ErrorCode::Unsupported => "Unsupported",
+            ErrorCode::PhoneOnly => "PhoneOnly",
+            ErrorCode::LocationRequired => "LocationRequired",
             ErrorCode::BlobTooLarge => "BlobTooLarge",
             ErrorCode::BlobDigestMismatch => "BlobDigestMismatch",
             ErrorCode::QuotaExceeded => "QuotaExceeded",
@@ -249,6 +257,8 @@ impl ErrorCode {
             ErrorCode::ValidationFailed
             | ErrorCode::InputMissing
             | ErrorCode::Unsupported
+            | ErrorCode::PhoneOnly
+            | ErrorCode::LocationRequired
             | ErrorCode::BlobTooLarge
             | ErrorCode::BlobDigestMismatch => ErrorType::InputInvalid,
             ErrorCode::RateLimited | ErrorCode::RiskControl => ErrorType::RiskControl,
@@ -288,6 +298,8 @@ impl ErrorCode {
             ErrorCode::ValidationFailed
             | ErrorCode::InputMissing
             | ErrorCode::Unsupported
+            | ErrorCode::PhoneOnly
+            | ErrorCode::LocationRequired
             | ErrorCode::BlobTooLarge
             | ErrorCode::BlobDigestMismatch => 422,
             ErrorCode::RateLimited | ErrorCode::RiskControl => 429,

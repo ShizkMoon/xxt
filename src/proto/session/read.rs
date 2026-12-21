@@ -37,6 +37,9 @@ pub const NOTICE_MAX_PAGES: usize = 5;
 /// 资料下载入口不带 Referer 会 403 的是 CDN 那一段，不是入口本身；入口只回 302。
 const CDN_REFERER: &str = "https://pan-yz.chaoxing.com/";
 
+/// 课程中间页的来源页（旧读侧 `session.py::course_page` 同值）。
+const COURSE_PAGE_REFERER: &str = "https://mooc1.chaoxing.com/visit/interaction";
+
 /// 云盘首页的会话常量。`encstr` 每次进页面都变，`rootdir` 是根目录 id。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PanIndex {
@@ -105,7 +108,7 @@ impl<T: Transport> Session<T> {
             tokio::time::sleep(wait).await;
         }
         let response = self
-            .call(
+            .get_following(
                 &COURSE_PAGE,
                 params(&[
                     ("courseid", &course.courseid),
@@ -114,6 +117,7 @@ impl<T: Transport> Session<T> {
                     ("ismooc2", "1"),
                     ("v", "2"),
                 ]),
+                Some(COURSE_PAGE_REFERER.to_owned()),
             )
             .await?;
         let keys = parse::course_page::parse_course_page(&response.body)?;
@@ -163,10 +167,9 @@ impl<T: Transport> Session<T> {
     }
 
     /// 作业详情页的标量（题量/满分/时间窗/得分）。地址来自列表项的 `data` 属性。
+    /// 真实链接是 `work/task`，服务端 302 到作答页或已交查看页，要跟完再解析。
     pub async fn homework_meta(&mut self, url: &str) -> Result<HomeworkMeta, ProtoError> {
-        let response = self
-            .call_url(Method::Get, url.to_owned(), Vec::new(), None)
-            .await?;
+        let response = self.get_url_following(url.to_owned(), None).await?;
         parse::hw_meta::parse_homework_meta(&response.body)
     }
 

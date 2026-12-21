@@ -169,19 +169,19 @@ fn asset_sha256() -> String {
 }
 
 #[test]
-fn manifest_lists_26_commands_without_worker_or_old_aliases() {
+fn manifest_lists_29_commands_without_worker_or_old_aliases() {
     let home = TempHome::new("manifest");
     let manifest = assert_ok(&home.run(&["manifest"]));
     assert_eq!(manifest["schema_version"], "xxt.manifest/v1");
     let commands = manifest["commands"].as_array().expect("commands 数组");
-    assert_eq!(commands.len(), 26);
+    assert_eq!(commands.len(), 29);
     let mut ids: Vec<&str> = commands
         .iter()
         .map(|command| command["id"].as_str().expect("id"))
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    assert_eq!(ids.len(), 26);
+    assert_eq!(ids.len(), 29);
     for required in [
         "account.login",
         "account.status",
@@ -206,6 +206,9 @@ fn manifest_lists_26_commands_without_worker_or_old_aliases() {
         "events.wait",
         "captcha.pending",
         "captcha.answer",
+        "checkin.list",
+        "checkin.answer",
+        "checkin.location",
         "manifest",
         "schema",
         "temp.clean",
@@ -586,7 +589,7 @@ fn serve_remote_end_to_end_manifest_status_events_schema_and_auth() {
 
     let manifest = assert_ok(&remote(&["manifest"]));
     assert_eq!(manifest["schema_version"], "xxt.manifest/v1");
-    assert_eq!(manifest["commands"].as_array().expect("commands").len(), 26);
+    assert_eq!(manifest["commands"].as_array().expect("commands").len(), 29);
     assert!(!manifest.to_string().contains("__worker"));
 
     let status = assert_ok(&remote(&["account", "status"]));
@@ -636,7 +639,7 @@ fn serve_remote_end_to_end_manifest_status_events_schema_and_auth() {
         "manifest",
     ]));
     let ro_commands = ro_manifest["commands"].as_array().expect("commands");
-    assert!(ro_commands.len() < 26);
+    assert!(ro_commands.len() < 29);
     assert!(
         ro_commands
             .iter()
@@ -855,11 +858,38 @@ fn remote_routes_and_asset_localization_download_blobs() {
 
     let manifest = assert_ok(&remote(&["manifest"]));
     assert_eq!(manifest["schema_version"], "xxt.manifest/v1");
-    assert_eq!(manifest["commands"].as_array().expect("commands").len(), 26);
+    assert_eq!(manifest["commands"].as_array().expect("commands").len(), 29);
 
     let schema = assert_ok(&remote(&["schema", "homework.files"]));
     assert_eq!(schema["schema_version"], "xxt.schema/v1");
     assert_eq!(schema["id"], "homework.files");
+
+    let checkin_list = assert_ok(&remote(&["checkin", "list", "23456789", "1122334"]));
+    assert_eq!(checkin_list["schema_version"], "xxt.checkin-list/v1");
+    assert_eq!(checkin_list["items"][0]["active_id"], "900100001");
+    let checkin_answer = assert_ok(&remote(&[
+        "checkin",
+        "answer",
+        "23456789",
+        "1122334",
+        "900100001",
+    ]));
+    assert_eq!(checkin_answer["schema_version"], "xxt.checkin-answer/v1");
+    assert_eq!(checkin_answer["status"], "signed");
+    let checkin_location = assert_ok(&remote(&[
+        "checkin",
+        "location",
+        "--latitude",
+        "31.25",
+        "--longitude",
+        "121.5",
+        "--address",
+        "合成地址",
+    ]));
+    assert_eq!(
+        checkin_location["schema_version"],
+        "xxt.checkin-location/v1"
+    );
 
     assert_error(&remote(&["run", "status", "missing-run"]), "NotFound", 2);
 
@@ -907,6 +937,13 @@ fn remote_routes_and_asset_localization_download_blobs() {
             .any(|request| request.method == "POST"
                 && request.target == "/v1/commands/homework.files")
     );
+    for id in ["checkin.list", "checkin.answer", "checkin.location"] {
+        assert!(
+            log.iter().any(|request| request.method == "POST"
+                && request.target == format!("/v1/commands/{id}")),
+            "远程路径缺少 {id}：{log:?}"
+        );
+    }
     assert!(log.iter().any(|request| request.method == "GET"
         && request.target == format!("/v1/blobs/{}", asset_sha256())));
     assert!(log
@@ -1872,6 +1909,40 @@ fn route(
                 "run.status" => json_response(
                     200,
                     &json!({"schema_version": "xxt.run-list/v1", "runs": []}),
+                ),
+                "checkin.list" => json_response(
+                    200,
+                    &json!({
+                        "schema_version": "xxt.checkin-list/v1",
+                        "course_id": "23456789",
+                        "class_id": "1122334",
+                        "items": [{
+                            "active_id": "900100001",
+                            "kind": "click",
+                            "name": "合成点击签到",
+                            "start_time": 1700000000000i64,
+                            "end_time": 1700003600000i64
+                        }]
+                    }),
+                ),
+                "checkin.answer" => json_response(
+                    200,
+                    &json!({
+                        "schema_version": "xxt.checkin-answer/v1",
+                        "active_id": "900100001",
+                        "kind": "click",
+                        "status": "signed"
+                    }),
+                ),
+                "checkin.location" => json_response(
+                    200,
+                    &json!({
+                        "schema_version": "xxt.checkin-location/v1",
+                        "latitude": 31.25,
+                        "longitude": 121.5,
+                        "address": "合成地址",
+                        "updated_at": 1700000000
+                    }),
                 ),
                 "homework.files" => {
                     let (bytes, sha) = match mode {

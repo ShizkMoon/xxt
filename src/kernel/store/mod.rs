@@ -11,6 +11,7 @@ pub mod schema;
 
 mod api_keys;
 mod captchas;
+mod checkin_locations;
 mod events;
 mod outbox;
 mod profiles;
@@ -23,6 +24,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 
 pub use captchas::CAPTCHA_LEASE_SECS;
+pub use checkin_locations::CheckinLocation as StoredCheckinLocation;
 pub use types::{
     ApiKey, ApiScope, Captcha, CaptchaPurpose, CaptchaState, Event, IssuedApiKey, NewApiKey,
     NewCaptcha, NewEvent, NewOutbox, NewProfile, NewRun, NewWriteIntent, OutboxEntry,

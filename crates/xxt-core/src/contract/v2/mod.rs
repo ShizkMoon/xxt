@@ -8,6 +8,7 @@ pub mod account;
 pub mod answer_set;
 pub mod asset_manifest;
 pub mod challenge;
+pub mod checkin;
 pub mod diagnostic;
 pub mod error;
 pub mod events;
@@ -33,8 +34,9 @@ pub use account::{
 };
 pub use answer_set::{
     answer_schema, answer_set_digest, validate_answers, validate_plain_text, Answer, AnswerError,
-    AnswerResponse, AnswerSet, BlankAnswer, ChoiceAnswer, FillBlankAnswer, JudgeAnswer,
-    MultiChoiceAnswer, PlainTextError, TextAnswer, ValidatedAnswer, MAX_ANSWER_TEXT_CHARS,
+    AnswerResponse, AnswerSet, BlankAnswer, ChoiceAnswer, CompositeAnswer, CompositeChildAnswer,
+    FillBlankAnswer, JudgeAnswer, MultiChoiceAnswer, PlainTextError, TextAnswer, ValidatedAnswer,
+    MAX_ANSWER_TEXT_CHARS,
 };
 pub use asset_manifest::{
     AssetManifest, AssetStats, AssetStatus, ManifestAsset, ManifestSource, MaterializeOutput,
@@ -42,6 +44,9 @@ pub use asset_manifest::{
 pub use challenge::{
     ChallengeAsset, ChallengeList, ChallengePayload, ChallengePending, ChallengePurpose,
     ChallengeResponse, ChallengeResult, ChallengeState, SolverAnswer, SolverAsset, SolverRequest,
+};
+pub use checkin::{
+    CheckinActivity, CheckinAnswer, CheckinAnswerStatus, CheckinKind, CheckinList, CheckinLocation,
 };
 pub use diagnostic::{Diagnostic, DiagnosticCheck};
 pub use error::{ErrorBody, ErrorCode, ErrorEnvelope, ErrorType, NextStep};
@@ -54,11 +59,12 @@ pub use library::{
 };
 pub use manifest::{Effect, Manifest, ManifestCommand, PauseKind, SchemaPart, SchemaRef, Scope};
 pub use question_set::{
-    candidate_for_raw_answer_type, canonical_json, is_enabled_raw_answer_type, normalize_response,
-    question_set_digest, response_kind_for_raw_answer_type, unsupported_summary, AssetRole,
-    BlankSlot, ContentFormat, Question, QuestionAsset, QuestionOption, QuestionResponse,
-    QuestionSet, TextMode, UnsupportedCandidate, UnsupportedSummary, ENABLED_RAW_ANSWER_TYPES,
-    MAX_UNSUPPORTED_QIDS, RAW_ANSWER_TYPE_MISSING,
+    candidate_for_raw_answer_type, canonical_json, composite_children_supported,
+    is_enabled_raw_answer_type, normalize_response, question_set_digest,
+    response_kind_for_raw_answer_type, unsupported_summary, AssetRole, BlankSlot, ContentFormat,
+    Question, QuestionAsset, QuestionOption, QuestionResponse, QuestionSet, TextMode,
+    UnsupportedCandidate, UnsupportedSummary, ENABLED_RAW_ANSWER_TYPES, MAX_UNSUPPORTED_QIDS,
+    RAW_ANSWER_TYPE_MISSING,
 };
 pub use result::{
     AccountLoginOutput, CommandResult, ProfileSummary, SessionSummary, TempCleanData,
@@ -171,3 +177,6 @@ fixed_version!(AssetManifestVersion, "xxt.asset-manifest/v1");
 fixed_version!(StudyPendingVersion, "xxt.study-pending/v1");
 fixed_version!(AgentClaimVersion, "xxt.agent-claim/v1");
 fixed_version!(StudyPauseVersion, "xxt.study-pause/v1");
+fixed_version!(CheckinListVersion, "xxt.checkin-list/v1");
+fixed_version!(CheckinAnswerVersion, "xxt.checkin-answer/v1");
+fixed_version!(CheckinLocationVersion, "xxt.checkin-location/v1");

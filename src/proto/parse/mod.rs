@@ -5,6 +5,7 @@
 
 pub mod cards;
 pub mod chapters;
+pub mod checkin;
 pub mod course_page;
 pub mod courses;
 pub mod dowork;

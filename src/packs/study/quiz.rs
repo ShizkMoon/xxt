@@ -305,7 +305,6 @@ fn prepare_answer(
     let owner = format!("study-answer:{}", super::state::random_token_hex());
     let lease_until = now.saturating_add(WORKER_LEASE_SECS);
     state.phase = StudyPhase::QuizSubmit;
-    state.blocked = None;
     let checkpoint = state.encode()?;
     let mut values = RunUpdate::from_run(&run);
     values.state = StoreRunState::Running;
@@ -407,7 +406,6 @@ async fn finish_after_submit(
             next_state.task_points[index].status = TaskStatus::Passed;
             next_state.current += 1;
             next_state.quiz = None;
-            next_state.blocked = None;
             next_state.phase = StudyPhase::Run;
             if let Err(err) =
                 commit_pass(ctx, run_id, prepared, &next_state, "recheck:cards_passed")
@@ -913,7 +911,6 @@ async fn reconcile_failed_study(
             state.task_points[index].status = TaskStatus::Passed;
             state.current += 1;
             state.quiz = None;
-            state.blocked = None;
             state.phase = StudyPhase::Run;
             let text = state.encode()?;
             let now = ctx.now();

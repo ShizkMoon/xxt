@@ -1,4 +1,4 @@
-//! 命令树到 26 条 Agent 命令 id/args 的映射与分发（本机 / 远程）。
+//! 命令树到 29 条 Agent 命令 id/args 的映射与分发（本机 / 远程）。
 
 use serde_json::{Map, Value};
 
@@ -62,8 +62,8 @@ fn put<T: Into<Value>>(map: &mut Map<String, Value>, key: &str, value: Option<T>
 
 fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
     use crate::cli::{
-        CaptchaCommand, CourseCommand, EventsCommand, HomeworkCommand, RunCommand, StudyCommand,
-        TempCommand,
+        CaptchaCommand, CheckinCommand, CourseCommand, EventsCommand, HomeworkCommand, RunCommand,
+        StudyCommand, TempCommand,
     };
     let mut map = Map::new();
     let id = match command {
@@ -292,6 +292,36 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
                 "captcha.answer"
             }
         },
+        Command::Checkin { command } => match command {
+            CheckinCommand::List {
+                course_id,
+                class_id,
+            } => {
+                map.insert("course_id".to_string(), Value::String(course_id.clone()));
+                map.insert("class_id".to_string(), Value::String(class_id.clone()));
+                "checkin.list"
+            }
+            CheckinCommand::Answer {
+                course_id,
+                class_id,
+                active_id,
+            } => {
+                map.insert("course_id".to_string(), Value::String(course_id.clone()));
+                map.insert("class_id".to_string(), Value::String(class_id.clone()));
+                map.insert("active_id".to_string(), Value::String(active_id.clone()));
+                "checkin.answer"
+            }
+            CheckinCommand::Location {
+                latitude,
+                longitude,
+                address,
+            } => {
+                put(&mut map, "latitude", *latitude);
+                put(&mut map, "longitude", *longitude);
+                put(&mut map, "address", address.clone());
+                "checkin.location"
+            }
+        },
         Command::Temp { command } => match command {
             TempCommand::Clean {
                 older_than,
@@ -313,4 +343,74 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
         }
     };
     Ok((id, Value::Object(map)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_args;
+    use crate::cli::{CheckinCommand, Command};
+    use serde_json::json;
+
+    #[test]
+    fn checkin_commands_map_to_stable_ids_and_args() {
+        let (id, args) = build_args(&Command::Checkin {
+            command: CheckinCommand::List {
+                course_id: "23456789".to_string(),
+                class_id: "1122334".to_string(),
+            },
+        })
+        .unwrap();
+        assert_eq!(id, "checkin.list");
+        assert_eq!(
+            args,
+            json!({"course_id": "23456789", "class_id": "1122334"})
+        );
+
+        let (id, args) = build_args(&Command::Checkin {
+            command: CheckinCommand::Answer {
+                course_id: "23456789".to_string(),
+                class_id: "1122334".to_string(),
+                active_id: "900100001".to_string(),
+            },
+        })
+        .unwrap();
+        assert_eq!(id, "checkin.answer");
+        assert_eq!(
+            args,
+            json!({
+                "course_id": "23456789",
+                "class_id": "1122334",
+                "active_id": "900100001"
+            })
+        );
+
+        let (id, args) = build_args(&Command::Checkin {
+            command: CheckinCommand::Location {
+                latitude: None,
+                longitude: None,
+                address: None,
+            },
+        })
+        .unwrap();
+        assert_eq!(id, "checkin.location");
+        assert_eq!(args, json!({}));
+
+        let (id, args) = build_args(&Command::Checkin {
+            command: CheckinCommand::Location {
+                latitude: Some(31.25),
+                longitude: Some(121.5),
+                address: Some("合成地址".to_string()),
+            },
+        })
+        .unwrap();
+        assert_eq!(id, "checkin.location");
+        assert_eq!(
+            args,
+            json!({
+                "latitude": 31.25,
+                "longitude": 121.5,
+                "address": "合成地址"
+            })
+        );
+    }
 }

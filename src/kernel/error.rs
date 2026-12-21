@@ -227,6 +227,8 @@ mod tests {
             (ErrorCode::RunBusy, 409),
             (ErrorCode::ValidationFailed, 422),
             (ErrorCode::InputMissing, 422),
+            (ErrorCode::PhoneOnly, 422),
+            (ErrorCode::LocationRequired, 422),
             (ErrorCode::BlobTooLarge, 422),
             (ErrorCode::BlobDigestMismatch, 422),
             (ErrorCode::RateLimited, 429),

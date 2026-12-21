@@ -9,13 +9,15 @@ use std::fmt;
 
 use schemars::generate::SchemaSettings;
 use schemars::JsonSchema;
+use serde::de::{Error as DeError, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
 use super::question_set::{
-    is_enabled_raw_answer_type, response_kind_for_raw_answer_type, unsupported_summary, BlankSlot,
-    Question, QuestionOption, QuestionResponse, QuestionSet, TextMode, UnsupportedSummary,
+    composite_children_supported, is_enabled_raw_answer_type, response_kind_for_raw_answer_type,
+    unsupported_summary, BlankSlot, Question, QuestionOption, QuestionResponse, QuestionSet,
+    TextMode, UnsupportedSummary,
 };
 use super::{AnswerSetVersion, ErrorCode};
 
@@ -162,6 +164,7 @@ pub enum AnswerResponse {
     FillBlank(FillBlankAnswer),
     Judge(JudgeAnswer),
     Text(TextAnswer),
+    Composite(CompositeAnswer),
 }
 
 impl AnswerResponse {
@@ -172,6 +175,7 @@ impl AnswerResponse {
             Self::FillBlank(_) => "fill_blank",
             Self::Judge(_) => "judge",
             Self::Text(_) => "text",
+            Self::Composite(_) => "composite",
         }
     }
 }
@@ -187,51 +191,88 @@ impl<'de> Deserialize<'de> for Answer {
     where
         D: Deserializer<'de>,
     {
-        use serde::de::Error as DeError;
+        struct AnswerVisitor;
 
-        let mut object = match Value::deserialize(deserializer)? {
-            Value::Object(object) => object,
-            _ => return Err(D::Error::custom("answer must be a JSON object")),
-        };
-        let qid = match object.remove("qid") {
-            Some(Value::String(qid)) => qid,
-            Some(_) => return Err(D::Error::custom("answer.qid must be a string")),
-            None => return Err(D::Error::custom("answer.qid is required")),
-        };
-        if object.len() != 1 {
-            return Err(D::Error::custom(
-                "answer must contain exactly one response field",
-            ));
+        impl<'de> Visitor<'de> for AnswerVisitor {
+            type Value = Answer;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an answer object with qid and exactly one response field")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut qid: Option<String> = None;
+                let mut response: Option<AnswerResponse> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "qid" => {
+                            if qid.is_some() {
+                                return Err(A::Error::custom("answer.qid is duplicated"));
+                            }
+                            qid = Some(map.next_value::<String>()?);
+                        }
+                        "choice" => {
+                            assign_response(
+                                &mut response,
+                                AnswerResponse::Choice(map.next_value::<ChoiceAnswer>()?),
+                            )?;
+                        }
+                        "multi_choice" => {
+                            assign_response(
+                                &mut response,
+                                AnswerResponse::MultiChoice(map.next_value::<MultiChoiceAnswer>()?),
+                            )?;
+                        }
+                        "fill_blank" => {
+                            assign_response(
+                                &mut response,
+                                AnswerResponse::FillBlank(map.next_value::<FillBlankAnswer>()?),
+                            )?;
+                        }
+                        "judge" => {
+                            assign_response(
+                                &mut response,
+                                AnswerResponse::Judge(map.next_value::<JudgeAnswer>()?),
+                            )?;
+                        }
+                        "text" => {
+                            assign_response(
+                                &mut response,
+                                AnswerResponse::Text(map.next_value::<TextAnswer>()?),
+                            )?;
+                        }
+                        "composite" => {
+                            assign_response(
+                                &mut response,
+                                AnswerResponse::Composite(map.next_value::<CompositeAnswer>()?),
+                            )?;
+                        }
+                        _ => return Err(A::Error::custom("answer has an unknown field")),
+                    }
+                }
+                let qid = qid.ok_or_else(|| A::Error::custom("answer.qid is required"))?;
+                let response = response
+                    .ok_or_else(|| A::Error::custom("answer response field is required"))?;
+                Ok(Answer { qid, response })
+            }
         }
-        let (kind, payload) = object
-            .into_iter()
-            .next()
-            .ok_or_else(|| D::Error::custom("answer response field is required"))?;
-        let response = match kind.as_str() {
-            "choice" => AnswerResponse::Choice(
-                serde_json::from_value::<ChoiceAnswer>(payload)
-                    .map_err(|_| D::Error::custom("invalid choice answer"))?,
-            ),
-            "multi_choice" => AnswerResponse::MultiChoice(
-                serde_json::from_value::<MultiChoiceAnswer>(payload)
-                    .map_err(|_| D::Error::custom("invalid multi_choice answer"))?,
-            ),
-            "fill_blank" => AnswerResponse::FillBlank(
-                serde_json::from_value::<FillBlankAnswer>(payload)
-                    .map_err(|_| D::Error::custom("invalid fill_blank answer"))?,
-            ),
-            "judge" => AnswerResponse::Judge(
-                serde_json::from_value::<JudgeAnswer>(payload)
-                    .map_err(|_| D::Error::custom("invalid judge answer"))?,
-            ),
-            "text" => AnswerResponse::Text(
-                serde_json::from_value::<TextAnswer>(payload)
-                    .map_err(|_| D::Error::custom("invalid text answer"))?,
-            ),
-            _ => return Err(D::Error::custom("answer has an unknown response field")),
-        };
-        Ok(Self { qid, response })
+
+        deserializer.deserialize_map(AnswerVisitor)
     }
+}
+
+fn assign_response<E: DeError>(
+    slot: &mut Option<AnswerResponse>,
+    value: AnswerResponse,
+) -> Result<(), E> {
+    if slot.is_some() {
+        return Err(E::custom("answer must contain exactly one response field"));
+    }
+    *slot = Some(value);
+    Ok(())
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -312,6 +353,128 @@ impl fmt::Debug for TextAnswer {
     }
 }
 
+/// 组合题 19 的答案：`answers` 以子题 qid 为键，值按子题题型给出。
+///
+/// 0 单选的值为 option key 字符串，1 多选为 option key 数组，3 判断为 bool。
+/// 未知字段、未知 / 缺失 / 重复子题 qid 与错误类型在反序列化或校验阶段被拒绝。
+#[derive(Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct CompositeAnswer {
+    pub answers: BTreeMap<String, CompositeChildAnswer>,
+}
+
+impl fmt::Debug for CompositeAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompositeAnswer")
+            .field("answers", &"<redacted>")
+            .finish()
+    }
+}
+
+impl<'de> Deserialize<'de> for CompositeAnswer {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct CompositeVisitor;
+
+        impl<'de> Visitor<'de> for CompositeVisitor {
+            type Value = CompositeAnswer;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a composite answer object with only an `answers` field")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut answers: Option<BTreeMap<String, CompositeChildAnswer>> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key != "answers" {
+                        return Err(A::Error::custom("composite answer has an unknown field"));
+                    }
+                    if answers.is_some() {
+                        return Err(A::Error::custom("composite answer.answers is duplicated"));
+                    }
+                    answers = Some(map.next_value::<UniqueAnswers>()?.0);
+                }
+                let answers = answers
+                    .ok_or_else(|| A::Error::custom("composite answer.answers is required"))?;
+                Ok(CompositeAnswer { answers })
+            }
+        }
+
+        deserializer.deserialize_map(CompositeVisitor)
+    }
+}
+
+/// 子题答案映射：拒绝同一对象里重复出现的 qid 键。
+struct UniqueAnswers(BTreeMap<String, CompositeChildAnswer>);
+
+impl<'de> Deserialize<'de> for UniqueAnswers {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct AnswersVisitor;
+
+        impl<'de> Visitor<'de> for AnswersVisitor {
+            type Value = UniqueAnswers;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an object keyed by child question qid")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut answers = BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let value = map.next_value::<CompositeChildAnswer>()?;
+                    if answers.insert(key, value).is_some() {
+                        return Err(A::Error::custom(
+                            "composite answer contains a duplicate child qid",
+                        ));
+                    }
+                }
+                Ok(UniqueAnswers(answers))
+            }
+        }
+
+        deserializer.deserialize_map(AnswersVisitor)
+    }
+}
+
+/// 单个子题的答案值：0 单选为 option key 字符串，1 多选为 key 数组，3 判断为 bool。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum CompositeChildAnswer {
+    Choice(String),
+    MultiChoice(Vec<String>),
+    Judge(bool),
+}
+
+impl CompositeChildAnswer {
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Choice(_) => "choice",
+            Self::MultiChoice(_) => "multi_choice",
+            Self::Judge(_) => "judge",
+        }
+    }
+}
+
+impl fmt::Debug for CompositeChildAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Choice(_) => f.write_str("CompositeChildAnswer::Choice(<redacted>)"),
+            Self::MultiChoice(_) => f.write_str("CompositeChildAnswer::MultiChoice(<redacted>)"),
+            Self::Judge(_) => f.write_str("CompositeChildAnswer::Judge(<redacted>)"),
+        }
+    }
+}
+
 /// 校验通过后的强类型答案；`Debug` 对答案值脱敏。
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -336,6 +499,10 @@ pub enum ValidatedAnswer {
         qid: String,
         text: String,
     },
+    Composite {
+        qid: String,
+        answers: BTreeMap<String, CompositeChildAnswer>,
+    },
 }
 
 impl ValidatedAnswer {
@@ -345,7 +512,8 @@ impl ValidatedAnswer {
             | Self::MultiChoice { qid, .. }
             | Self::FillBlank { qid, .. }
             | Self::Judge { qid, .. }
-            | Self::Text { qid, .. } => qid,
+            | Self::Text { qid, .. }
+            | Self::Composite { qid, .. } => qid,
         }
     }
 
@@ -356,6 +524,7 @@ impl ValidatedAnswer {
             Self::FillBlank { .. } => "fill_blank",
             Self::Judge { .. } => "judge",
             Self::Text { .. } => "text",
+            Self::Composite { .. } => "composite",
         }
     }
 }
@@ -390,6 +559,11 @@ impl fmt::Debug for ValidatedAnswer {
                 .debug_struct("ValidatedAnswer::Text")
                 .field("qid", qid)
                 .field("text", &"<redacted>")
+                .finish(),
+            Self::Composite { qid, .. } => f
+                .debug_struct("ValidatedAnswer::Composite")
+                .field("qid", qid)
+                .field("answers", &"<redacted>")
                 .finish(),
         }
     }
@@ -506,6 +680,13 @@ pub fn answer_set_digest(answer_set: &AnswerSet) -> String {
             AnswerResponse::Choice(choice) => choice.option_keys.sort(),
             AnswerResponse::MultiChoice(choice) => choice.option_keys.sort(),
             AnswerResponse::FillBlank(blank) => blank.blanks.sort_by_key(|item| item.index),
+            AnswerResponse::Composite(composite) => {
+                for child in composite.answers.values_mut() {
+                    if let CompositeChildAnswer::MultiChoice(option_keys) = child {
+                        option_keys.sort();
+                    }
+                }
+            }
             AnswerResponse::Judge(_) | AnswerResponse::Text(_) => {}
         }
     }
@@ -646,10 +827,78 @@ fn validate_one(question: &Question, answer: &Answer) -> Result<ValidatedAnswer,
                 text: payload.text.clone(),
             })
         }
+        (QuestionResponse::Composite {}, AnswerResponse::Composite(payload)) => {
+            validate_composite(qid, question, payload)
+        }
         (response, answer_response) => Err(AnswerError::KindMismatch {
             qid: qid.to_owned(),
             expected: response.kind(),
             actual: answer_response.kind(),
+        }),
+    }
+}
+
+fn validate_composite(
+    qid: &str,
+    question: &Question,
+    payload: &CompositeAnswer,
+) -> Result<ValidatedAnswer, AnswerError> {
+    if !composite_children_supported(&question.children) {
+        return Err(AnswerError::InvalidQuestion {
+            qid: qid.to_owned(),
+            reason: "composite children are missing or invalid",
+        });
+    }
+    let child_qids: HashSet<&str> = question
+        .children
+        .iter()
+        .map(|child| child.qid.as_str())
+        .collect();
+    for child_qid in payload.answers.keys() {
+        if !child_qids.contains(child_qid.as_str()) {
+            return Err(AnswerError::UnknownQid {
+                qid: child_qid.clone(),
+            });
+        }
+    }
+    for child in &question.children {
+        if !payload.answers.contains_key(&child.qid) {
+            return Err(AnswerError::MissingQid {
+                qid: child.qid.clone(),
+            });
+        }
+    }
+    for child in &question.children {
+        let value = payload
+            .answers
+            .get(&child.qid)
+            .expect("missing child answers checked above");
+        validate_composite_child(child, value)?;
+    }
+    Ok(ValidatedAnswer::Composite {
+        qid: qid.to_owned(),
+        answers: payload.answers.clone(),
+    })
+}
+
+fn validate_composite_child(
+    child: &Question,
+    value: &CompositeChildAnswer,
+) -> Result<(), AnswerError> {
+    let qid = child.qid.as_str();
+    match (&child.response, value) {
+        (QuestionResponse::Choice { options }, CompositeChildAnswer::Choice(option_key)) => {
+            validate_option_keys(qid, options, std::slice::from_ref(option_key), true)
+        }
+        (
+            QuestionResponse::MultiChoice { options },
+            CompositeChildAnswer::MultiChoice(option_keys),
+        ) => validate_option_keys(qid, options, option_keys, false),
+        (QuestionResponse::Judge {}, CompositeChildAnswer::Judge(_)) => Ok(()),
+        (response, value) => Err(AnswerError::KindMismatch {
+            qid: qid.to_owned(),
+            expected: response.kind(),
+            actual: value.kind(),
         }),
     }
 }
@@ -878,6 +1127,9 @@ fn question_item_schema(question: &Question) -> Value {
             override_property(&mut payload, "text", plain_text_schema());
             ("text", payload)
         }
+        QuestionResponse::Composite {} => {
+            ("composite", composite_payload_schema(&question.children))
+        }
         QuestionResponse::Unsupported { .. } => {
             unreachable!("unsupported questions are handled before item schema generation")
         }
@@ -891,6 +1143,49 @@ fn question_item_schema(question: &Question) -> Value {
         "additionalProperties": false,
         "required": ["qid", kind],
         "properties": properties
+    })
+}
+
+fn composite_payload_schema(children: &[Question]) -> Value {
+    if !composite_children_supported(children) {
+        return json!({ "not": {} });
+    }
+    let mut properties = serde_json::Map::new();
+    let mut required = Vec::with_capacity(children.len());
+    for child in children {
+        let child_schema = match &child.response {
+            QuestionResponse::Choice { options } => option_key_item_schema(options),
+            QuestionResponse::MultiChoice { options } => {
+                let item = option_key_item_schema(options);
+                if item.get("not").is_some() {
+                    json!({ "not": {} })
+                } else {
+                    json!({
+                        "type": "array",
+                        "minItems": 1,
+                        "uniqueItems": true,
+                        "items": item
+                    })
+                }
+            }
+            QuestionResponse::Judge {} => json!({ "type": "boolean" }),
+            _ => json!({ "not": {} }),
+        };
+        properties.insert(child.qid.clone(), child_schema);
+        required.push(Value::String(child.qid.clone()));
+    }
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["answers"],
+        "properties": {
+            "answers": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": required,
+                "properties": properties
+            }
+        }
     })
 }
 

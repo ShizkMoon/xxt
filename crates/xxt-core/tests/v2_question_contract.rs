@@ -118,11 +118,11 @@ fn schema_validator(schema: &Value) -> jsonschema::Validator {
 
 #[test]
 fn raw_answer_type_normalization_locks_v1_whitelist() {
-    assert_eq!(ENABLED_RAW_ANSWER_TYPES, [0, 1, 2, 3, 4]);
+    assert_eq!(ENABLED_RAW_ANSWER_TYPES, [0, 1, 2, 3, 4, 19]);
     for raw in -5_i64..=40 {
         assert_eq!(
             is_enabled_raw_answer_type(raw),
-            matches!(raw, 0..=4),
+            matches!(raw, 0..=4 | 19),
             "raw={raw}"
         );
     }
@@ -134,6 +134,7 @@ fn raw_answer_type_normalization_locks_v1_whitelist() {
         (2, "fill_blank"),
         (3, "judge"),
         (4, "text"),
+        (19, "composite"),
     ];
     for (raw, expected_kind) in enabled {
         let response = normalize_response(raw, "合成题型", &opts, &[1, 2]);
@@ -163,7 +164,6 @@ fn raw_answer_type_normalization_locks_v1_whitelist() {
         (16, Some(UnsupportedCandidate::Composite)),
         (17, Some(UnsupportedCandidate::Program)),
         (18, None),
-        (19, Some(UnsupportedCandidate::Composite)),
         (20, Some(UnsupportedCandidate::NativeJson)),
         (21, Some(UnsupportedCandidate::MultiChoice)),
         (22, Some(UnsupportedCandidate::Attachment)),
@@ -197,22 +197,12 @@ fn raw_answer_type_normalization_locks_v1_whitelist() {
 }
 
 #[test]
-fn type_19_is_always_unsupported_in_v1() {
+fn type_19_without_children_is_unsupported() {
     let q = make_question("q-19", 1, 19, "组合题", &[], &[]);
-    match &q.response {
-        QuestionResponse::Unsupported {
-            raw_answer_type,
-            candidate,
-            ..
-        } => {
-            assert_eq!(*raw_answer_type, 19);
-            assert_eq!(*candidate, Some(UnsupportedCandidate::Composite));
-        }
-        other => panic!("type 19 must be unsupported, got {other:?}"),
-    }
-    assert!(q.is_unsupported());
+    assert!(matches!(q.response, QuestionResponse::Composite {}));
+    assert!(q.is_unsupported(), "空子题必须 fail closed");
     let set = qset(vec![q]);
-    let summary = unsupported_summary(&set).expect("type 19 must block");
+    let summary = unsupported_summary(&set).expect("type 19 必须阻断");
     assert_eq!(summary.unsupported_count, 1);
     assert_eq!(summary.raw_types.get("19"), Some(&1));
 }
@@ -278,6 +268,30 @@ fn choice_requires_exactly_one_existing_option_key() {
 
 fn valid_answer_for(question: &Question) -> Value {
     match &question.response {
+        QuestionResponse::Composite {} => build_composite_answer(question),
+        _ => valid_leaf_answer_for(question),
+    }
+}
+
+fn build_composite_answer(question: &Question) -> Value {
+    let mut answers = serde_json::Map::new();
+    for child in &question.children {
+        let value = match &child.response {
+            QuestionResponse::Choice { options } => json!(options[0].key),
+            QuestionResponse::MultiChoice { options } => json!([options[0].key]),
+            QuestionResponse::Judge {} => json!(true),
+            _ => panic!("invalid composite child in fixture: {}", child.qid),
+        };
+        answers.insert(child.qid.clone(), value);
+    }
+    json!({
+        "qid": question.qid,
+        "composite": { "answers": answers }
+    })
+}
+
+fn valid_leaf_answer_for(question: &Question) -> Value {
+    match &question.response {
         QuestionResponse::Choice { options } => {
             choice_answer(&question.qid, &[options[0].key.as_str()])
         }
@@ -296,7 +310,9 @@ fn valid_answer_for(question: &Question) -> Value {
         QuestionResponse::Text {
             mode: TextMode::Short,
         } => text_answer(&question.qid, "纯文本答案"),
-        QuestionResponse::Unsupported { .. } => panic!("no valid answer for unsupported"),
+        QuestionResponse::Composite {} | QuestionResponse::Unsupported { .. } => {
+            panic!("not a leaf answer")
+        }
     }
 }
 
@@ -1061,6 +1077,289 @@ fn wrong_answer_kind_is_rejected_before_text_validation() {
     let err = validate_value(&set, &value).unwrap_err();
     assert!(matches!(err, AnswerError::KindMismatch { .. }));
     assert!(!schema_validator(&answer_schema(&set)).is_valid(&value));
+}
+
+// ---------------------------------------------------------------------------
+// 组合题 19：子题结构、答案 schema、校验与摘要
+// ---------------------------------------------------------------------------
+
+fn composite_set() -> QuestionSet {
+    let child_choice = make_question(
+        "c1",
+        1,
+        0,
+        "单选题",
+        &[option("X", "A", "甲"), option("Y", "B", "乙")],
+        &[],
+    );
+    let child_multi = make_question(
+        "c2",
+        2,
+        1,
+        "多选题",
+        &[
+            option("1", "A", "甲"),
+            option("2", "B", "乙"),
+            option("3", "C", "丙"),
+        ],
+        &[],
+    );
+    let child_judge = make_question("c3", 3, 3, "判断题", &[], &[]);
+    let mut parent = make_question("q-comp", 1, 19, "听力题", &[], &[]);
+    parent.children = vec![child_choice, child_multi, child_judge];
+    qset(vec![parent])
+}
+
+fn composite_answer(qid: &str, answers: Value) -> Value {
+    json!({
+        "qid": qid,
+        "composite": { "answers": answers }
+    })
+}
+
+#[test]
+fn type_19_with_valid_children_is_composite_and_schema_matches_validation() {
+    let set = composite_set();
+    let parent = &set.questions[0];
+    assert_eq!(parent.raw_answer_type, 19);
+    assert!(matches!(parent.response, QuestionResponse::Composite {}));
+    assert!(!parent.is_unsupported());
+    assert!(unsupported_summary(&set).is_none());
+
+    let valid = answer_value(vec![composite_answer(
+        "q-comp",
+        json!({"c1": "Y", "c2": ["3", "1"], "c3": true}),
+    )]);
+    let schema = answer_schema(&set);
+    assert_ne!(schema["not"], json!({}));
+    let validator = schema_validator(&schema);
+    assert!(validator.is_valid(&valid));
+    let validated = validate_value(&set, &valid).unwrap();
+    assert_eq!(validated.len(), 1);
+    match &validated[0] {
+        ValidatedAnswer::Composite { qid, answers } => {
+            assert_eq!(qid, "q-comp");
+            assert_eq!(answers.len(), 3);
+            assert_eq!(
+                answers.get("c1"),
+                Some(&xxt_core::contract::v2::CompositeChildAnswer::Choice(
+                    "Y".to_owned()
+                ))
+            );
+            assert!(matches!(
+                answers.get("c3"),
+                Some(xxt_core::contract::v2::CompositeChildAnswer::Judge(true))
+            ));
+        }
+        other => panic!("unexpected validated answer: {other:?}"),
+    }
+    assert!(
+        !format!("{:?}", validated[0]).contains("Y"),
+        "ValidatedAnswer 的 Debug 不得回显子题答案"
+    );
+}
+
+#[test]
+fn type_19_invalid_children_fail_closed_without_partial_enablement() {
+    let choice_opts = [option("A", "A", "甲")];
+    let mut nested = make_question("nested", 1, 0, "单选题", &choice_opts, &[]);
+    nested.children = vec![make_question(
+        "grandchild",
+        1,
+        0,
+        "单选题",
+        &choice_opts,
+        &[],
+    )];
+    let cases: Vec<(&str, Vec<Question>)> = vec![
+        ("无子题", vec![]),
+        (
+            "子题 2",
+            vec![make_question("c1", 1, 2, "填空题", &[], &[1])],
+        ),
+        (
+            "子题 4",
+            vec![make_question("c1", 1, 4, "简答题", &[], &[])],
+        ),
+        (
+            "未知子题 99",
+            vec![make_question("c1", 1, 99, "其它题", &[], &[])],
+        ),
+        (
+            "重复子题 qid",
+            vec![
+                make_question("dup", 1, 0, "单选题", &choice_opts, &[]),
+                make_question("dup", 2, 1, "多选题", &choice_opts, &[]),
+            ],
+        ),
+        (
+            "空子题 qid",
+            vec![
+                make_question("", 1, 0, "单选题", &choice_opts, &[]),
+                make_question("c2", 2, 1, "多选题", &choice_opts, &[]),
+            ],
+        ),
+        (
+            "空白子题 qid",
+            vec![make_question("  ", 1, 0, "单选题", &choice_opts, &[])],
+        ),
+        ("嵌套子题", vec![nested]),
+    ];
+    for (name, children) in cases {
+        let expected_children = if name == "无子题" {
+            0
+        } else {
+            children.len()
+        };
+        let mut parent = make_question("q-comp", 1, 19, "听力题", &[], &[]);
+        parent.children = children;
+        let set = qset(vec![parent]);
+        let question = &set.questions[0];
+        assert_eq!(question.raw_answer_type, 19, "{name}: 父题原码保留");
+        assert!(
+            matches!(question.response, QuestionResponse::Composite {}),
+            "{name}: 响应形态保留 composite，由题目级判据拦截"
+        );
+        assert!(question.is_unsupported(), "{name}: 必须 fail closed");
+        assert_eq!(
+            question.children.len(),
+            expected_children,
+            "{name}: 子题不得被静默丢弃"
+        );
+        let summary = unsupported_summary(&set).expect("必须产出 unsupported 摘要");
+        assert_eq!(summary.unsupported_count, 1, "{name}: 只计父题一次");
+        assert_eq!(summary.raw_types.get("19"), Some(&1), "{name}");
+        assert_eq!(summary.qids, vec!["q-comp".to_owned()], "{name}");
+
+        let schema = answer_schema(&set);
+        assert_eq!(schema["not"], json!({}), "{name}: schema 必须阻断");
+        let value = answer_value(vec![composite_answer("q-comp", json!({}))]);
+        assert!(!schema_validator(&schema).is_valid(&value), "{name}");
+        let err = validate_value(&set, &value).unwrap_err();
+        assert!(
+            matches!(err, AnswerError::QuestionUnsupported { .. }),
+            "{name}: 先报 QuestionUnsupported，得到 {err:?}"
+        );
+        assert_eq!(err.code(), ErrorCode::Unsupported, "{name}");
+    }
+}
+
+#[test]
+fn type_19_schema_and_validation_reject_malformed_answers() {
+    let set = composite_set();
+    let schema = answer_schema(&set);
+    let validator = schema_validator(&schema);
+    let invalid_cases: Vec<(&str, Value)> = vec![
+        (
+            "缺一个子题",
+            composite_answer("q-comp", json!({"c1": "X", "c2": ["1"]})),
+        ),
+        ("全缺", composite_answer("q-comp", json!({}))),
+        (
+            "多余未知 qid",
+            composite_answer(
+                "q-comp",
+                json!({"c1": "X", "c2": ["1"], "c3": true, "extra": "x"}),
+            ),
+        ),
+        (
+            "单选给数组",
+            composite_answer("q-comp", json!({"c1": ["X"], "c2": ["1"], "c3": true})),
+        ),
+        (
+            "多选给字符串",
+            composite_answer("q-comp", json!({"c1": "X", "c2": "1", "c3": true})),
+        ),
+        (
+            "判断给字符串",
+            composite_answer("q-comp", json!({"c1": "X", "c2": ["1"], "c3": "true"})),
+        ),
+        (
+            "单选未知选项",
+            composite_answer("q-comp", json!({"c1": "Z", "c2": ["1"], "c3": true})),
+        ),
+        (
+            "多选未知选项",
+            composite_answer("q-comp", json!({"c1": "X", "c2": ["1", "Z"], "c3": true})),
+        ),
+        (
+            "多选空集合",
+            composite_answer("q-comp", json!({"c1": "X", "c2": [], "c3": true})),
+        ),
+        (
+            "多选重复键",
+            composite_answer("q-comp", json!({"c1": "X", "c2": ["1", "1"], "c3": true})),
+        ),
+    ];
+    for (name, answer) in invalid_cases {
+        let value = answer_value(vec![answer]);
+        assert!(!validator.is_valid(&value), "{name}: JSON Schema 必须拒绝");
+        assert!(
+            validate_value(&set, &value).is_err(),
+            "{name}: 校验必须拒绝"
+        );
+    }
+
+    let duplicate_child = format!(
+        r#"{{"schema_version":"{ASET_SCHEMA}","answers":[{{"qid":"q-comp","composite":{{"answers":{{"c1":"X","c1":"Y","c2":["1"],"c3":true}}}}}}]}}"#
+    );
+    let err = serde_json::from_str::<AnswerSet>(&duplicate_child)
+        .expect_err("原始 JSON 中重复子题 qid 必须被拒绝");
+    assert!(err.to_string().contains("duplicate child qid"), "{err}");
+    for raw in [
+        r#"{"qid":"q-comp","composite":{"answers":[]}}"#,
+        r#"{"qid":"q-comp","composite":{"answers":{},"extra":1}}"#,
+        r#"{"qid":"q-comp","composite":"x"}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<AnswerSet>(&format!(
+                r#"{{"schema_version":"{ASET_SCHEMA}","answers":[{raw}]}}"#
+            ))
+            .is_err(),
+            "结构异常必须被拒绝：{raw}"
+        );
+    }
+
+    let wrong_kind = answer_value(vec![choice_answer("q-comp", &["X"])]);
+    assert!(!validator.is_valid(&wrong_kind));
+    assert!(matches!(
+        validate_value(&set, &wrong_kind).unwrap_err(),
+        AnswerError::KindMismatch { .. }
+    ));
+
+    let secret = answer_value(vec![composite_answer(
+        "q-comp",
+        json!({"c1": "SECRET_OPTION_KEY", "c2": ["1"], "c3": true}),
+    )]);
+    let err = validate_value(&set, &secret).unwrap_err();
+    assert!(!err.to_string().contains("SECRET_OPTION_KEY"));
+    assert!(!format!("{err:?}").contains("SECRET_OPTION_KEY"));
+}
+
+#[test]
+fn type_19_canonical_json_and_digest_are_order_independent() {
+    let set = composite_set();
+    let a = format!(
+        r#"{{"schema_version":"{ASET_SCHEMA}","answers":[{{"qid":"q-comp","composite":{{"answers":{{"c1":"Y","c2":["3","1"],"c3":true}}}}}}]}}"#
+    );
+    let b = format!(
+        r#"{{"schema_version":"{ASET_SCHEMA}","answers":[{{"qid":"q-comp","composite":{{"answers":{{"c3":true,"c2":["1","3"],"c1":"Y"}}}}}}]}}"#
+    );
+    let a: AnswerSet = serde_json::from_str(&a).unwrap();
+    let b: AnswerSet = serde_json::from_str(&b).unwrap();
+    assert_eq!(
+        xxt_core::contract::v2::answer_set_digest(&a),
+        xxt_core::contract::v2::answer_set_digest(&b)
+    );
+    let canonical_objects = canonical_json(&json!({"b": 1, "a": {"d": 2, "c": 3}})).unwrap();
+    assert_eq!(canonical_objects, r#"{"a":{"c":3,"d":2},"b":1}"#);
+    let canonical_a = canonical_json(&serde_json::to_value(&a).unwrap()).unwrap();
+    assert_eq!(
+        canonical_a,
+        r#"{"answers":[{"composite":{"answers":{"c1":"Y","c2":["3","1"],"c3":true}},"qid":"q-comp"}],"schema_version":"xxt.answer-set/v1"}"#
+    );
+    let validated = validate_answers(&set, &a).unwrap();
+    assert!(matches!(validated[0], ValidatedAnswer::Composite { .. }));
 }
 
 // 防止未使用告警：确保 AnswerSetVersion 的常量值被测试覆盖。

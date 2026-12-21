@@ -72,6 +72,12 @@ pub enum AgentError {
     #[error("驱动不可用：{0}")]
     DriverUnavailable(String),
 
+    #[error("音频转写不可用：{0}")]
+    TranscriptionUnavailable(String),
+
+    #[error("音频转写失败：{0}")]
+    TranscriptionFailed(String),
+
     #[error("驱动超出截止时间")]
     Timeout,
 
@@ -98,6 +104,8 @@ impl AgentError {
             Self::InvalidAnswers(_) => "ValidationFailed".to_string(),
             Self::Asset(_) => "InputMissing".to_string(),
             Self::DriverUnavailable(_) => "DriverUnavailable".to_string(),
+            Self::TranscriptionUnavailable(_) => "TranscriptionUnavailable".to_string(),
+            Self::TranscriptionFailed(_) => "TranscriptionFailed".to_string(),
             Self::Timeout => "Timeout".to_string(),
             Self::DriverFailed { .. } => "DriverFailed".to_string(),
             Self::Cancelled => "Cancelled".to_string(),

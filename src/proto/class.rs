@@ -85,6 +85,7 @@ fn class_of_id(endpoint_id: &str) -> Option<RateClass> {
         | "mooc-ans/knowledge/cards"
         | "pan-yz/cldisk/pcuserpan/index"
         | "mooc-ans/verifyCode/stuWork" => RateClass::Page,
+        "newsign/preSign" | "sign/preStuSign" => RateClass::Page,
         // List：列表与整页表格。
         "mooc2-ans/courselistdata"
         | "kb/curriculum/getMyLessons"
@@ -93,8 +94,11 @@ fn class_of_id(endpoint_id: &str) -> Option<RateClass> {
         | "mooc2-ans/coursedata/stu-datalist"
         | "pan-yz/cldisk/opt/listres"
         | "notice/pc/notice/getNoticeList" => RateClass::List,
-        // Media：媒体任务点一类的逐对象调用（上报与元数据同一个节奏）。
-        "multimedia/log" | "ananas/status" => RateClass::Media,
+        "v2/apis/active/student/activelist" | "v2/apis/active/getPPTActiveInfo" => RateClass::List,
+        // Media：媒体与文档/阅读任务点的逐任务点调用（同一个节奏）。
+        "multimedia/log" | "ananas/status" | "ananas/job/document" | "ananas/job/readv2" => {
+            RateClass::Media
+        }
         // Binary：下载入口与 CDN 分片。
         "mooc1/coursedata/downloadData" => RateClass::Binary,
         // Write：提交前校验、提交、回跳页、验证码校验。四个都是写侧敏感端点：
@@ -103,6 +107,7 @@ fn class_of_id(endpoint_id: &str) -> Option<RateClass> {
         | "mooc-ans/work/addStudentWorkNewWeb"
         | "mooc-ans/mooc2/work/prompt"
         | "mooc-ans/work/verify/code" => RateClass::Write,
+        "pptSign/stuSignajax" => RateClass::Write,
         _ => return None,
     })
 }
@@ -112,7 +117,7 @@ fn class_of_id(endpoint_id: &str) -> Option<RateClass> {
 /// `endpoints::MediaLogPrefix::url` 与 `endpoints::media_status_url` 拼。
 const MEDIA_ROUTE_IDS: [&str; 2] = ["multimedia/log", "ananas/status"];
 
-/// 注册表里的全部端点 id：22 个 `Endpoint` 加两条媒体路由。
+/// 注册表里的全部端点 id：29 个 `Endpoint` 加两条媒体路由。
 fn registered_ids() -> impl Iterator<Item = &'static str> {
     crate::proto::endpoints::ALL
         .iter()
@@ -273,10 +278,11 @@ pub fn endpoint_of_scope(scope: &str) -> &str {
 mod tests {
     use super::*;
     use crate::proto::endpoints::{
-        media_status_url, MediaLogPrefix, ALL as ENDPOINTS, BASE, CHAPTER, COURSE_LIST,
-        COURSE_PAGE, DATALIST, DOWNLOAD, DOWORK, EXAM_LIST, EXAM_LOOK, HW_RESULT, KNOWLEDGE_CARDS,
-        LOGIN, NOTICE_LIST, PAN_INDEX, PAN_LIST, SCHEDULE, WORK_CAPTCHA, WORK_LIST, WORK_PROMPT,
-        WORK_SUBMIT, WORK_VALIDATE, WORK_VERIFY_CODE,
+        media_status_url, MediaLogPrefix, ALL as ENDPOINTS, BASE, CHAPTER, CHECKIN_ACTIVELIST,
+        CHECKIN_PRE_SIGN, CHECKIN_PRE_SIGN_OLD, CHECKIN_SIGN_INFO, CHECKIN_SUBMIT, COURSE_LIST,
+        COURSE_PAGE, DATALIST, DOCUMENT_JOB, DOWNLOAD, DOWORK, EXAM_LIST, EXAM_LOOK, HW_RESULT,
+        KNOWLEDGE_CARDS, LOGIN, NOTICE_LIST, PAN_INDEX, PAN_LIST, READ_JOB, SCHEDULE, WORK_CAPTCHA,
+        WORK_LIST, WORK_PROMPT, WORK_SUBMIT, WORK_VALIDATE, WORK_VERIFY_CODE,
     };
 
     #[test]
@@ -302,6 +308,8 @@ mod tests {
             (EXAM_LOOK, RateClass::Page),
             (CHAPTER, RateClass::Page),
             (KNOWLEDGE_CARDS, RateClass::Page),
+            (DOCUMENT_JOB, RateClass::Media),
+            (READ_JOB, RateClass::Media),
             (PAN_INDEX, RateClass::Page),
             (WORK_CAPTCHA, RateClass::Page),
             (COURSE_LIST, RateClass::List),
@@ -316,6 +324,11 @@ mod tests {
             (WORK_SUBMIT, RateClass::Write),
             (WORK_PROMPT, RateClass::Write),
             (WORK_VERIFY_CODE, RateClass::Write),
+            (CHECKIN_ACTIVELIST, RateClass::List),
+            (CHECKIN_SIGN_INFO, RateClass::List),
+            (CHECKIN_PRE_SIGN, RateClass::Page),
+            (CHECKIN_PRE_SIGN_OLD, RateClass::Page),
+            (CHECKIN_SUBMIT, RateClass::Write),
         ];
         for (endpoint, expected) in table {
             assert_eq!(

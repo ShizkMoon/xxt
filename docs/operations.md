@@ -25,7 +25,7 @@ CAS 上限：单文件 200 MiB，每 scope 2 GiB。Agent 答案文件上限 8 Mi
 
 ### 数据表
 
-数据库 schema 版本在 `PRAGMA user_version`，当前为 1。
+数据库 schema 版本在 `PRAGMA user_version`，当前为 2（v1→v2 新增 `checkin_locations`）。
 
 | 表 | 用途 |
 |---|---|
@@ -37,6 +37,7 @@ CAS 上限：单文件 200 MiB，每 scope 2 GiB。Agent 答案文件上限 8 Mi
 | `api_keys` | API key 哈希、前缀、scope、绑定 profile、吊销时间 |
 | `events` | 全局递增 seq 的事件日志，保留 7 天或每 profile 最近 10000 行 |
 | `outbox` | 事件 × 匹配通道的投递队列，状态 `pending` / `delivering` / `delivered` / `dead` |
+| `checkin_locations` | 每 profile 至多一行的签到位置（经纬度、地址、更新时间）；随 profile 删除，签到写请求不产生 events / outbox |
 
 只读检查（在线可执行）：
 
@@ -48,7 +49,7 @@ sqlite3 -readonly /var/lib/xxt/xxt.db "SELECT state, COUNT(*) FROM captchas GROU
 sqlite3 -readonly /var/lib/xxt/xxt.db "SELECT id, label, key_prefix, scopes, profile_id, last_used_at, revoked_at FROM api_keys ORDER BY created_at;"
 ```
 
-不要导出 `profiles.cookie_blob_enc`、`captchas.context_enc`、`api_keys.key_hash` 或完整 `runs.checkpoint`。
+不要导出 `profiles.cookie_blob_enc`、`captchas.context_enc`、`api_keys.key_hash`、完整 `runs.checkpoint` 或 `checkin_locations` 的 `latitude` / `longitude` / `address`。签到位置属于敏感数据，不写日志、错误或事件。
 
 ## 2 健康与日志
 
@@ -146,9 +147,10 @@ xxt --config /etc/xxt/xxt.toml key revoke <key id>
 
 - 明文 key 只在 `key create` 输出一次；库里只存 SHA-256 与前缀。`key revoke` 幂等，保留首次 `revoked_at`；吊销立即生效。
 - 轮换：新建 key → 更新调用方 → 确认 `last_used_at` 已切到新 key → 吊销旧 key。
-- scope 精确匹配：`read` 覆盖查询、状态、事件、物化与 `study pending/files`；`act` 覆盖写操作、`study claim/answer/pause`、`run resume`、`captcha answer`、`temp clean` 与 blob 上传；`admin` 用于 `/metrics`。需要两者时写 `read,act`。
+- scope 精确匹配：`read` 覆盖查询、状态、事件、物化、`study pending/files` 与 `checkin.list`；`act` 覆盖写操作、`study claim/answer/pause`、`run resume`、`captcha answer`、`checkin.answer`、`checkin.location`、`temp clean` 与 blob 上传；`admin` 用于 `/metrics`。需要两者时写 `read,act`。
 - Webhook secret 轮换：更新 `secret_file` / `secret_env` 与接收端后重启 `xxt serve`，再 `notify test`。
 - Solver 密钥同样只配 `secret_file`（`0600`）或 `secret_env`；HTTP Solver 非回环必须 HTTPS，配置密钥时发 `Authorization: Bearer <secret>`。
+- 转写密钥：`[agent.transcribe].http` 的 `api_key_env` 与 `api_key_file` 二选一；`api_key_file` 权限 `0600`；密钥只用于 `POST /audio/transcriptions` 的 `Authorization: Bearer`，不进入 Agent 工作区、日志或错误输出。
 - 主密钥不提供在线轮换命令。更换 `master.key` 会使已存 cookie 与登录 challenge 上下文全部失效，需要重新登录；不要把它与数据库放在同一份备份里。
 
 ## 7 升级与回滚
@@ -156,7 +158,7 @@ xxt --config /etc/xxt/xxt.toml key revoke <key id>
 1. 停服前备份 `xxt.db` 与 `master.key`。
 2. `systemctl stop xxt`；安装新二进制到 `/usr/local/bin/xxt`。
 3. `systemctl start xxt`；检查 `doctor`、`/readyz` 与 `journalctl -u xxt`。
-4. schema 版本由 `PRAGMA user_version` 控制。旧二进制打开更新版本库会报 `SchemaTooNew`；回滚需同时恢复升级前的数据库快照。
+4. schema 版本由 `PRAGMA user_version` 控制。v1→v2 自动迁移新增 `checkin_locations`；旧二进制打开更新版本库会报 `SchemaTooNew`；回滚需同时恢复升级前的数据库快照。
 
 回滚：
 
@@ -177,6 +179,7 @@ sudo systemctl start xxt
 - 备份：`xxt.db` 与 `master.key` 分开保管并加密；备份文件权限 `0600`。
 - 账号：密码只经 TTY 或 stdin 进入，不落盘；日志与错误不含密码、cookie、答案、验证码答案与 key。
 - 临时目录：`/tmp/xxt` 目录 `0700`、文件 `0600`；同机共享时只给同一用户读写；不要用共享卷跨机挂载。
+- 签到位置与转写：`checkin_locations` 坐标与地址按 profile 隔离、随 profile 级联删除，不写入日志或事件；转写文本只写入当前 attempt 工作区 `transcripts/<sha256>.txt`（`0600`），随工作区清理，不进入 CAS、数据库、事件或 CLI 输出。
 - 升级：保留上一版二进制与升级前数据库备份。
 
 ## 9 故障排查
@@ -192,6 +195,7 @@ sudo systemctl start xxt
 | `Conflict` / `ClaimExpired` / `ClaimHeld` / `RunBusy` | 6 | 409 | 状态冲突、租约被占或 claim 过期；`run status` 后按 `next` 操作 |
 | `EventsTruncated` | 6 | 409 | 事件游标早于 7 天或 10000 行窗口；用 `details.latest_cursor` 重等 |
 | `ValidationFailed` / `Unsupported` / `InputMissing` | 2 | 422 | 答案校验失败、题型不受支持、引用的 blob 不在 CAS |
+| `PhoneOnly` / `LocationRequired` | 2 | 422 | 签到类型仅手机端可完成，或当前 profile 未保存位置；改用手机端签到或先 `checkin location` |
 | `RateLimited` / `RiskControl` | 10 | 429 | 令牌桶或平台风控；等待 `Retry-After` / `next.after_s` |
 | `WaitingExternalAnswer` | 9 | 409 | quiz 等待答案；`study pending` 取题，`study answer` 提交 |
 | `Captcha` | 8 | 409 | 平台挑战；`captcha pending` 取 challenge，`captcha answer` 提交 |
@@ -204,7 +208,14 @@ sudo systemctl start xxt
 
 - **登录二次校验**：短信 / 图形校验的登录 challenge 尚未取证，`captcha.answer` 返回 `Unsupported`；首登请在同一网络环境完成或等待协议补全。
 - **`study pending` 的 `blocked_reason`**：`unsupported` 含未取证题型；`listening_auto_disabled` 含音频且 `[study] listening_auto=false`；`exhausted` 自动认领次数耗尽。后两者仍可人工 `study answer`。
-- **任务点停在 `waiting(manual)`**：`document` / `reading` 缺少已取证进度端点，xxt 不伪造完成；可在平台手动完成后 `run resume`。
+- **`document` / `reading` 完成上报报 `ParseDrift`**：平台响应没有 `status` / `success` / `isPassed` 为真或 `code` 成功码（包括只返回 `msg`），xxt 不猜测完成；保留现场，在平台核对任务点状态。
+- **签到返回 `PhoneOnly`**：人脸 / 拍照（`ifphoto=1` 或无法确认）、二维码、手势、密码与未知类型只允许手机端完成；xxt 不提交这类请求。
+- **签到返回 `LocationRequired`**：先执行 `xxt checkin location --latitude <lat> --longitude <lon> --address <addr> --profile <profile>` 保存位置。
+- **签到写请求超时或 5xx（`WriteUnknown`）**：写请求单发不重放；先 `checkin list` 核对活动是否仍在，再决定是否人工提交。
+- **Agent 提示 `TranscriptionUnavailable`**：音频题需要转写但 `[agent.transcribe].provider = "none"`；配置外部转写服务，或把 `[study] listening_auto` 保持 `false` 并人工 `study answer`。
+- **Agent 提示 `TranscriptionFailed`**：外部转写超时、返回空文本、输出超限或 HTTP 错误；检查服务、`timeout_ms`、`max_output_bytes` 与密钥。
+- **配置 `audio_mode = "native"` 被拒绝**：当前所有驱动都无音频输入通道（Pi 1.10.0 只有 text / image），保留默认 `transcribe`。
+- **`agent` 启动预检失败且 `listening_auto = true`**：`provider = "none"` 时不能自动认领带音频题；配置可用转写或关闭 `listening_auto`。
 - **Agent runner 报找不到 driver**：`pi` / `codex` 不在 `PATH`，或改配 `--driver-path` / `[agent.command].argv`。
 - **`agent.pass_env` 校验失败**：禁止透传 `XXT_*`、`CHAOXING_*`；只列模型凭据变量名。
 - **同机 CLI 与 serve 看不到同一临时资产**：确认两者使用同一用户、同一系统临时目录，且 serve 未开 `PrivateTmp`。

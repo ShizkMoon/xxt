@@ -5,7 +5,7 @@
 //! `study files` 物化后才进入 asset-manifest。选项的 `key` 是平台提交值，`label` 只是
 //! 显示字母，答案一律按 `key` 校验。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -17,8 +17,11 @@ use super::QuestionSetVersion;
 /// 缺少页面隐藏 `answertype` 时调用方使用的哨兵值；保留为未知码处理。
 pub const RAW_ANSWER_TYPE_MISSING: i64 = -1;
 
-/// v1 唯一启用的原码集合：0 单选、1 多选、2 填空、3 判断、4 简答。
-pub const ENABLED_RAW_ANSWER_TYPES: [i64; 5] = [0, 1, 2, 3, 4];
+/// 启用的原码集合：0 单选、1 多选、2 填空、3 判断、4 简答、19 组合（听力）。
+///
+/// 19 仅在父题结构满足 [`composite_children_supported`] 时可用；启用判据在
+/// [`Question::is_unsupported`] 里按整道题判断。
+pub const ENABLED_RAW_ANSWER_TYPES: [i64; 6] = [0, 1, 2, 3, 4, 19];
 
 /// 规范正文格式；v1 只认 `plain_text_asset_refs_v1`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -58,11 +61,45 @@ pub struct Question {
 }
 
 impl Question {
-    /// 含未启用原码或 `unsupported` 响应即视为不支持；v1 整份题集因此被拦下。
+    /// 含未启用原码、`unsupported` 响应，或结构不合法的组合题即视为不支持；整份题集因此被拦下。
+    ///
+    /// 19 必须同时满足：响应为 `composite`、至少一个子题、子题 qid 唯一非空、每个子题
+    /// 只带 0 单选 / 1 多选 / 3 判断且无嵌套；任一子题不合格都让父题整体 fail closed。
     pub fn is_unsupported(&self) -> bool {
-        !is_enabled_raw_answer_type(self.raw_answer_type)
-            || matches!(self.response, QuestionResponse::Unsupported { .. })
+        if matches!(self.response, QuestionResponse::Unsupported { .. }) {
+            return true;
+        }
+        if self.raw_answer_type == 19 {
+            return !matches!(self.response, QuestionResponse::Composite {})
+                || !composite_children_supported(&self.children);
+        }
+        if !is_enabled_raw_answer_type(self.raw_answer_type) {
+            return true;
+        }
+        response_kind_for_raw_answer_type(self.raw_answer_type) != Some(self.response.kind())
     }
+}
+
+/// 组合题 19 的子题结构判据：非空、qid 唯一非空、子题只允许 0/1/3 且无嵌套。
+pub fn composite_children_supported(children: &[Question]) -> bool {
+    if children.is_empty() {
+        return false;
+    }
+    let mut seen = HashSet::new();
+    children.iter().all(|child| {
+        if child.qid.trim().is_empty()
+            || !seen.insert(child.qid.as_str())
+            || !child.children.is_empty()
+        {
+            return false;
+        }
+        matches!(
+            (child.raw_answer_type, &child.response),
+            (0, QuestionResponse::Choice { .. })
+                | (1, QuestionResponse::MultiChoice { .. })
+                | (3, QuestionResponse::Judge {})
+        )
+    })
 }
 
 /// 选项：`key` 是平台提交值，`label` 是显示字母，二者可以不同。
@@ -99,6 +136,8 @@ pub enum QuestionResponse {
     Text {
         mode: TextMode,
     },
+    /// 组合题 19：父题为材料 / 音频，子题在 `Question.children`。
+    Composite {},
     Unsupported {
         raw_answer_type: i64,
         type_name: String,
@@ -115,6 +154,7 @@ impl QuestionResponse {
             Self::FillBlank { .. } => "fill_blank",
             Self::Judge {} => "judge",
             Self::Text { .. } => "text",
+            Self::Composite {} => "composite",
             Self::Unsupported { .. } => "unsupported",
         }
     }
@@ -185,9 +225,11 @@ pub struct UnsupportedSummary {
 /// `question.unsupported` 事件的 qids 上限（设计 §5.8）。
 pub const MAX_UNSUPPORTED_QIDS: usize = 20;
 
-/// v1 启用判据：只认 `{0,1,2,3,4}`；19 与其余已知 / 未知码都不启用。
+/// 原码启用判据：认 `{0,1,2,3,4}` 与条件启用的 `19`；其余已知 / 未知码都不启用。
+///
+/// 19 的结构条件见 [`Question::is_unsupported`] 与 [`composite_children_supported`]。
 pub const fn is_enabled_raw_answer_type(raw_answer_type: i64) -> bool {
-    matches!(raw_answer_type, 0..=4)
+    matches!(raw_answer_type, 0..=4 | 19)
 }
 
 /// 启用原码对应的 response kind；未启用返回 `None`。
@@ -198,6 +240,7 @@ pub const fn response_kind_for_raw_answer_type(raw_answer_type: i64) -> Option<&
         2 => Some("fill_blank"),
         3 => Some("judge"),
         4 => Some("text"),
+        19 => Some("composite"),
         _ => None,
     }
 }
@@ -220,7 +263,8 @@ pub const fn candidate_for_raw_answer_type(raw_answer_type: i64) -> Option<Unsup
 
 /// 纯题型归一：输入原码、题型名、选项与空位，输出严格 response。
 ///
-/// 启用码只产出对应的强类型变体；19、其它已知码与未知码一律 `unsupported`，不降级。
+/// 启用码只产出对应的强类型变体；19 产出 `composite`，子题结构是否合法由题目集的
+/// `is_unsupported` 判据决定。其它已知码与未知码一律 `unsupported`，不降级。
 pub fn normalize_response(
     raw_answer_type: i64,
     type_name: &str,
@@ -245,6 +289,7 @@ pub fn normalize_response(
         4 => QuestionResponse::Text {
             mode: TextMode::Short,
         },
+        19 => QuestionResponse::Composite {},
         raw => QuestionResponse::Unsupported {
             raw_answer_type: raw,
             type_name: type_name.to_owned(),

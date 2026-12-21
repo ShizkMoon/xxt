@@ -1,7 +1,7 @@
 # xxt 配置示例（与 src/kernel/config.rs 的 Config 字段一一对应）。
 # 拷贝到 /etc/xxt/xxt.toml 或 <数据目录>/config.toml。所有字段都有默认值，未出现的节按默认值处理。
 # 未知字段与越界值在加载时直接报 ConfigInvalid；错误信息带点分字段路径。
-# 配置本身不放密钥：只写 secret_file（0600，属主为运行 xxt 的用户）或 secret_env（环境变量名）。
+# 配置本身不放密钥：只写 secret_file / api_key_file（0600，属主为运行 xxt 的用户）或 secret_env / api_key_env（环境变量名）。
 
 [server]
 # 只监听回环，由本机 Caddy / Nginx 反代终止 TLS。
@@ -54,6 +54,7 @@ secret_env = "XXT_WEBHOOK_OPS_SECRET"
 
 [study]
 # 真听力页验收前保持 false：含音频题目的 quiz 不发放自动 claim，人工仍可 study answer。
+# 设为 true 时必须配置可用的 [agent.transcribe] provider（http 或 command），否则 agent 启动预检失败。
 listening_auto = false
 
 [agent]
@@ -64,6 +65,31 @@ profile = "default"         # profile 名、数字 id 或手机号的唯一匹�
 max_attempts = 3            # 1–10；单任务点自动认领上限，首次认领时写死
 claim_lease_s = 600         # 60–3600；study.claim 租约
 pass_env = []               # 显式允许传给 driver 子进程的模型凭据变量名；XXT_* / CHAOXING_* 一律拒绝
+audio_mode = "transcribe"   # transcribe | native；native 当前对所有驱动（含 Pi 1.10.0）在配置/启动预检拒绝
 # driver = "command" 时必须提供 argv，可用 {workspace} 占位符：
 # [agent.command]
 # argv = ["/usr/local/bin/my-agent", "{workspace}"]
+
+# 音频转写为可选外部服务，默认 provider = "none"（不启用）：
+# - provider = "none"：非音频题照常；带音频题 fail-closed，不调用 driver、释放 claim、不写答案。
+# - provider = "http"：OpenAI 兼容 POST /audio/transcriptions（multipart，response_format=text）；
+#   非回环 url 必须是 https；不跟随重定向；超时/超限/空文本/HTTP 错误均按失败处理。
+# - provider = "command"：无 shell argv，必须包含 {audio}，可选 {workspace}；stdout 作为转写文本。
+# 转写文本只写入当前 attempt 工作区 transcripts/<sha256>.txt（0600），随工作区清理，不进 CAS/DB/事件/日志。
+# 密钥不写本文件：api_key_env 与 api_key_file 二选一；api_key_file 权限必须是 0600。
+#
+# 示例一：外部 HTTP 服务（api_key_env 与 api_key_file 只启用一个）
+# [agent.transcribe]
+# provider = "http"
+# url = "https://asr.example.invalid/v1/audio/transcriptions"
+# model = "whisper-1"
+# language = "zh"            # 可选
+# timeout_ms = 60000         # 1–300000
+# max_output_bytes = 1048576 # 1–8388608
+# api_key_env = "XXT_TRANSCRIBE_API_KEY"
+# # api_key_file = "/etc/xxt/transcribe.key"  # 与 api_key_env 二选一，权限 0600
+#
+# 示例二：本地命令
+# [agent.transcribe]
+# provider = "command"
+# argv = ["/usr/local/bin/whisper-local", "{audio}", "{workspace}"]

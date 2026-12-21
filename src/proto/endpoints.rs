@@ -273,13 +273,69 @@ pub const KNOWLEDGE_CARDS: Endpoint = Endpoint {
     fixture: None,
 };
 
+/// 文档任务点完成上报。查询参数由 `chaoxing::study` 构造函数按已取证顺序拼装。
+pub const DOCUMENT_JOB: Endpoint = Endpoint {
+    id: "ananas/job/document",
+    method: Method::Get,
+    url: "https://mooc1.chaoxing.com/ananas/job/document",
+    fixture: None,
+};
+
+/// 阅读任务点完成上报。查询参数由 `chaoxing::study` 构造函数按已取证顺序拼装。
+pub const READ_JOB: Endpoint = Endpoint {
+    id: "ananas/job/readv2",
+    method: Method::Get,
+    url: "https://mooc1.chaoxing.com/ananas/job/readv2",
+    fixture: None,
+};
+
+/// 签到活动列表（实时，不缓存）。必需参数见 `chaoxing::checkin`。
+pub const CHECKIN_ACTIVELIST: Endpoint = Endpoint {
+    id: "v2/apis/active/student/activelist",
+    method: Method::Get,
+    url: "https://mobilelearn.chaoxing.com/v2/apis/active/student/activelist",
+    fixture: None,
+};
+
+/// 签到活动补充信息（含 `ifphoto` 等开关）。必需参数 `activeId`。
+pub const CHECKIN_SIGN_INFO: Endpoint = Endpoint {
+    id: "v2/apis/active/getPPTActiveInfo",
+    method: Method::Get,
+    url: "https://mobilelearn.chaoxing.com/v2/apis/active/getPPTActiveInfo",
+    fixture: None,
+};
+
+/// 新签到预检页。参数见 `chaoxing::checkin`。
+pub const CHECKIN_PRE_SIGN: Endpoint = Endpoint {
+    id: "newsign/preSign",
+    method: Method::Get,
+    url: "https://mobilelearn.chaoxing.com/newsign/preSign",
+    fixture: None,
+};
+
+/// 旧签到预检页（新接口 404/405 时回退）。
+pub const CHECKIN_PRE_SIGN_OLD: Endpoint = Endpoint {
+    id: "sign/preStuSign",
+    method: Method::Get,
+    url: "https://mobilelearn.chaoxing.com/sign/preStuSign",
+    fixture: None,
+};
+
+/// 签到提交（POST 表单，单发不重放）。
+pub const CHECKIN_SUBMIT: Endpoint = Endpoint {
+    id: "pptSign/stuSignajax",
+    method: Method::Post,
+    url: "https://mobilelearn.chaoxing.com/pptSign/stuSignajax",
+    fixture: None,
+};
+
 /// 全部 `Endpoint` 常量，按上面的注册顺序。
 ///
 /// 这份表是给「忘了登记」用的：`crate::proto::class::class_of` 要覆盖每一个注册端点，
 /// 新增端点只往 `endpoints.rs` 加一项而不进 `ALL` 时，那张穷尽性测试不会变红。
 /// 所以加端点时顺手改这里，测试只校验 `ALL` 自身的完整性（id 不重复）与分类覆盖。
 /// 带路径参数的媒体路由（`multimedia/log`、`ananas/status`）没有 `Endpoint` 值，不在这里。
-pub const ALL: [&Endpoint; 22] = [
+pub const ALL: [&Endpoint; 29] = [
     &LOGIN,
     &BASE,
     &COURSE_LIST,
@@ -302,6 +358,13 @@ pub const ALL: [&Endpoint; 22] = [
     &PAN_LIST,
     &NOTICE_LIST,
     &KNOWLEDGE_CARDS,
+    &DOCUMENT_JOB,
+    &READ_JOB,
+    &CHECKIN_ACTIVELIST,
+    &CHECKIN_SIGN_INFO,
+    &CHECKIN_PRE_SIGN,
+    &CHECKIN_PRE_SIGN_OLD,
+    &CHECKIN_SUBMIT,
 ];
 
 #[cfg(test)]
@@ -311,7 +374,7 @@ mod tests {
     #[test]
     fn every_endpoint_constant_is_in_all() {
         // `ALL` 是手写的：漏一项不会编译报错。这里用数量与 id 唯一性把「漏」变成红。
-        assert_eq!(super::ALL.len(), 22, "ALL 的条目数");
+        assert_eq!(super::ALL.len(), 29, "ALL 的条目数");
         let mut ids: Vec<&str> = super::ALL.iter().map(|endpoint| endpoint.id).collect();
         let total = ids.len();
         ids.sort_unstable();

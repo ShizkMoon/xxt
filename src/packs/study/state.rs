@@ -96,17 +96,32 @@ impl TaskKind {
             _ => Self::Unknown,
         }
     }
+
+    /// 先按 `property.module`，认不出时回退卡片顶层 `type`（文档/阅读卡常见）。
+    pub fn from_card(card: &CardAttachment) -> Self {
+        let kind = Self::from_module(card.module.as_deref());
+        if kind != Self::Unknown {
+            return kind;
+        }
+        match card.card_type.as_deref() {
+            Some("document" | "doc") => Self::Document,
+            Some("read" | "reading") => Self::Reading,
+            Some("video") => Self::Video,
+            Some("audio") => Self::Audio,
+            Some("work" | "workid" | "quiz") => Self::Quiz,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 /// 任务点在本次 run 中的状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
+    #[serde(alias = "blocked")]
     Pending,
-    /// 服务端 `isPassed=true`（视频/音频来自上报响应，quiz 来自回查）。
+    /// 服务端确认完成（视频/音频来自上报响应，文档/阅读来自完成响应，quiz 来自回查）。
     Passed,
-    /// 缺少已取证进度端点（文档/阅读），等待人工处理，绝不冒充完成。
-    Blocked,
     Failed,
 }
 
@@ -115,7 +130,6 @@ impl TaskStatus {
         match self {
             Self::Pending => "pending",
             Self::Passed => "passed",
-            Self::Blocked => "blocked",
             Self::Failed => "failed",
         }
     }
@@ -134,6 +148,9 @@ pub struct TaskPoint {
     pub jobid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_info: Option<String>,
+    /// 文档/阅读完成上报需要的任务级 token；只留在本地 checkpoint。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jtoken: Option<String>,
     #[serde(default)]
     pub duration_secs: u32,
     pub status: TaskStatus,
@@ -144,26 +161,40 @@ pub struct TaskPoint {
 }
 
 impl TaskPoint {
-    pub fn from_card(knowledge_id: &str, index: usize, card: &CardAttachment) -> Self {
-        let kind = TaskKind::from_module(card.module.as_deref());
+    /// 从一张卡片生成任务点。非任务点文档（`job != true`）和 `property.read=true`
+    /// 的阅读卡片返回 `None`；卡片 `isPassed=true` 直接记为已通过。
+    pub fn from_card(knowledge_id: &str, index: usize, card: &CardAttachment) -> Option<Self> {
+        let kind = TaskKind::from_card(card);
+        if kind == TaskKind::Document && card.job != Some(true) {
+            return None;
+        }
+        if kind == TaskKind::Reading && card.property_read == Some(true) {
+            return None;
+        }
         let identity = card
             .jobid
             .clone()
             .or_else(|| card.object_id.clone())
             .unwrap_or_else(|| format!("n{index}"));
         let key = format!("{}:{}:{}", kind.as_str(), knowledge_id, identity);
-        Self {
+        let status = if card.is_passed == Some(true) {
+            TaskStatus::Passed
+        } else {
+            TaskStatus::Pending
+        };
+        Some(Self {
             key,
             kind,
             knowledge_id: knowledge_id.to_owned(),
             object_id: card.object_id.clone(),
             jobid: card.jobid.clone(),
             other_info: card.other_info.clone(),
+            jtoken: card.jtoken.clone(),
             duration_secs: card.duration_secs.unwrap_or(0),
-            status: TaskStatus::Pending,
+            status,
             playing_secs: 0,
             reports: 0,
-        }
+        })
     }
 }
 
@@ -217,16 +248,6 @@ impl QuizState {
     }
 }
 
-/// 等待 `manual` 时的阻断说明（写入 checkpoint 与 job-status `result`）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BlockedInfo {
-    pub reason: String,
-    pub task_point_key: String,
-    pub kind: String,
-    pub hint: String,
-}
-
 /// 执行阶段；用于 `run resume` / `study.answer` 恢复时判断下一步。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -240,9 +261,26 @@ pub enum StudyPhase {
     Failed,
 }
 
-/// study run 的 checkpoint。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct StudyStateWire {
+    version: u32,
+    course: StudyCourse,
+    phase: StudyPhase,
+    #[serde(default)]
+    task_points: Vec<TaskPoint>,
+    #[serde(default)]
+    current: usize,
+    #[serde(default)]
+    quiz: Option<QuizState>,
+    /// 旧 checkpoint 的顶层 `blocked` 字段，解码时丢弃，不再写出。
+    #[serde(default)]
+    #[allow(dead_code)]
+    blocked: Option<serde_json::Value>,
+}
+
+/// study run 的 checkpoint。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StudyState {
     pub version: u32,
     pub course: StudyCourse,
@@ -253,8 +291,31 @@ pub struct StudyState {
     pub current: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiz: Option<QuizState>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blocked: Option<BlockedInfo>,
+}
+
+impl<'de> Deserialize<'de> for StudyState {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire: StudyStateWire =
+            serde_json::from_value(serde_json::Value::deserialize(deserializer)?)
+                .map_err(serde::de::Error::custom)?;
+        let mut task_points = wire.task_points;
+        for point in &mut task_points {
+            if point.jtoken.as_deref() == Some("") {
+                point.jtoken = None;
+            }
+        }
+        Ok(Self {
+            version: wire.version,
+            course: wire.course,
+            phase: wire.phase,
+            task_points,
+            current: wire.current,
+            quiz: wire.quiz,
+        })
+    }
 }
 
 impl StudyState {
@@ -266,7 +327,6 @@ impl StudyState {
             task_points: Vec::new(),
             current: 0,
             quiz: None,
-            blocked: None,
         }
     }
 

@@ -498,7 +498,7 @@ fn build_embedded_agent_runner(
 ) -> Result<EmbeddedAgentRunner, KernelError> {
     let store = Store::open(db_path).map_err(KernelError::from)?;
     let profile_id = resolve_agent_profile_id(&store, &config.agent.profile)?;
-    let options = AgentOptions::from_agent_config(&config.agent, profile_id, false);
+    let options = AgentOptions::from_agent_config(config, profile_id, false);
     preflight_agent_options(&options)?;
     let ctx = Context::new(
         store,

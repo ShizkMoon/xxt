@@ -1,5 +1,6 @@
 //! 本地解题循环：发现可领任务 → claim → 工作区 → 驱动 → 校验 → 提交/释放 → 清理。
 
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -15,9 +16,11 @@ use super::driver::{run_driver, validate_driver, LEASE_MARGIN_SECS, PROMPT_MD};
 use super::error::AgentError;
 use super::options::AgentOptions;
 use super::port::AgentPort;
+use super::transcribe::{prompt_with_transcripts, select_audio_indices, transcribe_audio};
 use super::workspace::{
     create_workspace, ensure_manifest_usable, validate_answers_output, write_answer_schema,
-    write_asset, write_prompt, write_question_set, write_task, AgentTask, AGENT_TASK_VERSION,
+    write_asset, write_prompt, write_question_set, write_task, write_transcript, AgentTask,
+    AGENT_TASK_VERSION,
 };
 
 /// `xxt.agent-pass/v1`。
@@ -404,6 +407,20 @@ fn status_to_submit(status: &JobStatus) -> SubmitStatus {
     }
 }
 
+fn effective_transcribe_timeout(
+    options: &AgentOptions,
+    deadline: tokio::time::Instant,
+) -> Result<Duration, AgentError> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(AgentError::TranscriptionFailed(
+            "剩余租约时间不足，无法转写音频".to_string(),
+        ));
+    }
+    let configured = Duration::from_millis(options.transcribe.timeout_ms);
+    Ok(configured.min(remaining))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn attempt_claim<A: AgentPort, C: Future<Output = ()> + Send>(
     options: &AgentOptions,
@@ -416,21 +433,48 @@ async fn attempt_claim<A: AgentPort, C: Future<Output = ()> + Send>(
 ) -> Result<SubmitStatus, AgentError> {
     write_question_set(workspace, &claim.question_set)?;
     write_answer_schema(workspace, &claim.answer_schema)?;
-    write_prompt(workspace, PROMPT_MD)?;
 
     let manifest = cancellable(port.files(claim.run.clone()), cancel)
         .await
         .map_err(|err| err.redact_secrets(&[&claim.claim_token]))?;
 
+    let audio_indices: HashSet<usize> = select_audio_indices(&claim.question_set, &manifest)
+        .into_iter()
+        .collect();
+    let mut transcript_paths: BTreeMap<String, String> = BTreeMap::new();
     let mut task_assets = Vec::with_capacity(manifest.assets.len());
-    for asset in &manifest.assets {
+    for (index, asset) in manifest.assets.iter().enumerate() {
         ensure_manifest_usable(asset)?;
         if asset.status == AssetStatus::Materialized {
             let bytes = cancellable(port.read_asset(asset.clone()), cancel)
                 .await
                 .map_err(|err| err.redact_secrets(&[&claim.claim_token]))?;
             let ordinal = task_assets.len();
-            task_assets.push(write_asset(workspace, asset, &bytes, ordinal)?);
+            let mut task_asset = write_asset(workspace, asset, &bytes, ordinal)?;
+            if audio_indices.contains(&index) {
+                if options.transcribe.provider == crate::kernel::config::TranscribeProvider::None {
+                    return Err(AgentError::TranscriptionUnavailable(
+                        "当前题包含听力音频，但未配置音频转写（[agent.transcribe] provider = \"none\"）"
+                            .to_string(),
+                    ));
+                }
+                let transcript = if let Some(existing) = transcript_paths.get(&task_asset.sha256) {
+                    existing.clone()
+                } else {
+                    let timeout = effective_transcribe_timeout(options, deadline)?;
+                    let audio_path = workspace.join(&task_asset.path);
+                    let text = cancellable(
+                        transcribe_audio(options, workspace, &audio_path, asset, bytes, timeout),
+                        cancel,
+                    )
+                    .await?;
+                    let relative = write_transcript(workspace, &task_asset.sha256, &text)?;
+                    transcript_paths.insert(task_asset.sha256.clone(), relative.clone());
+                    relative
+                };
+                task_asset.transcript = Some(transcript);
+            }
+            task_assets.push(task_asset);
         }
     }
 
@@ -443,7 +487,9 @@ async fn attempt_claim<A: AgentPort, C: Future<Output = ()> + Send>(
     };
     write_task(workspace, &task)?;
 
-    run_driver(options, workspace, PROMPT_MD, deadline, cancel).await?;
+    let prompt = prompt_with_transcripts(PROMPT_MD, &task.assets);
+    write_prompt(workspace, &prompt)?;
+    run_driver(options, workspace, &prompt, deadline, cancel).await?;
 
     let answers = validate_answers_output(workspace, &claim.question_set, &claim.answer_schema)?;
     let status = cancellable(

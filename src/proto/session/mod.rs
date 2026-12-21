@@ -36,6 +36,9 @@ pub struct Profile {
 /// `probe` 跟随 3xx 的上限：实测一跳就够（`?ws=1`），留余量不追环。
 const BASE_REDIRECTS_MAX: usize = 3;
 
+/// 读接口跟随 3xx 的上限：`stucoursemiddle` 实测一跳，留余量防跳转环。
+pub const READ_REDIRECTS_MAX: usize = 5;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CookieJar {
     cookies: BTreeMap<String, String>,
@@ -140,6 +143,17 @@ impl<T: Transport> Session<T> {
         endpoint: &Endpoint,
         params: Vec<(String, String)>,
     ) -> Result<Response, ProtoError> {
+        self.call_with_referer(endpoint, params, None).await
+    }
+
+    /// 同 [`Session::call`]，但带上 `Referer`：课程中间页实测需要
+    /// `https://mooc1.chaoxing.com/visit/interaction` 作为来源页。
+    pub async fn call_with_referer(
+        &mut self,
+        endpoint: &Endpoint,
+        params: Vec<(String, String)>,
+        referer: Option<String>,
+    ) -> Result<Response, ProtoError> {
         let request = Request {
             method: endpoint.method,
             url: endpoint.url.to_owned(),
@@ -151,7 +165,7 @@ impl<T: Transport> Session<T> {
                 Method::Post => params,
                 Method::Get => Vec::new(),
             },
-            referer: None,
+            referer,
             cookies: Vec::new(),
         };
         let response = self.send_with_policy(request, endpoint.id).await?;
@@ -186,6 +200,57 @@ impl<T: Transport> Session<T> {
         };
         let response = self.send_with_policy(request, &endpoint_id).await?;
         self.jar.absorb(&response.set_cookies);
+        Ok(response)
+    }
+
+    /// 发一个 GET 端点并跟随 3xx 的 `Location`。只给需要跟跳的读接口用：
+    /// 全局自动跟随会吃掉下载入口自己要读的 302。
+    pub async fn get_following(
+        &mut self,
+        endpoint: &Endpoint,
+        params: Vec<(String, String)>,
+        referer: Option<String>,
+    ) -> Result<Response, ProtoError> {
+        let url = endpoint.url.to_owned();
+        let response = self
+            .call_with_referer(endpoint, params, referer.clone())
+            .await?;
+        self.follow_redirects(response, url, referer).await
+    }
+
+    /// 发一个完整 URL 的 GET 并跟随 3xx 的 `Location`（作业 task 链接实测 302 到作答/查看页）。
+    pub async fn get_url_following(
+        &mut self,
+        url: String,
+        referer: Option<String>,
+    ) -> Result<Response, ProtoError> {
+        let response = self
+            .call_url(Method::Get, url.clone(), Vec::new(), referer.clone())
+            .await?;
+        self.follow_redirects(response, url, referer).await
+    }
+
+    async fn follow_redirects(
+        &mut self,
+        mut response: Response,
+        mut url: String,
+        referer: Option<String>,
+    ) -> Result<Response, ProtoError> {
+        for _ in 0..READ_REDIRECTS_MAX {
+            if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+                break;
+            }
+            let Some(location) = response.location.as_deref() else {
+                break;
+            };
+            let Some(next) = redirect_target(&url, location) else {
+                break;
+            };
+            url = next.clone();
+            response = self
+                .call_url(Method::Get, next, Vec::new(), referer.clone())
+                .await?;
+        }
         Ok(response)
     }
 
@@ -379,6 +444,17 @@ pub fn params(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         .iter()
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
         .collect()
+}
+
+/// 把 `Location` 按 RFC 3986 相对基准地址解开；明文 `http` 提回 `https`，
+/// 与 `probe` 同口径：带 Cookie 跟随到明文会泄露会话。非 http(s) 协议不跟。
+fn redirect_target(base: &str, location: &str) -> Option<String> {
+    let base = url::Url::parse(base).ok()?;
+    let mut next = base.join(location.trim()).ok()?;
+    if next.scheme() == "http" {
+        next.set_scheme("https").ok()?;
+    }
+    matches!(next.scheme(), "http" | "https").then(|| next.to_string())
 }
 
 /// 错误里带响应体片段，但空体要显式说「空」：否则消息以冒号收尾，看不出是没内容还是没取到。

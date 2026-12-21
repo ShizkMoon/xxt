@@ -32,12 +32,14 @@ use xxt::proto::transport::Response;
 use xxt::proto::ProtoError;
 use xxt_core::contract::v2::{
     Answer, AnswerResponse, AnswerSet, AnswerSetVersion, BlankAnswer, ChoiceAnswer,
-    FillBlankAnswer, JudgeAnswer, MultiChoiceAnswer, QuestionResponse, TextAnswer,
+    CompositeAnswer, CompositeChildAnswer, FillBlankAnswer, JudgeAnswer, MultiChoiceAnswer,
+    QuestionResponse, TextAnswer,
 };
 
 const COURSE_PAGE: &str = include_str!("fixtures/pages/mooc1_visit_stucoursemiddle.html");
 const WORK_LIST: &str = include_str!("fixtures/pages/mooc1_mooc2_work_list.html");
 const FINAL_QUIZ: &str = include_str!("fixtures/pages/biz-final-quiz.html");
+const LISTENING: &str = include_str!("fixtures/pages/synthetic-dowork-listening.html");
 
 static NEXT_CASE: AtomicU32 = AtomicU32::new(0);
 static NEXT_PROFILE: AtomicI64 = AtomicI64::new(0);
@@ -280,6 +282,9 @@ fn answers_for(html: &str) -> AnswerSet {
                     text: "SECRET_ANSWER_TOKEN_9f3a".to_string(),
                 }),
                 QuestionResponse::Unsupported { .. } => panic!("fixture 不应含 unsupported 题"),
+                QuestionResponse::Composite {} => {
+                    panic!("answers_for 旧 fixture 不含组合题，组合题用例单独构造答案")
+                }
             };
             Answer {
                 qid: question.qid.clone(),
@@ -907,4 +912,211 @@ async fn in_call_solver_replans_verifies_and_posts_once_with_new_enc() {
         1
     );
     assert!(!scan_db_for(&env, "1234"), "验证码答案不应落库");
+}
+
+fn listening_answers() -> AnswerSet {
+    let mut children = BTreeMap::new();
+    children.insert(
+        "11111111-1111-4111-8111-111111111111".to_string(),
+        CompositeChildAnswer::Choice("A".to_string()),
+    );
+    children.insert(
+        "22222222-2222-4222-8222-222222222222".to_string(),
+        CompositeChildAnswer::MultiChoice(vec!["B".to_string(), "A".to_string()]),
+    );
+    AnswerSet {
+        schema_version: AnswerSetVersion,
+        answers: vec![
+            Answer {
+                qid: "99".to_string(),
+                response: AnswerResponse::Composite(CompositeAnswer { answers: children }),
+            },
+            Answer {
+                qid: "100".to_string(),
+                response: AnswerResponse::Choice(ChoiceAnswer {
+                    option_keys: vec!["A".to_string()],
+                }),
+            },
+        ],
+    }
+}
+
+fn post_form(env: &Env) -> Vec<(String, String)> {
+    env.replay
+        .calls()
+        .into_iter()
+        .find(|call| matches!(call.method, xxt::proto::transport::Method::Post))
+        .expect("应发出一次提交 POST")
+        .form
+}
+
+#[tokio::test]
+async fn type_19_preview_and_commit_share_encoding_and_form_fields() {
+    let env = Env::new("composite-preview-commit");
+    let profile = env.create_profile("13800000009", 1_760_000_000);
+    let answers = listening_answers();
+    let encoded = r#"[{"11111111-1111-4111-8111-111111111111":{"type":0,"answer":"A"},"22222222-2222-4222-8222-222222222222":{"type":1,"answer":"AB"}}]"#;
+
+    env.push_ok(&course_list_html());
+    env.push_ok(COURSE_PAGE);
+    env.push_ok(WORK_LIST);
+    env.push_ok(LISTENING);
+    let preview = invoke(
+        &env,
+        profile.id,
+        "homework.submit",
+        submit_args(&answers, true, false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview["schema_version"], "xxt.write-preview/v1");
+    assert_eq!(preview["questions"][0]["qid"], "99");
+    assert_eq!(preview["questions"][0]["kind"], "composite");
+    assert_eq!(preview["questions"][0]["fields"], json!(["answer99"]));
+    assert_eq!(preview["questions"][1]["qid"], "100");
+    assert_eq!(preview["questions"][1]["kind"], "choice");
+    assert_eq!(preview["questions"][1]["fields"], json!(["answer100"]));
+    let preview_text = serde_json::to_string(&preview).unwrap();
+    assert!(
+        !preview_text.contains(encoded),
+        "预览不得回显答案编码：{preview_text}"
+    );
+    assert_eq!(env.post_count(), 0);
+
+    env.push_ok(&course_list_html());
+    env.push_ok(WORK_LIST);
+    env.push_ok(LISTENING);
+    env.push_ok(r#"{"status":3}"#);
+    env.push(ok(r#"{"status":true}"#));
+    let result = invoke(
+        &env,
+        profile.id,
+        "homework.submit",
+        submit_args(&answers, false, true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["schema_version"], "xxt.write-result/v1");
+    assert_eq!(result["status"], "submitted");
+    assert_eq!(preview["business_key"], result["business_key"]);
+    assert_eq!(preview["answer_set_digest"], result["answer_set_digest"]);
+    assert_eq!(preview["request"], result["request"]);
+
+    let form = post_form(&env);
+    let value_of = |name: &str| {
+        form.iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_else(|| panic!("表单缺少字段 {name}"))
+    };
+    assert_eq!(value_of("answer99"), encoded);
+    assert_eq!(value_of("answertype99"), "19");
+    assert_eq!(value_of("answer100"), "A");
+    assert_eq!(value_of("answertype100"), "0");
+}
+
+#[tokio::test]
+async fn type_19_encode_mixed_children_in_page_order_with_escaped_qids() {
+    let env = Env::new("composite-mixed-order");
+    let profile = env.create_profile("13800000010", 1_760_000_000);
+    let html = r#"<!doctype html><html><body>
+<form id="submitForm" action="/mooc-ans/work/addStudentWorkNewWeb" method="post">
+<input type="hidden" id="courseId" name="courseId" value="23456789" />
+<input type="hidden" id="classId" name="classId" value="1122334" />
+<input type="hidden" id="cpi" name="cpi" value="99" />
+<input type="hidden" id="workId" name="workRelationId" value="201" />
+<input type="hidden" id="answerId" name="workAnswerId" value="0" />
+<input type="hidden" id="userId" value="1" />
+<input type="hidden" id="uploadEnc" value="u" />
+<input type="hidden" id="uploadTimeStamp" value="1" />
+<input type="hidden" id="uploadtype" value="work" />
+<input type="hidden" id="enc" value="e" />
+<input type="hidden" id="workTimesEnc" name="workTimesEnc" value="" />
+<input type="hidden" id="answerwqbid" name="answerwqbid" value="" />
+<input type="hidden" id="answertype88" name="answertype88" value="19" />
+<input type="hidden" id="answer88" name="answer88" value="" />
+<input type="hidden" id="answertype89" name="answertype89" value="0" />
+<input type="hidden" id="answer89" name="answer89" value="" />
+<h2 class="mark_title">合成页：混合子题与特殊字符 qid</h2>
+<div class="questionLi" id="question88" typeName="听力题">
+<h3 class="mark_name"><p>Parent stem</p></h3>
+<div class="reading_answer" itemid='c"1\z' qtype="0">
+<div class="reader_answer_tit">One</div>
+<div class="answer"><span class="num_option" data="K1">A</span><div class="answer_p"><p>first</p></div></div>
+<div class="answer"><span class="num_option" data="K2">B</span><div class="answer_p"><p>second</p></div></div>
+</div>
+<div class="reading_answer" itemid="c&lt;2&gt;" qtype="1">
+<div class="reader_answer_tit">Two</div>
+<ul class="mark_letter"><li>A. <p>red</p></li><li>B. <p>blue</p></li></ul>
+</div>
+<div class="reading_answer" itemid="c3" qtype="3">
+<div class="reader_answer_tit">Three</div>
+<div class="answer"><span class="num_option" data="T">A</span><div class="answer_p"><p>true</p></div></div>
+<div class="answer"><span class="num_option" data="F">B</span><div class="answer_p"><p>false</p></div></div>
+</div>
+</div>
+<div class="questionLi" id="question89" typeName="单选题">
+<h3 class="mark_name"><p>Separate</p></h3>
+<ul class="mark_letter"><li>A. <p>only</p></li></ul>
+</div>
+</form></body></html>"#;
+
+    let mut children = BTreeMap::new();
+    children.insert(
+        "c\"1\\z".to_string(),
+        CompositeChildAnswer::Choice("K2".to_string()),
+    );
+    children.insert(
+        "c<2>".to_string(),
+        CompositeChildAnswer::MultiChoice(vec!["B".to_string(), "A".to_string()]),
+    );
+    children.insert("c3".to_string(), CompositeChildAnswer::Judge(false));
+    let answers = AnswerSet {
+        schema_version: AnswerSetVersion,
+        answers: vec![
+            Answer {
+                qid: "88".to_string(),
+                response: AnswerResponse::Composite(CompositeAnswer { answers: children }),
+            },
+            Answer {
+                qid: "89".to_string(),
+                response: AnswerResponse::Choice(ChoiceAnswer {
+                    option_keys: vec!["A".to_string()],
+                }),
+            },
+        ],
+    };
+
+    env.push_ok(&course_list_html());
+    env.push_ok(COURSE_PAGE);
+    env.push_ok(WORK_LIST);
+    env.push_ok(html);
+    env.push_ok(r#"{"status":3}"#);
+    env.push(ok(r#"{"status":true}"#));
+    let result = invoke(
+        &env,
+        profile.id,
+        "homework.submit",
+        submit_args(&answers, false, true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["status"], "submitted");
+
+    let form = post_form(&env);
+    let value_of = |name: &str| {
+        form.iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_else(|| panic!("表单缺少字段 {name}"))
+    };
+    let expected = r#"[{"c\"1\\z":{"type":0,"answer":"K2"},"c<2>":{"type":1,"answer":"AB"},"c3":{"type":3,"answer":false}}]"#;
+    assert_eq!(value_of("answer88"), expected);
+    assert_eq!(value_of("answertype88"), "19");
+    let parsed: Value = serde_json::from_str(value_of("answer88")).expect("答案应是合法 JSON");
+    assert!(parsed[0].get("c\"1\\z").is_some());
+    assert!(parsed[0].get("c<2>").is_some());
+    assert_eq!(parsed[0]["c\"1\\z"]["answer"], "K2");
+    assert_eq!(parsed[0]["c3"]["answer"], false);
+    assert_eq!(value_of("answer89"), "A");
 }

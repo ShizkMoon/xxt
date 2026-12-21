@@ -3,6 +3,7 @@
 pub mod asset;
 pub mod card;
 pub mod chapter;
+pub mod checkin;
 pub mod civil;
 pub mod course;
 pub mod exam;
@@ -16,8 +17,9 @@ pub mod schedule;
 pub mod work_form;
 
 pub use asset::{AssetRef, AssetRole, AssetSource};
-pub use card::CardAttachment;
+pub use card::{CardAttachment, JobOutcome};
 pub use chapter::{ChapterNode, ChapterTree};
+pub use checkin::{CheckinActivity, CheckinKind, PreSignState, SignInfoState, SignOutcome};
 pub use civil::{Date, DateTime};
 pub use course::{Course, CoursePageKeys};
 pub use exam::{ExamLookPage, ExamRow};

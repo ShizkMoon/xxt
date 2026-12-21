@@ -1,8 +1,8 @@
 //! `study` worker：`run_study` 按 checkpoint 续跑任务点。
 //!
-//! 视频/音频只认服务端 `isPassed`；文档/阅读没有已取证进度端点，转 `waiting(manual)`
-//! 并写明阻断，不冒充完成；未知类型 fail-closed。quiz 物化题目集后进入
-//! `waiting(answer)`（同步 `study.start --input` 由调用方追加提交）。
+//! 视频/音频只认服务端 `isPassed`；文档/阅读只认完成上报响应明确确认，失败/
+//! 超时/9010/challenge 按现有错误与暂停路径处理，不冒充完成；未知类型 fail-closed。
+//! quiz 物化题目集后进入 `waiting(answer)`（同步 `study.start --input` 由调用方追加提交）。
 //!
 //! 所有出网都经 `Platform`（Gate Permit 在 `GateTransport` 里取）；单跳间隔可注入
 //! [`Sleeper`]，生产默认 30–90 s 抖动。
@@ -17,6 +17,7 @@ use xxt_core::contract::v2::{
 };
 
 use crate::chaoxing::platform::proto_error_to_kernel;
+use crate::chaoxing::study::{DocumentJobRequest, ReadingJobRequest};
 use crate::chaoxing::{knowledge_cards_url, MediaReportRequest, Platform};
 use crate::kernel::command::BoxFuture;
 use crate::kernel::dispatcher::Context;
@@ -25,14 +26,16 @@ use crate::kernel::events::EventPayload;
 use crate::kernel::runs::{has_valid_lease, wake_due, RunError, Runs, WORKER_LEASE_SECS};
 use crate::kernel::store::{Run, RunKind, RunState, WaitingReason};
 use crate::packs::library::build_question_set;
-use crate::proto::endpoints::MediaLogPrefix;
+use crate::proto::endpoints::{self, MediaLogPrefix};
 use crate::proto::media::parse_report;
-use crate::proto::transport::{is_antispider_response, is_login_page};
+use crate::proto::model::JobOutcome;
+use crate::proto::parse::cards::parse_job_response;
+use crate::proto::transport::{is_antispider_response, is_login_page, Response};
 
 use super::quiz::submit_study_answer;
 use super::state::{
-    BlockedInfo, QuizAssetSource, QuizState, StudyPhase, StudyState, TaskKind, TaskPoint,
-    TaskStatus, DEFAULT_ISDRAG, DEFAULT_MEDIA_PREFIX, MAX_MEDIA_REPORTS,
+    QuizAssetSource, QuizState, StudyPhase, StudyState, TaskKind, TaskPoint, TaskStatus,
+    DEFAULT_ISDRAG, DEFAULT_MEDIA_PREFIX, MAX_MEDIA_REPORTS,
 };
 use super::tx;
 
@@ -239,9 +242,6 @@ pub async fn run_study_with(
                 );
                 return fail_run(ctx, profile_id, run_id, owner, &state, err);
             }
-            TaskStatus::Blocked => {
-                return wait_manual(ctx, profile_id, run_id, owner, &mut state, &point);
-            }
             TaskStatus::Pending => {}
         }
         match point.kind {
@@ -287,7 +287,14 @@ pub async fn run_study_with(
                 }
             }
             TaskKind::Document | TaskKind::Reading => {
-                return wait_manual(ctx, profile_id, run_id, owner, &mut state, &point);
+                match advance_task_job(ctx, &platform, profile_id, run_id, owner, &mut state).await
+                {
+                    Ok(JobStep::Passed) => continue,
+                    Ok(JobStep::Paused(status)) => return Ok(status),
+                    Err(err) => {
+                        return settle_error(ctx, profile_id, run_id, owner, &state, err).await;
+                    }
+                }
             }
             TaskKind::Unknown => {
                 let err = KernelError::new(
@@ -312,6 +319,11 @@ enum QuizStep {
     Wait(JobStatus),
 }
 
+enum JobStep {
+    Passed,
+    Paused(JobStatus),
+}
+
 async fn discover(
     ctx: &mut Context,
     platform: &Platform,
@@ -334,7 +346,9 @@ async fn discover(
             .knowledge_cards(&mut ctx.store, profile_id, &course, knowledge_id)
             .await?;
         for (index, card) in cards.iter().enumerate() {
-            points.push(TaskPoint::from_card(knowledge_id, index, card));
+            if let Some(point) = TaskPoint::from_card(knowledge_id, index, card) {
+                points.push(point);
+            }
         }
     }
     if points.is_empty() {
@@ -502,6 +516,178 @@ async fn advance_media(
     }
 }
 
+/// 文档/阅读任务点完成上报：单发一次，不重试；只有平台响应明确确认才置 Passed。
+async fn advance_task_job(
+    ctx: &mut Context,
+    platform: &Platform,
+    profile_id: i64,
+    run_id: &str,
+    owner: &str,
+    state: &mut StudyState,
+) -> Result<JobStep, KernelError> {
+    let index = state.current;
+    let mut point = state.task_points[index].clone();
+    let job_id = point.jobid.clone().ok_or_else(|| {
+        KernelError::new(
+            ErrorCode::ValidationFailed,
+            format!("任务点 {} 缺 jobid，无法完成上报", point.key),
+        )
+    })?;
+    let missing_jtoken = || {
+        KernelError::new(
+            ErrorCode::ValidationFailed,
+            format!("任务点 {} 缺 jtoken，无法完成上报", point.key),
+        )
+    };
+    let jtoken = match point.jtoken.clone().filter(|token| !token.is_empty()) {
+        Some(token) => token,
+        None => {
+            let course = state.course_model();
+            let cards = platform
+                .knowledge_cards(&mut ctx.store, profile_id, &course, &point.knowledge_id)
+                .await?;
+            let token = cards
+                .iter()
+                .find(|card| {
+                    point
+                        .jobid
+                        .as_deref()
+                        .is_some_and(|jobid| card.jobid.as_deref() == Some(jobid))
+                        || point
+                            .object_id
+                            .as_deref()
+                            .is_some_and(|object_id| card.object_id.as_deref() == Some(object_id))
+                })
+                .and_then(|card| card.jtoken.as_deref())
+                .filter(|token| !token.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(missing_jtoken)?;
+            state.task_points[index].jtoken = Some(token.clone());
+            point.jtoken = Some(token.clone());
+            token
+        }
+    };
+    let course = state.course_model();
+    let now = ctx.now();
+    let now_ms = u128::try_from(now.max(0)).unwrap_or(0) * 1000;
+    heartbeat(ctx, run_id, owner)?;
+    let (response, endpoint_id) = match point.kind {
+        TaskKind::Document => {
+            let knowledge_id = document_node_id(&point);
+            if knowledge_id.is_empty() {
+                return Err(KernelError::new(
+                    ErrorCode::ValidationFailed,
+                    format!("任务点 {} 缺 knowledgeid，无法完成文档上报", point.key),
+                ));
+            }
+            let response = platform
+                .document_job(
+                    &mut ctx.store,
+                    profile_id,
+                    DocumentJobRequest {
+                        clazz_id: &course.clazzid,
+                        course_id: &course.courseid,
+                        knowledge_id: &knowledge_id,
+                        job_id: &job_id,
+                        jtoken: &jtoken,
+                        now_ms,
+                    },
+                )
+                .await?;
+            (response, endpoints::DOCUMENT_JOB.id)
+        }
+        TaskKind::Reading => {
+            let response = platform
+                .reading_job(
+                    &mut ctx.store,
+                    profile_id,
+                    ReadingJobRequest {
+                        clazz_id: &course.clazzid,
+                        course_id: &course.courseid,
+                        knowledge_id: &point.knowledge_id,
+                        job_id: &job_id,
+                        jtoken: &jtoken,
+                    },
+                )
+                .await?;
+            (response, endpoints::READ_JOB.id)
+        }
+        _ => {
+            return Err(KernelError::new(
+                ErrorCode::Conflict,
+                format!("任务点 {} 不是文档/阅读，不能走完成上报", point.key),
+            ));
+        }
+    };
+    if is_antispider_response(&response) {
+        let status = pause_run(ctx, run_id, owner, state, PauseKind::Captcha, None)?;
+        return Ok(JobStep::Paused(status));
+    }
+    if is_job_auth_failure(&response) {
+        let status = pause_run(ctx, run_id, owner, state, PauseKind::Auth, None)?;
+        return Ok(JobStep::Paused(status));
+    }
+    if response.status != 200 {
+        if response.status == 429 || response.status >= 500 {
+            let not_before = now.saturating_add(RISK_WAIT_FALLBACK_SECS);
+            let status = pause_run(ctx, run_id, owner, state, PauseKind::Rate, Some(not_before))?;
+            return Ok(JobStep::Paused(status));
+        }
+        return Err(KernelError::new(
+            ErrorCode::Transport,
+            format!(
+                "任务点 {} 完成上报返回 HTTP {}，未冒充成功",
+                point.key, response.status
+            ),
+        ));
+    }
+    match parse_job_response(&response.body, endpoint_id)
+        .map_err(|err| proto_error_to_kernel(err, "解析任务点完成响应", None, None))?
+    {
+        JobOutcome::Confirmed => {
+            state.task_points[index].status = TaskStatus::Passed;
+            state.current += 1;
+            persist_state(ctx, run_id, owner, state)?;
+            Ok(JobStep::Passed)
+        }
+        JobOutcome::Rejected { reason } => Err(KernelError::new(
+            ErrorCode::Conflict,
+            format!("任务点 {} 完成上报被平台拒绝：{reason}", point.key),
+        )),
+    }
+}
+
+/// 文档上报的 `knowledgeid` 取 `otherInfo` 的 `nodeId_<id>-`，缺失时退回章节 id。
+fn document_node_id(point: &TaskPoint) -> String {
+    point
+        .other_info
+        .as_deref()
+        .and_then(|info| {
+            let start = info.find("nodeId_")? + "nodeId_".len();
+            let rest = &info[start..];
+            let end = rest.find(['-', '&']).unwrap_or(rest.len());
+            let id = rest[..end].trim();
+            (!id.is_empty()).then(|| id.to_owned())
+        })
+        .unwrap_or_else(|| point.knowledge_id.clone())
+}
+
+/// 完成上报的登录态失效判定：401、登录页正文、或 3xx 跳到登录域名。
+fn is_job_auth_failure(response: &Response) -> bool {
+    if response.status == 401 {
+        return true;
+    }
+    if (response.status == 200 || response.status == 403) && is_login_page(&response.body) {
+        return true;
+    }
+    (300..400).contains(&response.status)
+        && response.location.as_deref().is_some_and(|location| {
+            location.contains("passport2.chaoxing.com")
+                || location.contains("passport.chaoxing.com")
+                || location.contains("/login")
+        })
+}
+
 async fn advance_quiz(
     ctx: &mut Context,
     platform: &Platform,
@@ -583,7 +769,6 @@ async fn advance_quiz(
     }
     state.quiz = Some(quiz);
     state.phase = StudyPhase::QuizWait;
-    state.blocked = None;
     let checkpoint = state.encode()?;
     let now = ctx.now();
     tx::wait_run(
@@ -625,57 +810,6 @@ fn contract_role(role: crate::proto::model::AssetRole) -> AssetRole {
         crate::proto::model::AssetRole::Audio => AssetRole::Audio,
         crate::proto::model::AssetRole::Attachment => AssetRole::Attachment,
     }
-}
-
-fn wait_manual(
-    ctx: &mut Context,
-    profile_id: i64,
-    run_id: &str,
-    owner: &str,
-    state: &mut StudyState,
-    point: &TaskPoint,
-) -> Result<JobStatus, KernelError> {
-    let hint = format!(
-        "任务点 {}（{}）缺少已取证的进度上报端点；xxt 不会伪造完成。可在平台手动完成后继续",
-        point.key,
-        point.kind.as_str()
-    );
-    let blocked = BlockedInfo {
-        reason: "no_verified_progress_endpoint".to_string(),
-        task_point_key: point.key.clone(),
-        kind: point.kind.as_str().to_string(),
-        hint: hint.clone(),
-    };
-    if let Some(slot) = state.task_points.get_mut(state.current) {
-        slot.status = TaskStatus::Blocked;
-    }
-    state.blocked = Some(blocked.clone());
-    state.phase = StudyPhase::Run;
-    let checkpoint = state.encode()?;
-    let result = json!({
-        "blocked": {
-            "reason": blocked.reason,
-            "task_point_key": blocked.task_point_key,
-            "kind": blocked.kind,
-        },
-        "next": NextStep::Fix { hint },
-    });
-    let result_text = tx::result_json(&result)?;
-    let now = ctx.now();
-    tx::wait_run(
-        &mut ctx.store,
-        &ctx.config.notify,
-        run_id,
-        owner,
-        &checkpoint,
-        PauseKind::Manual,
-        None,
-        Some(&result_text),
-        None,
-        &[],
-        now,
-    )?;
-    job_status(ctx, profile_id, run_id)
 }
 
 fn pause_run(

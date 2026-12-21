@@ -1,5 +1,5 @@
 ---
-source: crates/xxt-proto/tests/parse_fixtures.rs
+source: tests/parse_fixtures.rs
 expression: dowork_digest(&parsed)
 ---
 {
@@ -19,7 +19,7 @@ expression: dowork_digest(&parsed)
     }
   ],
   "declared_count": null,
-  "form_fields": 1,
+  "form_fields": 11,
   "full_score": null,
   "question_count": 2,
   "questions": [

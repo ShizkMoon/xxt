@@ -824,7 +824,7 @@ async fn homework_questions_final_quiz_keeps_submit_key_separate_from_label() {
 }
 
 #[tokio::test]
-async fn homework_questions_listening_type_19_is_unconditionally_unsupported_and_asset_is_placeholder_only(
+async fn homework_questions_listening_type_19_with_valid_children_is_composite_and_asset_is_placeholder_only(
 ) {
     let env = Env::new("homework-questions-listening");
     let profile = env.create_profile("13800001010", true, 1_760_000_000);
@@ -849,31 +849,39 @@ async fn homework_questions_listening_type_19_is_unconditionally_unsupported_and
         .find(|question| question.qid == "99")
         .expect("应有听力组合题 qid 99");
     assert_eq!(parent.raw_answer_type, 19);
-    assert!(parent.is_unsupported());
-    let QuestionResponse::Unsupported {
-        raw_answer_type,
-        candidate,
-        ..
-    } = &parent.response
-    else {
-        panic!("type 19 必须 unsupported");
-    };
-    assert_eq!(*raw_answer_type, 19);
-    assert_eq!(
-        candidate.as_ref().map(|value| format!("{value:?}")),
-        Some("Composite".to_string())
-    );
+    assert!(!parent.is_unsupported());
+    assert!(matches!(parent.response, QuestionResponse::Composite {}));
     assert_eq!(parent.children.len(), 2);
+    assert_eq!(
+        parent.children[0].qid,
+        "11111111-1111-4111-8111-111111111111"
+    );
     assert_eq!(parent.children[0].raw_answer_type, 0);
-    assert!(matches!(
-        parent.children[0].response,
-        QuestionResponse::Choice { .. }
-    ));
+    let QuestionResponse::Choice { options } = &parent.children[0].response else {
+        panic!("子题 0 应归一为 choice");
+    };
+    let keys: Vec<&str> = options.iter().map(|option| option.key.as_str()).collect();
+    let labels: Vec<&str> = options.iter().map(|option| option.label.as_str()).collect();
+    assert_eq!(keys, ["A", "B"]);
+    assert_eq!(labels, ["A", "B"]);
+    assert!(parent.children[0].stem.contains("First & question?"));
+    assert_eq!(
+        parent.children[1].qid,
+        "22222222-2222-4222-8222-222222222222"
+    );
     assert_eq!(parent.children[1].raw_answer_type, 1);
-    assert!(matches!(
-        parent.children[1].response,
-        QuestionResponse::MultiChoice { .. }
-    ));
+    let QuestionResponse::MultiChoice { options } = &parent.children[1].response else {
+        panic!("子题 1 应归一为 multi_choice");
+    };
+    let keys: Vec<&str> = options.iter().map(|option| option.key.as_str()).collect();
+    assert_eq!(keys, ["A", "B"]);
+    assert!(parent.children[1].stem.contains("Second question?"));
+    for leaked in ["alpha", "beta", "red", "blue"] {
+        assert!(
+            !parent.stem.contains(leaked),
+            "父题题干不得泄漏子题选项：{leaked}"
+        );
+    }
     let audio: Vec<_> = parent
         .assets
         .iter()
@@ -1474,4 +1482,154 @@ async fn materialize_output_untagged_shape_parses_both_variants() {
     });
     let parsed: MaterializeOutput = serde_json::from_value(job).unwrap();
     assert!(matches!(parsed, MaterializeOutput::Job(_)));
+}
+
+#[tokio::test]
+async fn course_materials_dedupes_nested_li_and_dt_and_cursor_continues() {
+    let env = Env::new("course-materials-dedupe");
+    let profile = env.create_profile("13800001116", true, 1_760_000_000);
+    let html = r#"<html><body><dl class="datalist">
+        <li class="dataBody_file" onclick="toOpen('alpha','afolder',101,'','','',1,2,'clz','enc-101','','0','')"></li>
+        <dt onclick="toOpen('alpha','afolder',101,'','','',1,2,'clz','enc-101','','0','',1)">alpha</dt>
+        <li class="dataBody_file" onclick="toOpen('beta.pdf','pdf',102,'','','',1,2,'clz','enc-102','','0','')"></li>
+        <dt onclick="toOpen('beta.pdf','pdf',102,'','','',1,2,'clz','enc-102','','0','',1)">beta.pdf</dt>
+        <dt onclick="toOpen('gamma.pdf','pdf',103,'','','',1,2,'clz','enc-103','','0','')">gamma.pdf</dt>
+    </dl></body></html>"#;
+
+    env.push_ok(&one_course());
+    env.push_ok(html);
+    let first = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Local,
+        "course.materials",
+        json!({"course": "数据结构", "limit": 2}),
+    )
+    .await
+    .unwrap();
+    let first_list: MaterialList = serde_json::from_value(first).unwrap();
+    let first_ids: Vec<i64> = first_list.items.iter().map(|item| item.data_id).collect();
+    assert_eq!(
+        first_ids,
+        vec![101, 102],
+        "嵌套 li/dt 的同一 data_id 只出现一次"
+    );
+    let cursor = first_list.next_cursor.expect("还有下一页");
+
+    env.push_ok(&one_course());
+    env.push_ok(html);
+    let second = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Local,
+        "course.materials",
+        json!({"course": "数据结构", "limit": 2, "cursor": cursor}),
+    )
+    .await
+    .unwrap();
+    let second_list: MaterialList = serde_json::from_value(second).unwrap();
+    let second_ids: Vec<i64> = second_list.items.iter().map(|item| item.data_id).collect();
+    assert_eq!(second_ids, vec![103], "游标从未去重的页偏移续页");
+    assert!(second_list.next_cursor.is_none());
+}
+
+#[tokio::test]
+async fn homework_show_follows_task_redirect_before_parsing_meta() {
+    let env = Env::new("homework-show-redirect");
+    let profile = env.create_profile("13800001117", true, 1_760_000_000);
+    env.push_ok(&one_course());
+    env.push_ok(COURSE_PAGE);
+    env.push_ok(WORK_LIST);
+    env.push_redirect("https://mooc1.chaoxing.com/mooc-ans/mooc2/work/dowork?workId=202");
+    env.push_ok(META_HTML);
+
+    let value = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Local,
+        "homework.show",
+        json!({"course": "数据结构", "n": 2}),
+    )
+    .await
+    .unwrap();
+    let detail: HomeworkDetail = serde_json::from_value(value).unwrap();
+    assert_eq!(detail.title.as_deref(), Some("大作业"));
+    assert_eq!(detail.question_count, Some(1));
+    assert_eq!(detail.full_score, Some(100));
+    assert!(detail
+        .deadline
+        .as_deref()
+        .is_some_and(|d| d.contains("11-24")));
+}
+
+#[tokio::test]
+async fn homework_show_ignores_question_text_score_and_falls_back_to_list_title() {
+    let env = Env::new("homework-show-fallback");
+    let profile = env.create_profile("13800001118", true, 1_760_000_000);
+    env.push_ok(&one_course());
+    env.push_ok(COURSE_PAGE);
+    env.push_ok(WORK_LIST);
+    env.push_ok(
+        r#"<html><body><h2 class="mark_title">单选题</h2>
+        <span>题量: 100</span><span>满分: 100</span>
+        <p>学生成绩必须在0-100分之间，这属于（ ）。</p></body></html>"#,
+    );
+
+    let value = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Local,
+        "homework.show",
+        json!({"course": "数据结构", "n": 2}),
+    )
+    .await
+    .unwrap();
+    let detail: HomeworkDetail = serde_json::from_value(value).unwrap();
+    assert_eq!(detail.title.as_deref(), Some("第二章 导数与微分 作业"));
+    assert_eq!(detail.question_count, Some(100));
+    assert_eq!(detail.full_score, Some(100));
+    assert_eq!(detail.score, None);
+}
+
+#[tokio::test]
+async fn homework_questions_and_files_treat_view_page_as_read_only() {
+    let env = Env::new("homework-view-read-only");
+    let profile = env.create_profile("13800001119", true, 1_760_000_000);
+    let view_url = "https://mooc1.chaoxing.com/mooc-ans/mooc2/work/view?workId=202";
+    let view_page = r#"<html><body><h2 class="mark_title">第四章小测</h2>
+        <span>题量: 10</span><span>满分: 100</span></body></html>"#;
+
+    env.push_ok(&one_course());
+    env.push_ok(COURSE_PAGE);
+    env.push_ok(WORK_LIST);
+    env.push_redirect(view_url);
+    env.push_ok(view_page);
+    let value = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Local,
+        "homework.questions",
+        json!({"course": "数据结构", "index": 2}),
+    )
+    .await
+    .unwrap();
+    let set: QuestionSet = serde_json::from_value(value).unwrap();
+    assert!(set.questions.is_empty(), "只读查看页没有作答题目");
+
+    env.push_ok(&one_course());
+    env.push_ok(WORK_LIST);
+    env.push_redirect(view_url);
+    env.push_ok(view_page);
+    let value = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Local,
+        "homework.files",
+        json!({"course": "数据结构", "index": 2}),
+    )
+    .await
+    .unwrap();
+    let manifest: AssetManifest = serde_json::from_value(value).unwrap();
+    assert_eq!(manifest.stats.requested, 0);
+    assert!(manifest.assets.is_empty());
 }

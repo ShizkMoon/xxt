@@ -5,7 +5,8 @@
 //! - 章节目录 `mooc2-ans/mycourse/studentcourse?courseid&clazzid&vc=1&cpi`（探针同口径）；
 //! - 任务卡 `mooc-ans/knowledge/cards?clazzid&courseid&knowledgeid&num=0&ut=s&cpi&v=20160407-3&mooc2=1`；
 //! - 媒体元数据 `ananas/status/{objectid}?k={fid}&flag=normal`，必须带任务卡 Referer；
-//! - 进度上报 `multimedia/log/a/{cpi}/{dtoken}` 单发不重放（`send_once`）。
+//! - 进度上报 `multimedia/log/a/{cpi}/{dtoken}` 单发不重放（`send_once`）；
+//! - 文档/阅读任务点完成上报 `ananas/job/document`、`ananas/job/readv2` 单发不重放。
 
 use crate::chaoxing::platform::{proto_error_to_kernel, Platform};
 use crate::kernel::error::KernelError;
@@ -28,6 +29,26 @@ pub fn knowledge_cards_url(course: &Course, knowledge_id: &str) -> String {
         knowledge_id,
         course.cpi
     )
+}
+
+/// 一次文档任务点完成上报的输入。`knowledge_id` 是章节节点 id（`nodeId_<id>-`）。
+pub struct DocumentJobRequest<'a> {
+    pub clazz_id: &'a str,
+    pub course_id: &'a str,
+    pub knowledge_id: &'a str,
+    pub job_id: &'a str,
+    pub jtoken: &'a str,
+    /// `_dc` 毫秒时间戳，由调用方从时钟传入（测试可注入）。
+    pub now_ms: u128,
+}
+
+/// 一次阅读任务点完成上报的输入。
+pub struct ReadingJobRequest<'a> {
+    pub clazz_id: &'a str,
+    pub course_id: &'a str,
+    pub knowledge_id: &'a str,
+    pub job_id: &'a str,
+    pub jtoken: &'a str,
 }
 
 /// 一次媒体进度上报的全部输入。`user_id` 由平台从 profile 读取，不经过调用方。
@@ -170,6 +191,92 @@ impl Platform {
                         })?;
                     parse_media_status(&response.body).map_err(|err| {
                         proto_error_to_kernel(err, "解析媒体元数据", Some(phone), None)
+                    })
+                })
+            },
+        )
+        .await
+    }
+
+    /// 发一次文档任务点完成上报（单发，不重放）。返回原始响应，状态分类留给 worker。
+    pub async fn document_job(
+        &self,
+        store: &mut Store,
+        profile_id: i64,
+        request: DocumentJobRequest<'_>,
+    ) -> Result<Response, KernelError> {
+        let clazz_id = request.clazz_id.to_owned();
+        let course_id = request.course_id.to_owned();
+        let knowledge_id = request.knowledge_id.to_owned();
+        let job_id = request.job_id.to_owned();
+        let jtoken = request.jtoken.to_owned();
+        let now_ms = request.now_ms;
+        self.with_session(
+            store,
+            profile_id,
+            "上报文档任务点",
+            move |session, phone| {
+                Box::pin(async move {
+                    let query = vec![
+                        ("jobid".to_string(), job_id),
+                        ("knowledgeid".to_string(), knowledge_id),
+                        ("courseid".to_string(), course_id),
+                        ("clazzid".to_string(), clazz_id),
+                        ("jtoken".to_string(), jtoken),
+                        ("_dc".to_string(), now_ms.to_string()),
+                    ];
+                    let request = Request {
+                        method: Method::Get,
+                        url: endpoints::DOCUMENT_JOB.url.to_owned(),
+                        query,
+                        form: Vec::new(),
+                        referer: None,
+                        cookies: Vec::new(),
+                    };
+                    session.send_once(request).await.map_err(|err: ProtoError| {
+                        proto_error_to_kernel(err, "上报文档任务点", Some(phone), None)
+                    })
+                })
+            },
+        )
+        .await
+    }
+
+    /// 发一次阅读任务点完成上报（单发，不重放）。返回原始响应，状态分类留给 worker。
+    pub async fn reading_job(
+        &self,
+        store: &mut Store,
+        profile_id: i64,
+        request: ReadingJobRequest<'_>,
+    ) -> Result<Response, KernelError> {
+        let clazz_id = request.clazz_id.to_owned();
+        let course_id = request.course_id.to_owned();
+        let knowledge_id = request.knowledge_id.to_owned();
+        let job_id = request.job_id.to_owned();
+        let jtoken = request.jtoken.to_owned();
+        self.with_session(
+            store,
+            profile_id,
+            "上报阅读任务点",
+            move |session, phone| {
+                Box::pin(async move {
+                    let query = vec![
+                        ("jobid".to_string(), job_id),
+                        ("knowledgeid".to_string(), knowledge_id),
+                        ("jtoken".to_string(), jtoken),
+                        ("courseid".to_string(), course_id),
+                        ("clazzid".to_string(), clazz_id),
+                    ];
+                    let request = Request {
+                        method: Method::Get,
+                        url: endpoints::READ_JOB.url.to_owned(),
+                        query,
+                        form: Vec::new(),
+                        referer: None,
+                        cookies: Vec::new(),
+                    };
+                    session.send_once(request).await.map_err(|err: ProtoError| {
+                        proto_error_to_kernel(err, "上报阅读任务点", Some(phone), None)
                     })
                 })
             },

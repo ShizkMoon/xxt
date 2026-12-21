@@ -17,7 +17,7 @@ pub fn parse_materials(html: &str) -> Result<Vec<Material>, ProtoError> {
 }
 
 fn materials_in(doc: &Html) -> Vec<Material> {
-    let mut out = Vec::new();
+    let mut out: Vec<Material> = Vec::new();
     for node in doc.select(&selector("[onclick*=\"toOpen(\"]")) {
         let Some(onclick) = node.value().attr("onclick") else {
             continue;
@@ -32,6 +32,11 @@ fn materials_in(doc: &Html) -> Vec<Material> {
         let Some(data_id) = args[2].trim().parse::<i64>().ok() else {
             continue;
         };
+        // 真实页面每个资料同时挂在 `li.dataBody_file` 与内层 `dt` 上，两处 onclick
+        // 都带同一 dataId；按 dataId 去重（首次出现即列表顺序）。
+        if out.iter().any(|item| item.data_id == data_id) {
+            continue;
+        }
         out.push(Material {
             kind: args[1].trim().to_owned(),
             name: percent_decode(args[0].trim()),

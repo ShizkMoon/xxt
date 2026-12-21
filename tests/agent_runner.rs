@@ -16,14 +16,15 @@ use xxt::agent::{
     AgentDriver, AgentError, AgentOptions, AgentOutcome, AgentPass, AgentPort, AgentRunner,
     CommandPort, CommandPortAgent, PortError, RemoteHttpPort, AGENT_PASS_VERSION,
 };
+use xxt::kernel::config::{AudioMode, Config, TranscribeConfig, TranscribeProvider};
 use xxt::kernel::temp::TempRoot;
 use xxt_core::contract::v2::{
     answer_schema, AgentClaim, AgentClaimVersion, Answer, AnswerResponse, AnswerSet,
     AnswerSetVersion, AssetManifest, AssetManifestVersion, AssetRole, AssetStats, AssetStatus,
     BlankAnswer, BlankSlot, CheckpointSummary, ChoiceAnswer, Claim, ContentFormat, FillBlankAnswer,
     JobStatus, JobStatusVersion, ManifestAsset, ManifestSource, PauseKind, PendingQuiz, Question,
-    QuestionOption, QuestionResponse, QuestionSet, QuestionSetVersion, RunKind, RunState,
-    StudyPending, StudyPendingVersion, TextAnswer, TextMode,
+    QuestionAsset, QuestionOption, QuestionResponse, QuestionSet, QuestionSetVersion, RunKind,
+    RunState, StudyPending, StudyPendingVersion, TextAnswer, TextMode,
 };
 
 type PortFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -66,6 +67,7 @@ impl Drop for TestDir {
 const HELPER_SRC: &str = r#"
 use std::env;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -84,9 +86,47 @@ fn main() {
             let source = fs::read(&arg).expect("read source answers");
             fs::create_dir_all(workspace.join("out")).unwrap();
             fs::write(workspace.join("out/answers.json"), source).unwrap();
+            if !arg3.is_empty() {
+                let prompt = fs::read_to_string(workspace.join("prompt.md")).unwrap_or_default();
+                fs::write(&arg3, prompt).unwrap();
+            }
             if !arg2.is_empty() {
                 dump_state(&workspace, &PathBuf::from(&arg2));
             }
+        }
+        "transcribe" => {
+            let audio = fs::read(&workspace).expect("read audio");
+            if !arg.is_empty() {
+                let out = format!(
+                    "CWD {}\nARGV {}\nAUDIO {}\n",
+                    env::current_dir().unwrap().display(),
+                    env::args().collect::<Vec<_>>().join("|"),
+                    workspace.display()
+                );
+                let mut file = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&arg)
+                    .unwrap();
+                file.write_all(out.as_bytes()).unwrap();
+            }
+            print!("{}", String::from_utf8_lossy(&audio));
+        }
+        "transcribe-trim" => {
+            print!("  trimmed transcript  \n\n");
+        }
+        "transcribe-empty" => {
+            print!("  \n\t\n");
+        }
+        "transcribe-fail" => {
+            eprintln!("transcription failed with SECRET-STDERR");
+            std::process::exit(3);
+        }
+        "transcribe-sleep" => {
+            thread::sleep(Duration::from_secs(60));
+        }
+        "transcribe-oversize" => {
+            print!("{}", "A".repeat(4096));
         }
         "hold" => {
             let source = fs::read(&arg).expect("read source answers");
@@ -2380,4 +2420,909 @@ async fn env_whitelist_repeated_runs_clean_workspace_immediately() {
         assert!(dump.contains("ENV AGENT_TEST_REPEAT=repeat-value"));
         assert!(!dump.contains(&token));
     }
+}
+
+fn audio_question_set() -> QuestionSet {
+    let mut set = question_set();
+    set.questions[0].assets = vec![QuestionAsset {
+        id: "a1".to_string(),
+        role: AssetRole::Audio,
+        qid: "q-choice".to_string(),
+        child_id: None,
+        option_key: None,
+    }];
+    set
+}
+
+fn audio_asset(
+    id: &str,
+    qid: Option<&str>,
+    bytes: &[u8],
+    mime: &str,
+    filename: &str,
+    path: Option<String>,
+) -> ManifestAsset {
+    ManifestAsset {
+        id: id.to_string(),
+        qid: qid.map(str::to_string),
+        child_id: None,
+        material_id: None,
+        role: AssetRole::Audio,
+        option_key: None,
+        source: ManifestSource::DirectUrl,
+        status: AssetStatus::Materialized,
+        filename: Some(filename.to_string()),
+        mime: Some(mime.to_string()),
+        bytes: Some(bytes.len() as u64),
+        sha256: Some(sha256_hex(bytes)),
+        path,
+        error: None,
+    }
+}
+
+fn manifest_of(assets: Vec<ManifestAsset>) -> AssetManifest {
+    let bytes = assets.iter().filter_map(|asset| asset.bytes).sum();
+    AssetManifest {
+        schema_version: AssetManifestVersion,
+        stats: AssetStats {
+            requested: assets.len() as u32,
+            materialized: assets.len() as u32,
+            failed: 0,
+            bytes,
+        },
+        assets,
+    }
+}
+
+/// 在 TempRoot/assets/<profile> 写一份本机资产文件，绕开单 blob 的假端口限制。
+fn local_audio_asset(
+    profile_id: i64,
+    id: &str,
+    qid: Option<&str>,
+    bytes: &[u8],
+    filename: &str,
+) -> ManifestAsset {
+    let sha = sha256_hex(bytes);
+    let path = TempRoot::new()
+        .asset_path(Some(profile_id), &sha, "mp3")
+        .unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, bytes).unwrap();
+    audio_asset(
+        id,
+        qid,
+        bytes,
+        "audio/mpeg",
+        filename,
+        Some(path.to_string_lossy().to_string()),
+    )
+}
+
+fn command_transcribe_config(helper: &Path, dump: &Path) -> TranscribeConfig {
+    TranscribeConfig {
+        provider: TranscribeProvider::Command,
+        url: String::new(),
+        model: String::new(),
+        language: None,
+        timeout_ms: 5_000,
+        max_output_bytes: 1024,
+        api_key_env: None,
+        api_key_file: None,
+        argv: vec![
+            helper.to_string_lossy().to_string(),
+            "transcribe".to_string(),
+            "{audio}".to_string(),
+            dump.to_string_lossy().to_string(),
+            "{workspace}".to_string(),
+        ],
+    }
+}
+
+fn http_transcribe_config(
+    url: &str,
+    key_file: Option<&Path>,
+    timeout_ms: u64,
+    max_output_bytes: u64,
+) -> TranscribeConfig {
+    TranscribeConfig {
+        provider: TranscribeProvider::Http,
+        url: url.to_string(),
+        model: "whisper-test".to_string(),
+        language: Some("zh".to_string()),
+        timeout_ms,
+        max_output_bytes,
+        api_key_env: None,
+        api_key_file: key_file.map(Path::to_path_buf),
+        argv: vec![],
+    }
+}
+
+fn solve_driver_argv(
+    helper: &Path,
+    answers_path: &Path,
+    dump_path: &Path,
+    prompt_copy: Option<&Path>,
+) -> Vec<String> {
+    let mut argv = vec![
+        helper.to_string_lossy().to_string(),
+        "solve".to_string(),
+        "{workspace}".to_string(),
+        answers_path.to_string_lossy().to_string(),
+        dump_path.to_string_lossy().to_string(),
+    ];
+    if let Some(path) = prompt_copy {
+        argv.push(path.to_string_lossy().to_string());
+    }
+    argv
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn http_text_response(status: &str, body: &[u8]) -> Vec<u8> {
+    let mut response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(body);
+    response
+}
+
+/// 接受一个 HTTP 请求并完整读出头与 Content-Length 指定的 body，再写回响应。
+async fn serve_http_capture(response: Vec<u8>) -> (String, tokio::task::JoinHandle<Vec<u8>>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut header_end: Option<usize> = None;
+        let mut content_length = 0usize;
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = find_bytes(&request, b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let head = String::from_utf8_lossy(&request[..pos]).to_ascii_lowercase();
+                    for line in head.lines() {
+                        if let Some(rest) = line.strip_prefix("content-length:") {
+                            content_length = rest.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+            if let Some(start) = header_end {
+                if request.len() >= start + content_length {
+                    break;
+                }
+            }
+            if request.len() > 4 * 1024 * 1024 {
+                break;
+            }
+        }
+        let _ = socket.write_all(&response).await;
+        let _ = socket.shutdown().await;
+        request
+    });
+    (format!("http://{addr}/v1/audio/transcriptions"), handle)
+}
+
+async fn serve_http_delayed(
+    delay: Duration,
+    response: Vec<u8>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::AsyncWriteExt as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(delay).await;
+        let _ = socket.write_all(&response).await;
+        let _ = socket.shutdown().await;
+    });
+    (format!("http://{addr}/v1/audio/transcriptions"), handle)
+}
+
+#[tokio::test]
+async fn audio_provider_none_fails_closed_before_driver_and_releases_claim() {
+    let dir = TestDir::new("audio-none");
+    let helper = helper_exe(&dir);
+    let run_id = test_run_id("run-audio-none");
+    let token = "claim-token-audio-none";
+    let profile_id = test_profile(9500);
+    let answers_path = write_dump_source(&dir);
+    let dump_path = dir.path().join("driver-dump.txt");
+    let audio_bytes = b"ID3-NONE-AUDIO";
+    let set = audio_question_set();
+    let claim = make_claim(run_id, token, &set, 1_000, 1_600);
+    let manifest = manifest_of(vec![local_audio_asset(
+        profile_id,
+        "a1",
+        Some("q-choice"),
+        audio_bytes,
+        "secret-original-name.mp3",
+    )]);
+    let state = make_state(pending_with(run_id, &set, true), Some(claim), manifest);
+    let options = command_options(
+        profile_id,
+        solve_driver_argv(&helper, &answers_path, &dump_path, None),
+    );
+
+    let pass = run_once(Arc::clone(&state), options)
+        .await
+        .unwrap()
+        .expect("claimed one task");
+    assert_eq!(pass.outcome, AgentOutcome::Failed);
+    assert_eq!(pass.error_code.as_deref(), Some("TranscriptionUnavailable"));
+    assert!(
+        !dump_path.exists(),
+        "provider = none 时音频题不得调用 driver"
+    );
+    let st = state.lock().unwrap();
+    assert!(st.submitted.is_none(), "未转写不得提交答案");
+    assert_eq!(st.released, vec![(run_id.to_string(), token.to_string())]);
+    let names: Vec<&str> = st.calls.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["study.pending", "study.claim", "study.files", "study.claim"]
+    );
+    drop(st);
+    assert_cleaned(profile_id, run_id);
+}
+
+#[tokio::test]
+async fn audio_selection_skips_unrelated_audio_and_normalizes_flow_without_audio() {
+    let dir = TestDir::new("audio-filter");
+    let helper = helper_exe(&dir);
+    let answers_path = write_dump_source(&dir);
+    let set = question_set();
+
+    // 1) 题集没有任何音频引用：清单里的无关音频不触发转写，行为与无音频完全一致。
+    let run_id = test_run_id("run-audio-unrelated");
+    let token = "claim-token-audio-unrelated";
+    let profile_id = test_profile(9510);
+    let dump_path = dir.path().join("unrelated-dump.txt");
+    let prompt_copy = dir.path().join("unrelated-prompt.md");
+    let claim = make_claim(run_id, token, &set, 1_000, 1_600);
+    let manifest = manifest_of(vec![local_audio_asset(
+        profile_id,
+        "other-audio",
+        Some("other-qid"),
+        b"OTHER-AUDIO",
+        "other.mp3",
+    )]);
+    let state = make_state(pending_with(run_id, &set, true), Some(claim), manifest);
+    let options = command_options(
+        profile_id,
+        solve_driver_argv(&helper, &answers_path, &dump_path, Some(&prompt_copy)),
+    );
+    let pass = run_once(Arc::clone(&state), options)
+        .await
+        .unwrap()
+        .expect("claimed one task");
+    assert_eq!(pass.outcome, AgentOutcome::Submitted, "pass: {pass:?}");
+    let dump = fs::read_to_string(&dump_path).unwrap();
+    assert!(!dump.contains("transcripts/"), "无关音频不得产生转写");
+    assert!(dump.contains("FILE prompt.md"));
+    assert!(!dump.contains("\"transcript\""));
+    assert_cleaned(profile_id, run_id);
+
+    // 2) 当前题含音频：只转写关联项（qid 命中或 id 命中题集资产引用）。
+    let run_id = test_run_id("run-audio-selected");
+    let token = "claim-token-audio-selected";
+    let profile_id = test_profile(9511);
+    let dump_path = dir.path().join("selected-dump.txt");
+    let prompt_copy = dir.path().join("selected-prompt.md");
+    let transcribe_dump = dir.path().join("transcribe-selected-dump.txt");
+    let audio_bytes = b"ID3-RELEVANT-AUDIO";
+    let relevant = audio_asset(
+        "a1",
+        None,
+        audio_bytes,
+        "audio/mpeg",
+        "relevant.mp3",
+        Some(
+            local_audio_asset(profile_id, "unused", None, audio_bytes, "relevant.mp3")
+                .path
+                .unwrap(),
+        ),
+    );
+    let unrelated = local_audio_asset(
+        profile_id,
+        "other-audio",
+        Some("other-qid"),
+        b"ID3-UNRELATED-AUDIO",
+        "unrelated.mp3",
+    );
+    let set = audio_question_set();
+    let claim = make_claim(run_id, token, &set, 1_000, 1_600);
+    let state = make_state(
+        pending_with(run_id, &set, true),
+        Some(claim),
+        manifest_of(vec![unrelated, relevant]),
+    );
+    let mut options = command_options(
+        profile_id,
+        solve_driver_argv(&helper, &answers_path, &dump_path, Some(&prompt_copy)),
+    );
+    options.transcribe = command_transcribe_config(&helper, &transcribe_dump);
+    let pass = run_once(Arc::clone(&state), options)
+        .await
+        .unwrap()
+        .expect("claimed one task");
+    assert_eq!(pass.outcome, AgentOutcome::Submitted, "pass: {pass:?}");
+    let captured = fs::read_to_string(&transcribe_dump).unwrap();
+    let audio_lines: Vec<&str> = captured
+        .lines()
+        .filter(|line| line.starts_with("AUDIO "))
+        .collect();
+    assert_eq!(
+        audio_lines.len(),
+        1,
+        "只应转写当前题相关的一条音频：{captured}"
+    );
+    assert!(
+        audio_lines[0].contains(&sha256_hex(audio_bytes)),
+        "应转写关联资产：{captured}"
+    );
+    assert!(!captured.contains(&sha256_hex(b"ID3-UNRELATED-AUDIO")));
+    assert_cleaned(profile_id, run_id);
+}
+
+#[tokio::test]
+async fn command_transcription_writes_private_transcript_updates_task_and_prompt() {
+    let dir = TestDir::new("audio-command-ok");
+    let helper = helper_exe(&dir);
+    let run_id = test_run_id("run-audio-command-ok");
+    let token = "claim-token-audio-command-ok";
+    let profile_id = test_profile(9520);
+    let answers_path = write_dump_source(&dir);
+    let dump_path = dir.path().join("driver-dump.txt");
+    let prompt_copy = dir.path().join("prompt-copy.md");
+    let transcribe_dump = dir.path().join("transcribe-dump.txt");
+    let audio_bytes = b"ID3-COMMAND-AUDIO-TEXT";
+    let sha = sha256_hex(audio_bytes);
+    let set = audio_question_set();
+    let claim = make_claim(run_id, token, &set, 1_000, 1_600);
+    let manifest = manifest_of(vec![local_audio_asset(
+        profile_id,
+        "a1",
+        Some("q-choice"),
+        audio_bytes,
+        "secret-original-name.mp3",
+    )]);
+    let state = make_state(pending_with(run_id, &set, true), Some(claim), manifest);
+    let mut options = command_options(
+        profile_id,
+        solve_driver_argv(&helper, &answers_path, &dump_path, Some(&prompt_copy)),
+    );
+    options.transcribe = command_transcribe_config(&helper, &transcribe_dump);
+
+    let pass = run_once(Arc::clone(&state), options)
+        .await
+        .unwrap()
+        .expect("claimed one task");
+    assert_eq!(pass.outcome, AgentOutcome::Submitted, "pass: {pass:?}");
+
+    let dump = fs::read_to_string(&dump_path).unwrap();
+    let relative = format!("transcripts/{sha}.txt");
+    assert!(dump.contains("FILE task.json"));
+    assert!(dump.contains(&format!("\"transcript\": \"{relative}\"")));
+    assert!(
+        dump.contains(&format!("FILE {relative}\nID3-COMMAND-AUDIO-TEXT\n")),
+        "转写文本应只写入工作区 transcripts/<sha>.txt：{dump}"
+    );
+    #[cfg(unix)]
+    assert!(
+        dump.contains(&format!("MODE 600 {relative}\n")),
+        "转写文件权限应为 0600：{dump}"
+    );
+    assert!(!dump.contains("secret-original-name.mp3"));
+    assert!(!dump.contains("claim-token-audio-command-ok"));
+
+    let prompt = fs::read_to_string(&prompt_copy).unwrap();
+    assert!(prompt.contains("## 听力音频"), "prompt 应说明转写文本");
+    assert!(prompt.contains(&relative));
+    assert!(prompt.contains("asset-1"));
+    assert!(
+        !prompt.contains(&TempRoot::new().root().to_string_lossy().to_string()),
+        "prompt 不得含工作区绝对路径：{prompt}"
+    );
+
+    let captured = fs::read_to_string(&transcribe_dump).unwrap();
+    assert!(!captured.contains("{audio}"));
+    assert!(!captured.contains("{workspace}"));
+    let workspace_line = captured
+        .lines()
+        .find_map(|line| line.strip_prefix("CWD "))
+        .expect("转写命令 dump 应包含 CWD");
+    assert!(
+        captured.contains(&format!("|{workspace_line}")),
+        "{{workspace}} 应展开为工作区路径：{captured}"
+    );
+    let audio_line = captured
+        .lines()
+        .find_map(|line| line.strip_prefix("AUDIO "))
+        .expect("转写命令 dump 应包含 AUDIO");
+    assert!(
+        audio_line.starts_with(workspace_line),
+        "{{audio}} 应指向工作区内资产：{captured}"
+    );
+    assert!(
+        audio_line
+            .replace('\\', "/")
+            .ends_with(&format!("/assets/{sha}.mp3")),
+        "{{audio}} 应指向转写目标资产：{captured}"
+    );
+
+    let st = state.lock().unwrap();
+    assert!(st.submitted.is_some());
+    let names: Vec<&str> = st.calls.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "study.pending",
+            "study.claim",
+            "study.files",
+            "study.answer"
+        ]
+    );
+    assert!(st.released.is_empty());
+    drop(st);
+    assert_cleaned(profile_id, run_id);
+}
+
+#[tokio::test]
+async fn command_transcription_trims_output_and_rejects_empty_nonzero_oversize() {
+    let dir = TestDir::new("audio-command-errors");
+    let helper = helper_exe(&dir);
+    let answers_path = write_dump_source(&dir);
+    let audio_bytes = b"ID3-ERR-AUDIO";
+    let sha = sha256_hex(audio_bytes);
+
+    // 1) 成功路径裁剪首尾空白。
+    {
+        let run_id = test_run_id("run-audio-trim");
+        let token = "claim-token-audio-trim";
+        let profile_id = test_profile(9530);
+        let dump_path = dir.path().join("trim-driver-dump.txt");
+        let set = audio_question_set();
+        let claim = make_claim(run_id, token, &set, 1_000, 1_600);
+        let manifest = manifest_of(vec![local_audio_asset(
+            profile_id,
+            "a1",
+            Some("q-choice"),
+            audio_bytes,
+            "sample.mp3",
+        )]);
+        let state = make_state(pending_with(run_id, &set, true), Some(claim), manifest);
+        let mut options = command_options(
+            profile_id,
+            solve_driver_argv(&helper, &answers_path, &dump_path, None),
+        );
+        options.transcribe.provider = TranscribeProvider::Command;
+        options.transcribe.argv = vec![
+            helper.to_string_lossy().to_string(),
+            "transcribe-trim".to_string(),
+            "{audio}".to_string(),
+        ];
+        let pass = run_once(Arc::clone(&state), options)
+            .await
+            .unwrap()
+            .expect("claimed one task");
+        assert_eq!(pass.outcome, AgentOutcome::Submitted, "pass: {pass:?}");
+        let dump = fs::read_to_string(&dump_path).unwrap();
+        assert!(
+            dump.contains(&format!("FILE transcripts/{sha}.txt\ntrimmed transcript\n")),
+            "转写输出应裁剪首尾空白：{dump}"
+        );
+        assert_cleaned(profile_id, run_id);
+    }
+
+    // 2) 空输出 / 非零退出 / 超限：调用 driver 前失败、释放 claim、清理工作区。
+    let cases: Vec<(&str, &str, u64)> = vec![
+        ("empty", "transcribe-empty", 1024),
+        ("nonzero", "transcribe-fail", 1024),
+        ("oversize", "transcribe-oversize", 64),
+    ];
+    for (offset, (tag, mode, max_output_bytes)) in cases.into_iter().enumerate() {
+        let run_id = test_run_id(&format!("run-audio-cmd-{tag}"));
+        let token = format!("claim-token-audio-cmd-{tag}");
+        let profile_id = test_profile(9531 + offset as i64);
+        let dump_path = dir.path().join(format!("{tag}-driver-dump.txt"));
+        let set = audio_question_set();
+        let claim = make_claim(run_id, &token, &set, 1_000, 1_600);
+        let manifest = manifest_of(vec![local_audio_asset(
+            profile_id,
+            "a1",
+            Some("q-choice"),
+            audio_bytes,
+            "sample.mp3",
+        )]);
+        let state = make_state(pending_with(run_id, &set, true), Some(claim), manifest);
+        let mut options = command_options(
+            profile_id,
+            solve_driver_argv(&helper, &answers_path, &dump_path, None),
+        );
+        options.transcribe.provider = TranscribeProvider::Command;
+        options.transcribe.max_output_bytes = max_output_bytes;
+        options.transcribe.timeout_ms = 10_000;
+        options.transcribe.argv = vec![
+            helper.to_string_lossy().to_string(),
+            mode.to_string(),
+            "{audio}".to_string(),
+        ];
+        let pass = run_once(Arc::clone(&state), options)
+            .await
+            .unwrap()
+            .expect("claimed one task");
+        assert_eq!(pass.outcome, AgentOutcome::Failed, "case {tag}");
+        assert_eq!(
+            pass.error_code.as_deref(),
+            Some("TranscriptionFailed"),
+            "case {tag}"
+        );
+        assert!(!dump_path.exists(), "case {tag}: driver 不得被调用");
+        let st = state.lock().unwrap();
+        assert!(st.submitted.is_none(), "case {tag}");
+        assert_eq!(
+            st.released,
+            vec![(run_id.to_string(), token.clone())],
+            "case {tag}"
+        );
+        assert!(
+            !st.calls.iter().any(|(name, _)| name == "study.answer"),
+            "case {tag}"
+        );
+        drop(st);
+        assert_cleaned(profile_id, run_id);
+    }
+}
+
+#[tokio::test]
+async fn transcription_timeout_is_killed_and_truncated_by_claim_deadline() {
+    let dir = TestDir::new("audio-command-timeout");
+    let helper = helper_exe(&dir);
+    let answers_path = write_dump_source(&dir);
+    let audio_bytes = b"ID3-TIMEOUT-AUDIO";
+    let cases: Vec<(&str, u32, i64, i64, u64)> = vec![
+        // 配置的 timeout_ms 生效（5 分钟租约，100 ms 超时）。
+        ("configured", 600, 1_000, 1_600, 100),
+        // 配置 60 s 超时，但 31 s 租约只剩 1 s 执行窗口：必须被 deadline 截断。
+        ("deadline", 31, 1_000, 1_031, 60_000),
+    ];
+    for (offset, (tag, lease, server_time, lease_until, timeout_ms)) in
+        cases.into_iter().enumerate()
+    {
+        let run_id = test_run_id(&format!("run-audio-timeout-{tag}"));
+        let token = format!("claim-token-audio-timeout-{tag}");
+        let profile_id = test_profile(9540 + offset as i64);
+        let dump_path = dir.path().join(format!("{tag}-driver-dump.txt"));
+        let set = audio_question_set();
+        let mut claim = make_claim(run_id, &token, &set, server_time, lease_until);
+        claim.lease = lease;
+        let manifest = manifest_of(vec![local_audio_asset(
+            profile_id,
+            "a1",
+            Some("q-choice"),
+            audio_bytes,
+            "sample.mp3",
+        )]);
+        let state = make_state(pending_with(run_id, &set, true), Some(claim), manifest);
+        let mut options = command_options(
+            profile_id,
+            solve_driver_argv(&helper, &answers_path, &dump_path, None),
+        );
+        options.transcribe.provider = TranscribeProvider::Command;
+        options.transcribe.timeout_ms = timeout_ms;
+        options.transcribe.argv = vec![
+            helper.to_string_lossy().to_string(),
+            "transcribe-sleep".to_string(),
+            "{audio}".to_string(),
+        ];
+        let started = Instant::now();
+        let pass = run_once(Arc::clone(&state), options)
+            .await
+            .unwrap()
+            .expect("claimed one task");
+        let elapsed = started.elapsed();
+        assert_eq!(pass.outcome, AgentOutcome::Failed, "case {tag}");
+        assert_eq!(
+            pass.error_code.as_deref(),
+            Some("TranscriptionFailed"),
+            "case {tag}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "case {tag}: 转写超时应迅速失败，实际 {elapsed:?}"
+        );
+        if tag == "deadline" {
+            assert!(
+                elapsed >= Duration::from_millis(500),
+                "case {tag}: 应等待到接近 1 s 的租约窗口，实际 {elapsed:?}"
+            );
+        }
+        assert!(!dump_path.exists(), "case {tag}: driver 不得被调用");
+        let st = state.lock().unwrap();
+        assert!(st.submitted.is_none(), "case {tag}");
+        assert_eq!(
+            st.released,
+            vec![(run_id.to_string(), token.clone())],
+            "case {tag}"
+        );
+        drop(st);
+        assert_cleaned(profile_id, run_id);
+    }
+}
+
+#[tokio::test]
+async fn http_transcription_sends_multipart_auth_and_writes_transcript() {
+    let dir = TestDir::new("audio-http-ok");
+    let helper = helper_exe(&dir);
+    let run_id = test_run_id("run-audio-http-ok");
+    let token = "claim-token-audio-http-ok";
+    let profile_id = test_profile(9550);
+    let answers_path = write_dump_source(&dir);
+    let dump_path = dir.path().join("driver-dump.txt");
+    let prompt_copy = dir.path().join("prompt-copy.md");
+    let key_file = dir.path().join("asr.key");
+    let secret = "asr-secret-value-42";
+    fs::write(&key_file, format!("{secret}\n")).unwrap();
+    let audio_bytes = b"ID3-HTTP-AUDIO-BYTES";
+    let sha = sha256_hex(audio_bytes);
+    let (url, handle) =
+        serve_http_capture(http_text_response("200 OK", b"  HTTP-TRANSCRIPT-TEXT  \n")).await;
+    let set = audio_question_set();
+    let claim = make_claim(run_id, token, &set, 1_000, 1_600);
+    let manifest = manifest_of(vec![local_audio_asset(
+        profile_id,
+        "a1",
+        Some("q-choice"),
+        audio_bytes,
+        "secret-original-name.mp3",
+    )]);
+    let state = make_state(pending_with(run_id, &set, true), Some(claim), manifest);
+    let mut options = command_options(
+        profile_id,
+        solve_driver_argv(&helper, &answers_path, &dump_path, Some(&prompt_copy)),
+    );
+    options.transcribe = http_transcribe_config(&url, Some(&key_file), 5_000, 1024);
+
+    let pass = run_once(Arc::clone(&state), options)
+        .await
+        .unwrap()
+        .expect("claimed one task");
+    assert_eq!(pass.outcome, AgentOutcome::Submitted, "pass: {pass:?}");
+    let captured = handle.await.unwrap();
+    let raw = String::from_utf8_lossy(&captured).to_string();
+    let lower = raw.to_ascii_lowercase();
+    assert!(
+        lower.contains(&format!("authorization: bearer {secret}")),
+        "应发送 Authorization Bearer：{raw}"
+    );
+    assert!(
+        lower.contains("content-type: multipart/form-data; boundary="),
+        "应为 multipart/form-data：{raw}"
+    );
+    assert!(raw.contains("name=\"model\""), "{raw}");
+    assert!(raw.contains("whisper-test"), "{raw}");
+    assert!(raw.contains("name=\"response_format\""), "{raw}");
+    assert!(
+        raw.contains("\r\n\r\ntext\r\n"),
+        "response_format 应为 text：{raw}"
+    );
+    assert!(raw.contains("name=\"language\""), "{raw}");
+    assert!(raw.contains("\r\n\r\nzh\r\n"), "应透传 language：{raw}");
+    assert!(
+        raw.contains("name=\"file\"; filename=\"audio.mp3\""),
+        "上传安全文件名：{raw}"
+    );
+    assert!(raw.contains("Content-Type: audio/mpeg"), "{raw}");
+    assert!(raw.contains("ID3-HTTP-AUDIO-BYTES"), "{raw}");
+    assert!(!raw.contains("secret-original-name.mp3"));
+
+    let dump = fs::read_to_string(&dump_path).unwrap();
+    let relative = format!("transcripts/{sha}.txt");
+    assert!(
+        dump.contains(&format!("FILE {relative}\nHTTP-TRANSCRIPT-TEXT\n")),
+        "响应文本应裁剪后写入转写文件：{dump}"
+    );
+    assert!(!dump.contains(secret));
+    assert!(!dump.contains("secret-original-name.mp3"));
+    let prompt = fs::read_to_string(&prompt_copy).unwrap();
+    assert!(prompt.contains(&relative));
+    assert!(!prompt.contains(secret));
+    assert_cleaned(profile_id, run_id);
+}
+
+#[tokio::test]
+async fn http_transcription_failures_release_claim_and_do_not_call_driver() {
+    let dir = TestDir::new("audio-http-errors");
+    let helper = helper_exe(&dir);
+    let answers_path = write_dump_source(&dir);
+    let audio_bytes = b"ID3-HTTP-ERR-AUDIO";
+    type Case = (&'static str, Vec<u8>, Duration, u64, Option<&'static str>);
+    let cases: Vec<Case> = vec![
+        (
+            "non-2xx",
+            http_text_response("500 Internal Server Error", b"SECRET-BODY-LEAK"),
+            Duration::ZERO,
+            1024,
+            None,
+        ),
+        (
+            "empty",
+            http_text_response("200 OK", b"  \n"),
+            Duration::ZERO,
+            1024,
+            None,
+        ),
+        (
+            "oversize",
+            http_text_response("200 OK", &[b'B'; 128]),
+            Duration::ZERO,
+            32,
+            None,
+        ),
+        (
+            "timeout",
+            http_text_response("200 OK", b"late"),
+            Duration::from_secs(2),
+            1024,
+            None,
+        ),
+        (
+            "missing-key",
+            http_text_response("200 OK", b"unused"),
+            Duration::ZERO,
+            1024,
+            Some("missing-key"),
+        ),
+    ];
+    for (offset, (tag, response, delay, max_output_bytes, missing_key)) in
+        cases.into_iter().enumerate()
+    {
+        let run_id = test_run_id(&format!("run-audio-http-{tag}"));
+        let token = format!("claim-token-audio-http-{tag}");
+        let profile_id = test_profile(9560 + offset as i64);
+        let dump_path = dir.path().join(format!("{tag}-driver-dump.txt"));
+        let key_file = if missing_key.is_some() {
+            dir.path().join("does-not-exist-asr.key")
+        } else {
+            let path = dir.path().join(format!("{tag}.key"));
+            fs::write(&path, "http-error-secret\n").unwrap();
+            path
+        };
+        let (url, handle): (String, Option<tokio::task::JoinHandle<()>>) = if missing_key.is_some()
+        {
+            // 缺少密钥时在发请求前失败，不需要启动 mock 服务。
+            (
+                "http://127.0.0.1:1/v1/audio/transcriptions".to_string(),
+                None,
+            )
+        } else if delay.is_zero() {
+            // 非延迟场景使用 capture 服务以完整消费请求体，随后丢弃捕获结果。
+            let (url, capture) = serve_http_capture(response).await;
+            let handle = tokio::spawn(async move {
+                let _ = capture.await;
+            });
+            (url, Some(handle))
+        } else {
+            let (url, handle) = serve_http_delayed(delay, response).await;
+            (url, Some(handle))
+        };
+        let set = audio_question_set();
+        let claim = make_claim(run_id, &token, &set, 1_000, 1_600);
+        let manifest = manifest_of(vec![local_audio_asset(
+            profile_id,
+            "a1",
+            Some("q-choice"),
+            audio_bytes,
+            "sample.mp3",
+        )]);
+        let state = make_state(pending_with(run_id, &set, true), Some(claim), manifest);
+        let mut options = command_options(
+            profile_id,
+            solve_driver_argv(&helper, &answers_path, &dump_path, None),
+        );
+        options.transcribe = http_transcribe_config(
+            &url,
+            Some(&key_file),
+            if tag == "timeout" { 100 } else { 5_000 },
+            max_output_bytes,
+        );
+        let pass = run_once(Arc::clone(&state), options)
+            .await
+            .unwrap()
+            .expect("claimed one task");
+        assert_eq!(pass.outcome, AgentOutcome::Failed, "case {tag}");
+        assert_eq!(
+            pass.error_code.as_deref(),
+            Some("TranscriptionFailed"),
+            "case {tag}"
+        );
+        assert!(!dump_path.exists(), "case {tag}: driver 不得被调用");
+        let line = pass.to_ndjson_line();
+        assert!(!line.contains("SECRET-BODY-LEAK"), "case {tag}");
+        assert!(!line.contains("http-error-secret"), "case {tag}");
+        {
+            let st = state.lock().unwrap();
+            assert!(st.submitted.is_none(), "case {tag}");
+            assert_eq!(
+                st.released,
+                vec![(run_id.to_string(), token.clone())],
+                "case {tag}"
+            );
+        }
+        if let Some(handle) = handle {
+            if tag == "timeout" {
+                handle.abort();
+            } else {
+                let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            }
+        }
+        assert_cleaned(profile_id, run_id);
+    }
+}
+
+#[tokio::test]
+async fn native_audio_and_listening_auto_preflight_fail_closed() {
+    // 1) 当前 Pi/codex/command 都没有原生音频通道：native 在认领前拒绝。
+    for (offset, driver) in [AgentDriver::Pi, AgentDriver::Codex, AgentDriver::Command]
+        .into_iter()
+        .enumerate()
+    {
+        let profile_id = test_profile(9570 + offset as i64);
+        let state = make_state(empty_pending(), None, empty_manifest());
+        let mut options = AgentOptions::new(driver, format!("native-{profile_id}"), profile_id);
+        options.once = true;
+        options.audio_mode = AudioMode::Native;
+        if driver == AgentDriver::Command {
+            options.command_argv = vec![std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .to_string()];
+        }
+        let err = run_once(Arc::clone(&state), options).await.unwrap_err();
+        assert!(
+            matches!(&err, AgentError::Config(message) if message.contains("native")),
+            "driver {driver:?}: {err}"
+        );
+        assert_eq!(err.error_code(), "ConfigInvalid");
+        assert!(state.lock().unwrap().calls.is_empty(), "不得发起认领");
+    }
+
+    // 2) listening_auto=true 且 provider=none：启动校验失败提示配置转写。
+    let enabled = Config::from_toml("[study]\nlistening_auto = true\n").unwrap();
+    let err = AgentOptions::from_agent_config(&enabled, 1, true)
+        .validate()
+        .unwrap_err();
+    assert!(
+        matches!(&err, AgentError::Config(message) if message.contains("listening_auto") && message.contains("transcribe")),
+        "{err}"
+    );
+
+    // 3) listening_auto=false 时 provider=none 不阻塞启动。
+    let disabled = Config::from_toml("[study]\nlistening_auto = false\n").unwrap();
+    AgentOptions::from_agent_config(&disabled, 1, true)
+        .validate()
+        .unwrap();
+
+    // 4) 配好转写后 listening_auto=true 可通过启动校验。
+    let configured = Config::from_toml(
+        "[study]\nlistening_auto = true\n[agent.transcribe]\nprovider = \"http\"\nurl = \"https://asr.example/v1/audio/transcriptions\"\nmodel = \"whisper-1\"\n",
+    )
+    .unwrap();
+    AgentOptions::from_agent_config(&configured, 1, true)
+        .validate()
+        .unwrap();
 }

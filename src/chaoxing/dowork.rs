@@ -227,8 +227,17 @@ fn question(
         .next()
         .ok_or_else(|| ProtoError::drift(endpoints::DOWORK.id, format!("题目 {qid} 没有题干")))?;
     // 属性名在 HTML 解析后统一小写，所以查 `typename`。
-    // 隐藏 answer_type 缺失是合法的未知题型：按空码继续，映射层输出 unsupported。
-    let answer_type = answer_types.get(&qid).cloned().unwrap_or_default();
+    // 隐藏 answer_type 缺失时，只有题块里明确带 `div.reading_answer` 子题结构才判为 raw 19；
+    // 其余缺码题仍按空码走 unsupported，不靠题型名猜。
+    let declared = answer_types
+        .get(&qid)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty());
+    let answer_type = match declared {
+        Some(value) => value.to_owned(),
+        None if has_reading_answer_children(node) => "19".to_owned(),
+        None => String::new(),
+    };
     let kind = kind_label(node, &answer_type);
     let composite = answer_type == "19";
     let owner = Owner {
@@ -238,7 +247,7 @@ fn question(
 
     // 子题先切出来：它们的题干与选项不属于父题，父题的布局不能再收一遍。
     let child_nodes: Vec<ElementRef<'_>> = if composite {
-        node.select(&selector("[itemid]"))
+        node.select(&selector("div.reading_answer, [itemid]"))
             .filter(|child| !inside_child(*child, node))
             .collect()
     } else {
@@ -760,11 +769,20 @@ fn within(
         .any(pred)
 }
 
-/// 元素落在组合题子题块里（某个祖先带 `itemId`）。子题块自身的容器不算「在里面」。
+/// 元素落在组合题子题块里（祖先带 `itemId` 或 `reading_answer` 类）。
+/// 子题块自身的容器不算「在里面」；缺 `itemId` 的 `div.reading_answer` 也不往父题泄漏。
 fn inside_child(element: ElementRef<'_>, question: ElementRef<'_>) -> bool {
-    within(element, question, |ancestor| {
-        ancestor.value().attr("itemid").is_some()
-    })
+    within(element, question, is_child_block)
+}
+
+fn is_child_block(element: ElementRef<'_>) -> bool {
+    has_class(&element, "reading_answer") || element.value().attr("itemid").is_some()
+}
+
+/// 题块里是否存在 `div.reading_answer` 子题容器；用于缺隐藏 answertype 时判定 raw 19。
+fn has_reading_answer_children(node: ElementRef<'_>) -> bool {
+    node.select(&selector("div.reading_answer"))
+        .any(|child| !inside_child(child, node))
 }
 
 fn is_block(name: &str) -> bool {

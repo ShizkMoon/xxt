@@ -24,6 +24,8 @@ pub const AGENT_TASK_VERSION: &str = "xxt.agent-task/v1";
 pub const MAX_ANSWERS_BYTES: u64 = 8 * 1024 * 1024;
 /// 资产放在工作区 `assets/` 下。
 pub const ASSETS_DIR: &str = "assets";
+/// 音频转写文本放在工作区 `transcripts/` 下。
+pub const TRANSCRIPTS_DIR: &str = "transcripts";
 /// 单个资产的大小上限（设计 §5.3：单文件 200 MiB）。
 pub const MAX_ASSET_BYTES: u64 = 200 * 1024 * 1024;
 
@@ -57,6 +59,9 @@ pub struct AgentTaskAsset {
     pub mime: Option<String>,
     /// 工作区相对路径 `assets/<sha256>.<ext>`。
     pub path: String,
+    /// 音频转写文本的工作区相对路径 `transcripts/<sha256>.txt`（仅音频转写成功时出现）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
 }
 
 /// 工作区显式/兜底清理的有界重试预算与步进（Windows 共享冲突通常几十毫秒内释放）。
@@ -294,7 +299,36 @@ pub fn write_asset(
         bytes: bytes.len() as u64,
         mime: asset.mime.clone(),
         path: relative,
+        transcript: None,
     })
+}
+
+/// 在 `transcripts/<sha256>.txt` 写入转写文本（0600 / 当前用户 ACL），返回工作区相对路径。
+pub fn write_transcript(workspace: &Path, sha256: &str, text: &str) -> Result<String, AgentError> {
+    if !is_sha256_hex(sha256) {
+        return Err(AgentError::Workspace(
+            "转写文件名 sha256 不是 64 位小写十六进制".to_string(),
+        ));
+    }
+    let dir = workspace.join(TRANSCRIPTS_DIR);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(AgentError::Workspace(
+                "transcripts 不是常规目录".to_string(),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => create_private_dir(&dir)?,
+        Err(err) => {
+            return Err(AgentError::Workspace(format!(
+                "无法读取 transcripts 目录：{err}"
+            )))
+        }
+    }
+    let target = dir.join(format!("{sha256}.txt"));
+    ensure_inside(workspace, &target)?;
+    write_private_file(&target, text.as_bytes())?;
+    Ok(format!("{TRANSCRIPTS_DIR}/{sha256}.txt"))
 }
 
 /// 拒绝 manifest 中失败的资产；应由调用方在复制前列出。
