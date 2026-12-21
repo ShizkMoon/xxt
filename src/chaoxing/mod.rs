@@ -8,7 +8,7 @@ pub mod transport;
 pub use assets::{FetchedMedia, MediaFetchError};
 pub use platform::{
     decode_cookies, encode_cookies, mask_phone, ChallengeVerifier, LoginInput, Platform,
-    PlatformLogin, ProbeOutcome, ProtoChallengeVerifier, VerifyDecision, VerifyRequest,
+    PlatformLogin, ProbeOutcome, ProtoChallengeVerifier, VerifyDecision, VerifyRequest, WorkPage,
     COOKIE_AAD_PREFIX, LOGIN_GATE_PROFILE_ID,
 };
 pub use transport::{

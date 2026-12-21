@@ -10,6 +10,7 @@
 //!   `purpose=login` 明确返回 `Unsupported` 并标记未验证，不伪造 challenge 响应。
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
@@ -22,7 +23,11 @@ use crate::kernel::secrets::Secrets;
 use crate::kernel::store::{NewProfile, Profile, Store};
 use crate::proto::endpoints;
 use crate::proto::error::ProtoError;
-use crate::proto::model::{ChapterTree, Course, HomeworkList, HomeworkMeta, Material, Schedule};
+use crate::proto::model::{
+    ChapterTree, Course, HomeworkList, HomeworkMeta, Material, Schedule, SubmitForm, SubmitOutcome,
+    UploadContext, ValidationStatus, VerifyCodeOutcome,
+};
+use crate::proto::parse::work_form::parse_work_form;
 use crate::proto::session::{CookieJar, LoginState, Session};
 use crate::proto::transport::Method;
 
@@ -72,6 +77,13 @@ pub struct ProbeOutcome {
 struct ProbeSlotOutcome {
     state: LoginState,
     rotated: bool,
+}
+
+/// 作答页：解析后的题目、提交表单与上传凭据来自同一次 GET 的同一段 HTML。
+pub struct WorkPage {
+    pub page: DoworkPage,
+    pub form: SubmitForm,
+    pub upload: UploadContext,
 }
 
 /// 挑战校验请求（由 captcha pack 从 challenge 行组装）。
@@ -1024,6 +1036,90 @@ impl Platform {
         .await
     }
 
+    /// 作业详情页地址 → 作答页、提交表单与上传凭据。
+    ///
+    /// 与 [`Platform::homework_dowork`] 走同一条已取证跳转链；只读页返回 `None`。
+    /// 表单与题目必须来自同一次响应，避免两次读取之间页面版本不一致。
+    pub async fn homework_work_page(
+        &self,
+        store: &mut Store,
+        profile_id: i64,
+        task_url: String,
+    ) -> Result<Option<WorkPage>, KernelError> {
+        if !task_url.starts_with("http") {
+            return Err(proto_error_to_kernel(
+                ProtoError::drift(endpoints::WORK_LIST.id, "作业列表项没有 http 地址"),
+                "读取作业",
+                None,
+                None,
+            ));
+        }
+        self.with_session(store, profile_id, "读取作业", move |session, phone| {
+            Box::pin(async move {
+                let response = session
+                    .call_url(
+                        Method::Get,
+                        task_url.clone(),
+                        Vec::new(),
+                        Some(endpoints::WORK_LIST.url.to_owned()),
+                    )
+                    .await
+                    .map_err(|err| proto_error_to_kernel(err, "读取作业", Some(phone), None))?;
+                let location = response
+                    .location
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned);
+                let body = match location.as_deref() {
+                    Some(location) => {
+                        let target = resolve_location(&task_url, location);
+                        if target.contains("/work/preview") {
+                            return Ok(None);
+                        }
+                        session
+                            .call_url(Method::Get, target, Vec::new(), Some(task_url.clone()))
+                            .await
+                            .map_err(|err| {
+                                proto_error_to_kernel(err, "读取作答页", Some(phone), None)
+                            })?
+                            .body
+                    }
+                    None => {
+                        if response.status >= 400 {
+                            return Err(proto_error_to_kernel(
+                                ProtoError::drift(
+                                    endpoints::HW_RESULT.id,
+                                    format!(
+                                        "task 链接返回 HTTP {}，既没有跳转也没有正文",
+                                        response.status
+                                    ),
+                                ),
+                                "读取作业",
+                                Some(phone),
+                                None,
+                            ));
+                        }
+                        response.body
+                    }
+                };
+                let page = match parse_dowork(&body) {
+                    Ok(page) => page,
+                    Err(err) => {
+                        if location.is_none() && is_read_only_work(&body) {
+                            return Ok(None);
+                        }
+                        return Err(proto_error_to_kernel(err, "解析作答页", Some(phone), None));
+                    }
+                };
+                let (form, upload) = parse_work_form(&body)
+                    .map_err(|err| proto_error_to_kernel(err, "解析提交表单", Some(phone), None))?;
+                Ok(Some(WorkPage { page, form, upload }))
+            })
+        })
+        .await
+    }
+
     /// 作业详情页地址 → 作答页（`None` 表示只读预览/已截止/已批阅）。
     ///
     /// 无状态地重新读取；不把 task URL / 表单内容放进错误或返回值。
@@ -1104,6 +1200,103 @@ impl Platform {
                 Ok(Some(page))
             })
         })
+        .await
+    }
+
+    /// `GET /work/validate`：提交前校验。
+    pub async fn homework_validate(
+        &self,
+        store: &mut Store,
+        profile_id: i64,
+        form: SubmitForm,
+    ) -> Result<ValidationStatus, KernelError> {
+        self.with_session(
+            store,
+            profile_id,
+            "提交前校验",
+            move |session, phone| {
+                Box::pin(async move {
+                    session
+                        .validate(&form)
+                        .await
+                        .map_err(|err| proto_error_to_kernel(err, "提交前校验", Some(phone), None))
+                })
+            },
+        )
+        .await
+    }
+
+    /// `POST addStudentWorkNewWeb`：只发一次，不重试。
+    pub async fn homework_submit(
+        &self,
+        store: &mut Store,
+        profile_id: i64,
+        form: SubmitForm,
+    ) -> Result<SubmitOutcome, KernelError> {
+        self.with_session(store, profile_id, "提交作业", move |session, phone| {
+            Box::pin(async move {
+                session
+                    .submit(&form)
+                    .await
+                    .map_err(|err| proto_error_to_kernel(err, "提交作业", Some(phone), None))
+            })
+        })
+        .await
+    }
+
+    /// `GET /work/verify/code`：校验图形验证码并返回 `enc`。
+    pub async fn homework_verify_code(
+        &self,
+        store: &mut Store,
+        profile_id: i64,
+        form: SubmitForm,
+        answer: String,
+    ) -> Result<VerifyCodeOutcome, KernelError> {
+        self.with_session(
+            store,
+            profile_id,
+            "验证码校验",
+            move |session, phone| {
+                Box::pin(async move {
+                    session
+                        .verify_code(&form, &answer)
+                        .await
+                        .map_err(|err| proto_error_to_kernel(err, "验证码校验", Some(phone), None))
+                })
+            },
+        )
+        .await
+    }
+
+    /// 取图形验证码字节；文件只落在调用方给定的临时路径并立即删除。
+    pub async fn homework_captcha_image(
+        &self,
+        store: &mut Store,
+        profile_id: i64,
+        path: &Path,
+    ) -> Result<Vec<u8>, KernelError> {
+        let path = path.to_path_buf();
+        self.with_session(
+            store,
+            profile_id,
+            "获取验证码",
+            move |session, phone| {
+                Box::pin(async move {
+                    let path_for_fetch = path.clone();
+                    session
+                        .captcha_image(&endpoints::WORK_CAPTCHA, &path_for_fetch)
+                        .await
+                        .map_err(|err| {
+                            proto_error_to_kernel(err, "获取验证码", Some(phone), None)
+                        })?;
+                    let bytes = std::fs::read(&path).map_err(|err| {
+                        KernelError::internal(format!("读取验证码图片失败：{err}"))
+                    })?;
+                    let _ = std::fs::remove_file(&path);
+                    Ok(bytes)
+                })
+            },
+        )
         .await
     }
 }

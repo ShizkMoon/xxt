@@ -16,7 +16,7 @@ mod outbox;
 mod profiles;
 pub(crate) mod runs;
 mod types;
-mod write_intents;
+pub(crate) mod write_intents;
 
 use std::path::Path;
 

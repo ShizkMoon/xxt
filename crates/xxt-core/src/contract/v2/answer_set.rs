@@ -11,6 +11,7 @@ use schemars::generate::SchemaSettings;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 
 use super::question_set::{
     is_enabled_raw_answer_type, response_kind_for_raw_answer_type, unsupported_summary, BlankSlot,
@@ -491,6 +492,33 @@ impl fmt::Display for AnswerError {
 }
 
 impl std::error::Error for AnswerError {}
+
+/// 答案包摘要：按 qid 排序、多选 option_keys 排序后取规范 JSON 的 sha256。
+///
+/// 同一组答案不因文件条目顺序或多选选项顺序不同而改变业务键。
+pub fn answer_set_digest(answer_set: &AnswerSet) -> String {
+    let mut normalized = answer_set.clone();
+    normalized
+        .answers
+        .sort_by(|left, right| left.qid.cmp(&right.qid));
+    for answer in &mut normalized.answers {
+        match &mut answer.response {
+            AnswerResponse::Choice(choice) => choice.option_keys.sort(),
+            AnswerResponse::MultiChoice(choice) => choice.option_keys.sort(),
+            AnswerResponse::FillBlank(blank) => blank.blanks.sort_by_key(|item| item.index),
+            AnswerResponse::Judge(_) | AnswerResponse::Text(_) => {}
+        }
+    }
+    let canonical =
+        super::question_set::canonical_json(&normalized).expect("AnswerSet must serialize to JSON");
+    let digest = Sha256::digest(canonical.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
 
 /// 校验答案包：unsupported 题集优先拦下；随后检查 qid 完整性并逐题强类型校验。
 ///

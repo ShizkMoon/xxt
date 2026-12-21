@@ -17,6 +17,7 @@ pub mod manifest;
 pub mod question_set;
 pub mod result;
 pub mod schema;
+pub mod write;
 
 use std::borrow::Cow;
 use std::fmt;
@@ -30,9 +31,9 @@ pub use account::{
     AccountGateStatus, AccountProbeStatus, AccountProfileStatus, AccountRunStatus, AccountStatus,
 };
 pub use answer_set::{
-    answer_schema, validate_answers, validate_plain_text, Answer, AnswerError, AnswerResponse,
-    AnswerSet, BlankAnswer, ChoiceAnswer, FillBlankAnswer, JudgeAnswer, MultiChoiceAnswer,
-    PlainTextError, TextAnswer, ValidatedAnswer, MAX_ANSWER_TEXT_CHARS,
+    answer_schema, answer_set_digest, validate_answers, validate_plain_text, Answer, AnswerError,
+    AnswerResponse, AnswerSet, BlankAnswer, ChoiceAnswer, FillBlankAnswer, JudgeAnswer,
+    MultiChoiceAnswer, PlainTextError, TextAnswer, ValidatedAnswer, MAX_ANSWER_TEXT_CHARS,
 };
 pub use asset_manifest::{
     AssetManifest, AssetStats, AssetStatus, ManifestAsset, ManifestSource, MaterializeOutput,
@@ -60,6 +61,11 @@ pub use question_set::{
 };
 pub use result::{AccountLoginOutput, CommandResult, ProfileSummary, SessionSummary};
 pub use schema::SchemaDoc;
+pub use write::{
+    WriteIntentStateView, WriteMode, WriteOutput, WritePreview, WriteQuestionSummary,
+    WriteRequestSummary, WriteResult, WriteStatus, WriteTarget, WriteVerification,
+    WriteVerificationState,
+};
 
 /// 只认一个固定字符串的版本字段：反序列化拒收别的版本号，JSON Schema 是 `const`。
 macro_rules! fixed_version {
@@ -149,4 +155,6 @@ fixed_version!(CourseDetailVersion, "xxt.course-detail/v1");
 fixed_version!(MaterialListVersion, "xxt.material-list/v1");
 fixed_version!(HomeworkListVersion, "xxt.homework-list/v1");
 fixed_version!(HomeworkDetailVersion, "xxt.homework-detail/v1");
+fixed_version!(WritePreviewVersion, "xxt.write-preview/v1");
+fixed_version!(WriteResultVersion, "xxt.write-result/v1");
 fixed_version!(AssetManifestVersion, "xxt.asset-manifest/v1");

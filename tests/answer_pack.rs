@@ -1,0 +1,910 @@
+//! v2 `answer` pack 离线集成测试：两段式 `homework.submit` 的预览、单次写入、
+//! 同业务键幂等、unknown 只读回查、挑战不重放、事务回滚与答案/秘密不落库。
+//!
+//! 全部使用离线 fixture 与 `ReplayTransport`，不访问真实网络。
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process;
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+use xxt::chaoxing::dowork::parse_dowork;
+use xxt::chaoxing::{encode_cookies, Platform, ReplayReply, ReplayTransport};
+use xxt::kernel::config::Config;
+use xxt::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
+use xxt::kernel::error::KernelError;
+use xxt::kernel::gate::{Budget, Gate};
+use xxt::kernel::registry::Registry;
+use xxt::kernel::secrets::Secrets;
+use xxt::kernel::services::RuntimeServices;
+use xxt::kernel::solver::SolverChain;
+use xxt::kernel::store::{NewProfile, Profile, RunState, Store, WriteIntentState};
+use xxt::kernel::temp::TempRoot;
+use xxt::kernel::FixedClock;
+use xxt::packs;
+use xxt::packs::answer::resume_submit_run_for_profile;
+use xxt::packs::library::build_question_set;
+use xxt::proto::transport::Response;
+use xxt::proto::ProtoError;
+use xxt_core::contract::v2::{
+    Answer, AnswerResponse, AnswerSet, AnswerSetVersion, BlankAnswer, ChoiceAnswer,
+    FillBlankAnswer, JudgeAnswer, MultiChoiceAnswer, QuestionResponse, TextAnswer,
+};
+
+const COURSE_PAGE: &str = include_str!("fixtures/pages/mooc1_visit_stucoursemiddle.html");
+const WORK_LIST: &str = include_str!("fixtures/pages/mooc1_mooc2_work_list.html");
+const FINAL_QUIZ: &str = include_str!("fixtures/pages/biz-final-quiz.html");
+
+static NEXT_CASE: AtomicU32 = AtomicU32::new(0);
+static NEXT_PROFILE: AtomicI64 = AtomicI64::new(0);
+
+fn zero_budgets() -> [Budget; 6] {
+    [Budget {
+        min_interval_ms: 0,
+        burst: 1,
+        jitter_ms: 0,
+    }; 6]
+}
+
+struct TestDir {
+    dir: PathBuf,
+}
+
+impl TestDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "xxt-answer-pack-test-{}-{}-{}",
+            process::id(),
+            tag,
+            NEXT_CASE.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self { dir }
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct Env {
+    _dir: TestDir,
+    db_path: PathBuf,
+    secrets: Arc<Secrets>,
+    replay: Arc<ReplayTransport>,
+    services: Arc<RuntimeServices>,
+    config: Config,
+    clean_profiles: Mutex<Vec<i64>>,
+}
+
+impl Env {
+    fn new(tag: &str) -> Self {
+        Self::with_config(tag, Config::default())
+    }
+
+    fn with_config(tag: &str, config: Config) -> Self {
+        let dir = TestDir::new(tag);
+        let db_path = dir.dir.join("xxt.db");
+        let _ = Store::open(&db_path).unwrap();
+        let gate = Arc::new(Gate::new(Store::open(&db_path).unwrap()).with_budgets(zero_budgets()));
+        let secrets = Arc::new(Secrets::load_or_create(dir.dir.join("master.key")).unwrap());
+        let replay = Arc::new(ReplayTransport::new(Vec::new()));
+        let solvers = Arc::new(SolverChain::from_global_config(&config).unwrap());
+        let platform = Arc::new(Platform::new(gate.clone(), secrets.clone(), replay.clone()));
+        let services = Arc::new(RuntimeServices::new(
+            gate.clone(),
+            secrets.clone(),
+            solvers,
+            platform.clone(),
+        ));
+        Self {
+            _dir: dir,
+            db_path,
+            secrets,
+            replay,
+            services,
+            config,
+            clean_profiles: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn open_store(&self) -> Store {
+        Store::open(&self.db_path).unwrap()
+    }
+
+    fn context(&self, now: i64) -> Context {
+        Context::new(
+            self.open_store(),
+            TempRoot::new(),
+            Arc::new(FixedClock::new(now)),
+            self.config.clone(),
+        )
+        .with_services(self.services.clone())
+    }
+
+    fn push(&self, reply: ReplayReply) {
+        self.replay.push(reply);
+    }
+
+    fn push_ok(&self, body: &str) {
+        self.push(ok(body));
+    }
+
+    fn create_profile(&self, phone: &str, now: i64) -> Profile {
+        let mut store = self.open_store();
+        let mut map = BTreeMap::new();
+        map.insert("_uid".to_string(), "uid-answer".to_string());
+        map.insert("uf".to_string(), "token-answer".to_string());
+        let cookie_blob_enc = encode_cookies(
+            &self.secrets,
+            phone,
+            &xxt::proto::session::CookieJar::from_map(map),
+        )
+        .unwrap();
+        let created = store
+            .create_profile(
+                NewProfile {
+                    phone: phone.to_string(),
+                    name: String::new(),
+                    uid: String::new(),
+                    fid: "678".to_string(),
+                    cookie_blob_enc,
+                },
+                now,
+            )
+            .unwrap();
+        let unique = 8_000_000
+            + i64::from(process::id() % 1000) * 1000
+            + NEXT_PROFILE.fetch_add(1, Ordering::SeqCst);
+        let conn = rusqlite::Connection::open(&self.db_path).unwrap();
+        conn.execute(
+            "UPDATE profiles SET id = ?1 WHERE id = ?2",
+            rusqlite::params![unique, created.id],
+        )
+        .unwrap();
+        drop(conn);
+        self.clean_profiles.lock().unwrap().push(unique);
+        store.profile(unique).unwrap().unwrap()
+    }
+
+    fn count(&self, sql: &str) -> i64 {
+        let conn = rusqlite::Connection::open(&self.db_path).unwrap();
+        conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    fn post_count(&self) -> usize {
+        self.replay
+            .calls()
+            .iter()
+            .filter(|call| matches!(call.method, xxt::proto::transport::Method::Post))
+            .count()
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let temp = TempRoot::new();
+        let root = temp.root().to_path_buf();
+        for id in self.clean_profiles.lock().unwrap().iter() {
+            let name = id.to_string();
+            for sub in ["assets", "staging"] {
+                let path = root.join(sub).join(&name);
+                let _ = std::fs::remove_dir_all(&path);
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+fn ok(body: &str) -> ReplayReply {
+    ReplayReply::Response(Response {
+        status: 200,
+        location: None,
+        body: body.to_string(),
+        set_cookies: Vec::new(),
+    })
+}
+
+async fn invoke(
+    env: &Env,
+    profile_id: i64,
+    command: &str,
+    args: Value,
+) -> Result<Value, KernelError> {
+    let mut ctx = env.context(1_760_000_000);
+    let request =
+        CommandRequest::new(command, args, InvocationSource::Local).with_profile(profile_id);
+    let dispatcher = Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap());
+    dispatcher.invoke(&mut ctx, request).await
+}
+
+fn course_list_html() -> String {
+    r#"<!doctype html><html><body>
+<div class="course-card">
+<a href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=23456789&clazzid=1122334&cpi=99">课程入口</a>
+<span class="course-name" title="数据结构"></span>
+<p class="line2 color3" title="张老师"></p>
+</div></body></html>"#
+        .to_string()
+}
+
+fn work_list_pending() -> String {
+    WORK_LIST
+        .replace("待批阅", "未交")
+        .replace("已完成", "未交")
+}
+
+fn work_list_done() -> String {
+    WORK_LIST
+        .replace("待批阅", "已完成")
+        .replace("未交", "已完成")
+}
+
+fn answers_for(html: &str) -> AnswerSet {
+    let page = parse_dowork(html).unwrap();
+    let question_set = build_question_set(Some(&page)).unwrap();
+    let answers = question_set
+        .questions
+        .iter()
+        .map(|question| {
+            let response = match &question.response {
+                QuestionResponse::Choice { options } => AnswerResponse::Choice(ChoiceAnswer {
+                    option_keys: vec![options[0].key.clone()],
+                }),
+                QuestionResponse::MultiChoice { options } => {
+                    AnswerResponse::MultiChoice(MultiChoiceAnswer {
+                        option_keys: vec![options[0].key.clone()],
+                    })
+                }
+                QuestionResponse::FillBlank { blanks } => {
+                    AnswerResponse::FillBlank(FillBlankAnswer {
+                        blanks: blanks
+                            .iter()
+                            .enumerate()
+                            .map(|(position, blank)| BlankAnswer {
+                                index: blank.index,
+                                text: format!("填空{position}"),
+                            })
+                            .collect(),
+                    })
+                }
+                QuestionResponse::Judge {} => AnswerResponse::Judge(JudgeAnswer { value: true }),
+                QuestionResponse::Text { .. } => AnswerResponse::Text(TextAnswer {
+                    text: "SECRET_ANSWER_TOKEN_9f3a".to_string(),
+                }),
+                QuestionResponse::Unsupported { .. } => panic!("fixture 不应含 unsupported 题"),
+            };
+            Answer {
+                qid: question.qid.clone(),
+                response,
+            }
+        })
+        .collect();
+    AnswerSet {
+        schema_version: AnswerSetVersion,
+        answers,
+    }
+}
+
+fn submit_args(answers: &AnswerSet, dry_run: bool, yes: bool) -> Value {
+    json!({
+        "course": "数据结构",
+        "n": 1,
+        "answers": serde_json::to_value(answers).unwrap(),
+        "dry_run": dry_run,
+        "yes": yes,
+    })
+}
+
+fn push_preview_sequence(env: &Env) {
+    env.push_ok(&course_list_html());
+    env.push_ok(COURSE_PAGE);
+    env.push_ok(WORK_LIST);
+    env.push_ok(FINAL_QUIZ);
+}
+
+fn push_commit_sequence(env: &Env, list: &str, validate: &str, submit: ReplayReply) {
+    env.push_ok(&course_list_html());
+    env.push_ok(COURSE_PAGE);
+    env.push_ok(list);
+    env.push_ok(FINAL_QUIZ);
+    env.push_ok(validate);
+    env.push(submit);
+}
+
+fn scan_db_for(env: &Env, needle: &str) -> bool {
+    let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+    let mut tables = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+            .unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        for row in rows {
+            tables.push(row.unwrap());
+        }
+    }
+    for table in tables {
+        let sql = format!("SELECT * FROM {table}");
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let columns = stmt.column_count();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for index in 0..columns {
+                let value = row.get_ref(index).unwrap();
+                let text = match value {
+                    rusqlite::types::ValueRef::Null
+                    | rusqlite::types::ValueRef::Integer(_)
+                    | rusqlite::types::ValueRef::Real(_) => continue,
+                    rusqlite::types::ValueRef::Text(bytes)
+                    | rusqlite::types::ValueRef::Blob(bytes) => {
+                        String::from_utf8_lossy(bytes).into_owned()
+                    }
+                };
+                if text.contains(needle) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[tokio::test]
+async fn preview_does_not_write_or_create_state() {
+    let env = Env::new("preview");
+    let profile = env.create_profile("13800000001", 1_760_000_000);
+    let answers = answers_for(FINAL_QUIZ);
+    push_preview_sequence(&env);
+
+    let out = invoke(
+        &env,
+        profile.id,
+        "homework.submit",
+        submit_args(&answers, true, false),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(out["schema_version"], "xxt.write-preview/v1");
+    assert_eq!(out["command"], "homework.submit");
+    assert_eq!(out["will_write"], true);
+    assert_eq!(out["already_confirmed"], false);
+    assert_eq!(out["questions"].as_array().unwrap().len(), 20);
+    assert_eq!(out["request"]["mode"], "submit");
+    assert!(!out["request"]["endpoint_path"]
+        .as_str()
+        .unwrap()
+        .contains('?'));
+    assert_eq!(env.post_count(), 0);
+    assert_eq!(env.count("SELECT COUNT(*) FROM runs"), 0);
+    assert_eq!(env.count("SELECT COUNT(*) FROM write_intents"), 0);
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 0);
+}
+
+#[tokio::test]
+async fn preview_rejects_unsupported_question_before_writing() {
+    let env = Env::new("unsupported");
+    let profile = env.create_profile("13800000002", 1_760_000_000);
+    let html = r#"<!doctype html><html><body>
+<h2 class="mark_title">含不支持题型</h2>
+<form action="/mooc-ans/work/addStudentWorkNewWeb" method="post" id="submitForm" name="submitForm">
+<input type="hidden" id="courseId" name="courseId" value="23456789" />
+<input type="hidden" id="classId" name="classId" value="1122334" />
+<input type="hidden" id="cpi" name="cpi" value="99" />
+<input type="hidden" id="workId" name="workRelationId" value="201" />
+<input type="hidden" id="answerId" name="workAnswerId" value="0" />
+<input type="hidden" id="userId" value="1" />
+<input type="hidden" id="uploadEnc" value="u" />
+<input type="hidden" id="uploadTimeStamp" value="1" />
+<input type="hidden" id="uploadtype" value="work" />
+<input type="hidden" id="enc" value="e" />
+<input type="hidden" id="workTimesEnc" name="workTimesEnc" value="" />
+<input type="hidden" id="answerwqbid" name="answerwqbid" value="" />
+<input type="hidden" id="answertype777" name="answertype777" value="10" />
+<div class="questionLi" id="question777" typeName="编程题">
+<h3 class="mark_name"><p>不支持题型</p></h3>
+</div>
+</form></body></html>"#;
+    env.push_ok(&course_list_html());
+    env.push_ok(COURSE_PAGE);
+    env.push_ok(WORK_LIST);
+    env.push_ok(html);
+
+    let args = json!({
+        "course": "数据结构",
+        "n": 1,
+        "answers": {"schema_version": "xxt.answer-set/v1", "answers": []},
+        "dry_run": true
+    });
+    let err = invoke(&env, profile.id, "homework.submit", args)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::Unsupported);
+    assert_eq!(env.post_count(), 0);
+    assert_eq!(env.count("SELECT COUNT(*) FROM runs"), 0);
+    assert_eq!(env.count("SELECT COUNT(*) FROM write_intents"), 0);
+}
+
+#[tokio::test]
+async fn preview_rejects_invalid_option_key_without_echoing_answers() {
+    let env = Env::new("invalid");
+    let profile = env.create_profile("13800000003", 1_760_000_000);
+    let mut answers = answers_for(FINAL_QUIZ);
+    if let AnswerResponse::Choice(choice) = &mut answers.answers[0].response {
+        choice.option_keys = vec!["ZZZ_SECRET_KEY".to_string()];
+    }
+    push_preview_sequence(&env);
+    let err = invoke(
+        &env,
+        profile.id,
+        "homework.submit",
+        submit_args(&answers, false, false),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.code(),
+        xxt_core::contract::v2::ErrorCode::ValidationFailed
+    );
+    let message = err.to_string();
+    assert!(
+        !message.contains("ZZZ_SECRET_KEY"),
+        "错误不能回显答案：{message}"
+    );
+    assert_eq!(env.post_count(), 0);
+}
+
+#[tokio::test]
+async fn commit_yes_posts_once_then_same_business_key_returns_original() {
+    let env = Env::new("commit");
+    let profile = env.create_profile("13800000004", 1_760_000_000);
+    let answers = answers_for(FINAL_QUIZ);
+    push_commit_sequence(&env, WORK_LIST, r#"{"status":3}"#, ok(r#"{"status":true}"#));
+
+    let first = invoke(
+        &env,
+        profile.id,
+        "homework.submit",
+        submit_args(&answers, false, true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first["schema_version"], "xxt.write-result/v1");
+    assert_eq!(first["status"], "submitted");
+    assert_eq!(first["write_intent_state"], "confirmed");
+    assert_eq!(first["verification"]["state"], "submitted");
+    assert_eq!(env.post_count(), 1);
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM write_intents WHERE state = 'confirmed'"),
+        1
+    );
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM runs WHERE state = 'done'"),
+        1
+    );
+    assert!(first["events_cursor"].as_i64().unwrap() > 0);
+
+    let calls = env.replay.calls();
+    let post = calls
+        .iter()
+        .find(|call| matches!(call.method, xxt::proto::transport::Method::Post))
+        .unwrap();
+    assert!(post.url.contains("addStudentWorkNewWeb"));
+    assert!(post.form.iter().any(|(name, _)| name == "answer406606705"));
+
+    // 同业务键再次提交：只读课程列表即命中已 confirmed 的写意图，不再发送 POST，返回原结果。
+    env.push_ok(&course_list_html());
+    let second = invoke(
+        &env,
+        profile.id,
+        "homework.submit",
+        submit_args(&answers, false, true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second, first);
+    assert_eq!(env.post_count(), 1);
+
+    // 同业务键跨 run：即使把旧 run 留在失败态，新调用仍命中 confirmed 写意图并返回原结果。
+    {
+        let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+        conn.execute("UPDATE runs SET state = 'failed' WHERE state = 'done'", [])
+            .unwrap();
+    }
+    env.push_ok(&course_list_html());
+    let third = invoke(
+        &env,
+        profile.id,
+        "homework.submit",
+        submit_args(&answers, false, true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(third, first);
+    assert_eq!(env.post_count(), 1);
+    assert_eq!(env.count("SELECT COUNT(*) FROM runs"), 1);
+}
+
+#[tokio::test]
+async fn unknown_submit_only_reconciles_readonly_and_never_reposts() {
+    let env = Env::new("unknown");
+    let profile = env.create_profile("13800000005", 1_760_000_000);
+    let answers = answers_for(FINAL_QUIZ);
+    let pending = work_list_pending();
+    push_commit_sequence(
+        &env,
+        &pending,
+        r#"{"status":3}"#,
+        ReplayReply::Error(ProtoError::Transport("connection reset".to_string())),
+    );
+
+    let first = invoke(
+        &env,
+        profile.id,
+        "homework.submit",
+        submit_args(&answers, false, true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first["status"], "unknown");
+    assert_eq!(first["write_intent_state"], "unknown");
+    assert_eq!(first["verification"]["state"], "unknown");
+    assert_eq!(first["next"]["kind"], "command");
+    assert_eq!(env.post_count(), 1);
+    let run_id = first["run_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        env.open_store().run(&run_id).unwrap().unwrap().state,
+        RunState::Failed
+    );
+    assert_eq!(
+        env.open_store()
+            .write_intent(profile.id, first["business_key"].as_str().unwrap())
+            .unwrap()
+            .unwrap()
+            .state,
+        WriteIntentState::Unknown
+    );
+
+    // 回查时平台仍显示未交：保持 unknown，不发 POST。
+    env.push_ok(&course_list_html());
+    env.push_ok(&pending);
+    let mut ctx = env.context(1_760_000_001);
+    let still = resume_submit_run_for_profile(&mut ctx, profile.id, &run_id)
+        .await
+        .unwrap();
+    assert_eq!(still.status, xxt_core::contract::v2::WriteStatus::Unknown);
+    assert_eq!(
+        still.write_intent_state,
+        xxt_core::contract::v2::WriteIntentStateView::Unknown
+    );
+    assert_eq!(env.post_count(), 1);
+
+    // 回查时平台显示已完成：只读确认写意图并结束 run，不发 POST。
+    env.push_ok(&course_list_html());
+    env.push_ok(&work_list_done());
+    let mut ctx = env.context(1_760_000_002);
+    let done = resume_submit_run_for_profile(&mut ctx, profile.id, &run_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        done.status,
+        xxt_core::contract::v2::WriteStatus::AlreadySubmitted
+    );
+    assert_eq!(
+        done.write_intent_state,
+        xxt_core::contract::v2::WriteIntentStateView::Confirmed
+    );
+    assert_eq!(
+        done.verification.state,
+        xxt_core::contract::v2::WriteVerificationState::Submitted
+    );
+    assert_eq!(env.post_count(), 1);
+    assert_eq!(
+        env.open_store().run(&run_id).unwrap().unwrap().state,
+        RunState::Done
+    );
+    let calls_before = env.replay.calls().len();
+
+    // 再次 resume：confirmed 直接返回存储结果，不访问网络也不需要平台响应。
+    let mut ctx = env.context(1_760_000_003);
+    let again = resume_submit_run_for_profile(&mut ctx, profile.id, &run_id)
+        .await
+        .unwrap();
+    assert_eq!(again, done);
+    assert_eq!(env.replay.calls().len(), calls_before);
+    assert_eq!(env.post_count(), 1);
+}
+
+#[tokio::test]
+async fn challenge_handoff_marks_run_failed_without_posting() {
+    let env = Env::new("challenge");
+    let profile = env.create_profile("13800000006", 1_760_000_000);
+    let answers = answers_for(FINAL_QUIZ);
+    push_commit_sequence(&env, WORK_LIST, r#"{"status":2}"#, ok("unused"));
+
+    let out = invoke(
+        &env,
+        profile.id,
+        "homework.submit",
+        submit_args(&answers, false, true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["status"], "challenge_required");
+    assert_eq!(out["verification"]["state"], "pending");
+    assert_eq!(out["next"]["kind"], "command");
+    assert_eq!(out["next"]["command"][0], "homework");
+    let run_id = out["run_id"].as_str().unwrap();
+    assert_eq!(out["challenge"]["kind"], "image");
+    assert!(out["challenge"]["id"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty()));
+    assert_eq!(
+        out["challenge"]["payload"]["context"]["workRelationId"],
+        "58999232"
+    );
+    assert_eq!(env.post_count(), 0);
+    assert_eq!(
+        env.open_store().run(run_id).unwrap().unwrap().state,
+        RunState::Failed
+    );
+    assert_eq!(
+        env.count(&format!(
+            "SELECT COUNT(*) FROM captchas WHERE run_id = '{run_id}' AND purpose = 'platform' AND state = 'pending'"
+        )),
+        1
+    );
+    assert_eq!(env.count("SELECT COUNT(*) FROM write_intents"), 0);
+    let store = env.open_store();
+    let events = store.events_after(profile.id, 0, None, 100).unwrap();
+    let types: Vec<String> = events
+        .iter()
+        .map(|event| event.event_type.clone())
+        .collect();
+    assert!(types.contains(&"challenge.pending".to_string()));
+    assert!(types.contains(&"run.failed".to_string()));
+}
+
+#[tokio::test]
+async fn intent_insert_failure_rolls_back_created_run_and_never_posts() {
+    let env = Env::new("tx");
+    let profile = env.create_profile("13800000007", 1_760_000_000);
+    let answers = answers_for(FINAL_QUIZ);
+    push_commit_sequence(&env, WORK_LIST, r#"{"status":3}"#, ok(r#"{"status":true}"#));
+    {
+        let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+        conn.execute(
+            "CREATE TRIGGER fail_intent BEFORE INSERT ON write_intents BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            [],
+        )
+        .unwrap();
+    }
+    let err = invoke(
+        &env,
+        profile.id,
+        "homework.submit",
+        submit_args(&answers, false, true),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err.code(),
+        xxt_core::contract::v2::ErrorCode::Internal | xxt_core::contract::v2::ErrorCode::Conflict
+    ));
+    assert_eq!(env.count("SELECT COUNT(*) FROM runs"), 0);
+    assert_eq!(env.count("SELECT COUNT(*) FROM write_intents"), 0);
+    assert_eq!(env.post_count(), 0);
+}
+
+#[tokio::test]
+async fn secret_answer_never_enters_db_events_or_errors() {
+    let env = Env::new("secret");
+    let profile = env.create_profile("13800000008", 1_760_000_000);
+    let html = r#"<!doctype html><html><body>
+<h2 class="mark_title">简答作业</h2>
+<form action="/mooc-ans/work/addStudentWorkNewWeb?token=FORM_SECRET_TOKEN" method="post" id="submitForm" name="submitForm">
+<input type="hidden" id="courseId" name="courseId" value="23456789" />
+<input type="hidden" id="classId" name="classId" value="1122334" />
+<input type="hidden" id="cpi" name="cpi" value="99" />
+<input type="hidden" id="workId" name="workRelationId" value="201" />
+<input type="hidden" id="answerId" name="workAnswerId" value="0" />
+<input type="hidden" id="userId" value="1" />
+<input type="hidden" id="uploadEnc" value="UPLOAD_SECRET" />
+<input type="hidden" id="uploadTimeStamp" value="1796009290504" />
+<input type="hidden" id="uploadtype" value="work" />
+<input type="hidden" id="enc" value="PAGE_SECRET" />
+<input type="hidden" id="workTimesEnc" name="workTimesEnc" value="" />
+<input type="hidden" id="answerwqbid" name="answerwqbid" value="" />
+<input type="hidden" id="answertype777" name="answertype777" value="4" />
+<input type="hidden" id="answer777" name="answer777" value="" />
+<div class="questionLi" id="question777" typeName="简答题">
+<h3 class="mark_name"><p>请简述测试流程</p></h3>
+<textarea id="answerEditor7771" name="answerEditor7771"></textarea>
+</div>
+</form></body></html>"#;
+    let answers = answers_for(html);
+    env.push_ok(&course_list_html());
+    env.push_ok(COURSE_PAGE);
+    env.push_ok(WORK_LIST);
+    env.push_ok(html);
+    let preview = invoke(
+        &env,
+        profile.id,
+        "homework.submit",
+        submit_args(&answers, true, false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview["schema_version"], "xxt.write-preview/v1");
+    let preview_text = serde_json::to_string(&preview).unwrap();
+    assert!(!preview_text.contains("SECRET_ANSWER_TOKEN_9f3a"));
+    assert!(!preview_text.contains("FORM_SECRET_TOKEN"));
+    assert!(!preview_text.contains("UPLOAD_SECRET"));
+    assert!(!preview_text.contains("PAGE_SECRET"));
+    assert!(!scan_db_for(&env, "SECRET_ANSWER_TOKEN_9f3a"));
+    assert!(!scan_db_for(&env, "FORM_SECRET_TOKEN"));
+
+    env.push_ok(&course_list_html());
+    env.push_ok(WORK_LIST);
+    env.push_ok(html);
+    env.push_ok(r#"{"status":3}"#);
+    env.push(ok(r#"{"status":true}"#));
+    let result = invoke(
+        &env,
+        profile.id,
+        "homework.submit",
+        submit_args(&answers, false, true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["status"], "submitted");
+    let result_text = serde_json::to_string(&result).unwrap();
+    assert!(!result_text.contains("SECRET_ANSWER_TOKEN_9f3a"));
+    assert!(!result_text.contains("FORM_SECRET_TOKEN"));
+    assert!(!scan_db_for(&env, "SECRET_ANSWER_TOKEN_9f3a"));
+    assert!(!scan_db_for(&env, "FORM_SECRET_TOKEN"));
+    assert!(!scan_db_for(&env, "UPLOAD_SECRET"));
+    assert!(!scan_db_for(&env, "PAGE_SECRET"));
+    assert_eq!(env.post_count(), 1);
+}
+
+fn http_solver_once(answer: &str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let answer = answer.to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(1) {
+            let mut stream = stream.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let header_end;
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos + 4;
+                    break;
+                }
+            }
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + length {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let body: Value =
+                serde_json::from_slice(&buf[header_end..header_end + length]).unwrap();
+            let response = json!({
+                "schema_version": "xxt.solver-answer/v1",
+                "challenge_id": body["challenge_id"].as_str().unwrap(),
+                "answer": answer,
+            });
+            let payload = serde_json::to_string(&response).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            )
+            .unwrap();
+        }
+    });
+    format!("http://{addr}/solve")
+}
+
+#[tokio::test]
+async fn in_call_solver_replans_verifies_and_posts_once_with_new_enc() {
+    let url = http_solver_once("1234");
+    let mut config = Config::default();
+    config.solver.chain = vec!["http:test".to_string()];
+    let mut http = BTreeMap::new();
+    http.insert(
+        "test".to_string(),
+        xxt::kernel::config::HttpSolverConfig {
+            url,
+            timeout_ms: 5_000,
+            secret_file: None,
+            secret_env: None,
+        },
+    );
+    config.solver.http = http;
+    let env = Env::with_config("in-call-solver", config);
+    let profile = env.create_profile("13800000009", 1_760_000_000);
+    let answers = answers_for(FINAL_QUIZ);
+    env.push_ok(&course_list_html());
+    env.push_ok(COURSE_PAGE);
+    env.push_ok(WORK_LIST);
+    env.push_ok(FINAL_QUIZ);
+    env.push_ok(r#"{"status":2}"#);
+    env.push_ok(r#"{"status":true,"enc":"NEW_ENC","msg":"ok"}"#);
+    env.push_ok(FINAL_QUIZ);
+    env.push_ok(r#"{"status":3}"#);
+    env.push_ok(r#"{"status":true}"#);
+
+    let out = invoke(
+        &env,
+        profile.id,
+        "homework.submit",
+        submit_args(&answers, false, true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["status"], "submitted");
+    assert_eq!(out["write_intent_state"], "confirmed");
+    assert_eq!(env.post_count(), 1);
+    let calls = env.replay.calls();
+    let verify_calls: Vec<_> = calls
+        .iter()
+        .filter(|call| call.url.contains("/work/verify/code"))
+        .collect();
+    assert_eq!(verify_calls.len(), 1);
+    assert!(verify_calls[0]
+        .query
+        .iter()
+        .any(|(key, value)| key == "inputCode" && value == "1234"));
+    let post = calls
+        .iter()
+        .find(|call| matches!(call.method, xxt::proto::transport::Method::Post))
+        .unwrap();
+    assert!(post
+        .form
+        .iter()
+        .any(|(name, value)| name == "workTimesEnc" && value == "NEW_ENC"));
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM captchas WHERE state = 'consumed'"),
+        1
+    );
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM write_intents WHERE state = 'confirmed'"),
+        1
+    );
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM runs WHERE state = 'done'"),
+        1
+    );
+    assert!(!scan_db_for(&env, "1234"), "验证码答案不应落库");
+}

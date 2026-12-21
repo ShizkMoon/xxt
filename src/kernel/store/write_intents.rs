@@ -25,7 +25,7 @@ fn intent_row(row: &Row<'_>) -> rusqlite::Result<WriteIntent> {
     })
 }
 
-fn load(
+pub(crate) fn load_in(
     conn: &Connection,
     profile_id: i64,
     business_key: &str,
@@ -65,11 +65,12 @@ impl Store {
                 now
             ],
         )?;
-        let intent =
-            load(&tx, new.profile_id, &new.business_key)?.ok_or_else(|| StoreError::NotFound {
+        let intent = load_in(&tx, new.profile_id, &new.business_key)?.ok_or_else(|| {
+            StoreError::NotFound {
                 entity: "write_intents",
                 id: format!("{}/{}", new.profile_id, new.business_key),
-            })?;
+            }
+        })?;
         if inserted == 0 && intent.request_digest != new.request_digest {
             return Err(StoreError::Conflict {
                 entity: "write_intents",
@@ -92,7 +93,7 @@ impl Store {
         profile_id: i64,
         business_key: &str,
     ) -> Result<Option<WriteIntent>, StoreError> {
-        Ok(load(self.conn(), profile_id, business_key)?)
+        Ok(load_in(self.conn(), profile_id, business_key)?)
     }
 
     /// 把写意图推进到 `confirmed` / `unknown` / `failed`。
@@ -115,7 +116,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(current) = load(&tx, profile_id, business_key)? else {
+        let Some(current) = load_in(&tx, profile_id, business_key)? else {
             return Err(StoreError::NotFound {
                 entity: "write_intents",
                 id: format!("{profile_id}/{business_key}"),
@@ -148,11 +149,131 @@ impl Store {
             });
         }
         let resolved =
-            load(&tx, profile_id, business_key)?.ok_or_else(|| StoreError::NotFound {
+            load_in(&tx, profile_id, business_key)?.ok_or_else(|| StoreError::NotFound {
                 entity: "write_intents",
                 id: format!("{profile_id}/{business_key}"),
             })?;
         tx.commit()?;
         Ok(resolved)
     }
+}
+
+/// 事务内登记写意图：与调用方的事务一起成或败。
+pub(crate) fn insert_in(
+    conn: &Connection,
+    new: &NewWriteIntent,
+    now: i64,
+) -> Result<WriteIntentOutcome, StoreError> {
+    let inserted = conn.execute(
+        "INSERT INTO write_intents (profile_id, business_key, run_id, step_key, request_digest,
+                                    state, response_ref, created_at, confirmed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'intent', NULL, ?6, NULL)
+         ON CONFLICT(profile_id, business_key) DO NOTHING",
+        params![
+            new.profile_id,
+            new.business_key,
+            new.run_id,
+            new.step_key,
+            new.request_digest,
+            now
+        ],
+    )?;
+    let intent =
+        load_in(conn, new.profile_id, &new.business_key)?.ok_or_else(|| StoreError::NotFound {
+            entity: "write_intents",
+            id: format!("{}/{}", new.profile_id, new.business_key),
+        })?;
+    if inserted == 0 && intent.request_digest != new.request_digest {
+        return Err(StoreError::Conflict {
+            entity: "write_intents",
+            detail: format!(
+                "business_key {} 已登记且 request_digest 不同",
+                new.business_key
+            ),
+        });
+    }
+    Ok(WriteIntentOutcome {
+        intent,
+        created: inserted == 1,
+    })
+}
+
+/// 事务内推进写意图：`intent` 可到任意终态，`unknown` 可在只读回查确认后到 `confirmed`。
+///
+/// 重复同一目标幂等；其它跨终态改判返回 `Conflict`。
+pub(crate) fn resolve_reconcile_in(
+    conn: &Connection,
+    profile_id: i64,
+    business_key: &str,
+    state: WriteIntentState,
+    response_ref: Option<&str>,
+    now: i64,
+) -> Result<WriteIntent, StoreError> {
+    if state == WriteIntentState::Intent {
+        return Err(StoreError::InvalidInput(
+            "写意图不能回退到 intent".to_string(),
+        ));
+    }
+    let current = load_in(conn, profile_id, business_key)?.ok_or_else(|| StoreError::NotFound {
+        entity: "write_intents",
+        id: format!("{profile_id}/{business_key}"),
+    })?;
+    if current.state == state && current.response_ref.as_deref() == response_ref {
+        return Ok(current);
+    }
+    let allowed = current.state == WriteIntentState::Intent
+        || (current.state == WriteIntentState::Unknown && state == WriteIntentState::Confirmed);
+    if !allowed {
+        return Err(StoreError::Conflict {
+            entity: "write_intents",
+            detail: format!(
+                "{profile_id}/{business_key} 已是 {}，不能改为 {}",
+                current.state, state
+            ),
+        });
+    }
+    let changed = conn.execute(
+        "UPDATE write_intents
+         SET state = ?3, response_ref = ?4,
+             confirmed_at = CASE WHEN ?3 = 'confirmed' THEN COALESCE(confirmed_at, ?5)
+                                 ELSE confirmed_at END
+         WHERE profile_id = ?1 AND business_key = ?2 AND state = ?6",
+        params![
+            profile_id,
+            business_key,
+            state,
+            response_ref,
+            now,
+            current.state
+        ],
+    )?;
+    if changed != 1 {
+        return Err(StoreError::Conflict {
+            entity: "write_intents",
+            detail: format!("{profile_id}/{business_key} 状态已变化"),
+        });
+    }
+    load_in(conn, profile_id, business_key)?.ok_or_else(|| StoreError::NotFound {
+        entity: "write_intents",
+        id: format!("{profile_id}/{business_key}"),
+    })
+}
+
+/// 按 run id 查写意图（同一 run 的提交步骤至多一条）。
+pub(crate) fn load_for_run_in(
+    conn: &Connection,
+    profile_id: i64,
+    run_id: &str,
+) -> Result<Option<WriteIntent>, StoreError> {
+    use rusqlite::OptionalExtension as _;
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {COLUMNS} FROM write_intents WHERE profile_id = ?1 AND run_id = ?2 \
+                 ORDER BY created_at ASC LIMIT 1"
+            ),
+            params![profile_id, run_id],
+            intent_row,
+        )
+        .optional()?)
 }
