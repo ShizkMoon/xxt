@@ -751,6 +751,9 @@ impl<'a> Runs<'a> {
                 action: "acquire_lease",
             });
         }
+        // 旧租约属于他人且已过期：本次认领实际是一次接管，生产 worker 路径也计入指标。
+        let took_over_expired_lease = run.lease_owner.as_deref().is_some_and(|old| old != owner)
+            && run.lease_until.is_none_or(|until| until <= now);
         let changed = acquire_lease_in(&tx, run_id, owner, until, now)?;
         if !changed {
             let current = run_in(&tx, run_id)?.ok_or_else(|| RunError::NotFound {
@@ -767,6 +770,11 @@ impl<'a> Runs<'a> {
             id: run_id.to_string(),
         })?;
         tx.commit()?;
+        if took_over_expired_lease {
+            if let Some(metrics) = crate::kernel::metrics::metrics_for_path(self.store.path()) {
+                metrics.inc_run_lease_takeover();
+            }
+        }
         Ok(updated)
     }
 
@@ -951,6 +959,7 @@ impl<'a> Runs<'a> {
             id: req.run_id.clone(),
         })?;
         tx.commit()?;
+        crate::kernel::events::notify_event_written();
         Ok(updated)
     }
 
@@ -1099,6 +1108,7 @@ impl<'a> Runs<'a> {
             id: run_id.to_string(),
         })?;
         tx.commit()?;
+        crate::kernel::events::notify_event_written();
         Ok(updated)
     }
 
@@ -1191,6 +1201,7 @@ impl<'a> Runs<'a> {
             id: run_id.to_string(),
         })?;
         tx.commit()?;
+        crate::kernel::events::notify_event_written();
         Ok(updated)
     }
 
@@ -1233,6 +1244,7 @@ impl<'a> Runs<'a> {
             id: run_id.to_string(),
         })?;
         tx.commit()?;
+        crate::kernel::events::notify_event_written();
         Ok(updated)
     }
 
@@ -1288,6 +1300,7 @@ impl<'a> Runs<'a> {
             id: run_id.to_string(),
         })?;
         tx.commit()?;
+        crate::kernel::events::notify_event_written();
         Ok(updated)
     }
 
@@ -1441,6 +1454,7 @@ impl<'a> Runs<'a> {
             id: run_id.to_string(),
         })?;
         tx.commit()?;
+        crate::kernel::events::notify_event_written();
         Ok(updated)
     }
 }

@@ -13,6 +13,8 @@ pub mod dispatcher;
 pub mod error;
 pub mod events;
 pub mod gate;
+pub mod logging;
+pub mod metrics;
 pub mod notify;
 pub mod registry;
 pub mod runs;

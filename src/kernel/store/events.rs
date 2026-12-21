@@ -34,6 +34,7 @@ impl Store {
             params![new.profile_id, new.run_id, new.event_type, new.payload, now],
         )?;
         let seq = self.conn().last_insert_rowid();
+        crate::kernel::events::notify_event_written();
         Ok(Event {
             seq,
             profile_id: new.profile_id,

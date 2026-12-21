@@ -8,9 +8,10 @@
 - 唯一契约源位于 `crates/xxt-core/src/contract/v2`；旧 v1 contract 与 `schemas/`（11 个 JSON）已删除，JSON Schema 由 `schemars` 从契约类型派生，经 `xxt schema <id>` 或 manifest 获取，不再维护手写文件。
 - R3 旧模块（`src/app`、`src/run`、`src/engine`、`src/store` 等）已随并行清理移除；`src/proto` 保留为学习通协议层（端点、模型、解析器、会话与 transport）。
 - 验证以离线 fixture、fake / replay transport 与脚本化 HTTP mock 为主；真实账号只做了有限验证（Document 2 个任务点与 `checkin list` 只读，见下表）。
-- 当前质量门禁全部通过：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --no-fail-fast`（25 行 `test result: ok`：21 个 `xxt` 目标 + 2 个 `xxt-core` 目标 + 2 个 doc-test 目标，合计 475 passed / 0 failed）。
+- 当前质量门禁全部通过：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --no-fail-fast`（25 行 `test result: ok`：21 个 `xxt` 目标 + 2 个 `xxt-core` 目标 + 2 个 doc-test 目标，合计 494 passed / 0 failed / 1 ignored）。
 - `tests/agent_runner.rs` 的并发测试按进程隔离 profile 与 run id，修复并发 flaky，并已用 60 个并发进程验证。
 - CLI 复核修复：非 TTY 密码只读 stdin 首行；TTY 隐藏输入并在中断时恢复终端；远程 `agent run` 先做 manifest 预检；`base_url` 拒绝 userinfo 且 Debug 脱敏；blob 覆盖改为原子替换；asset 写入校验 `bytes`。
+- 运行时补齐：事件提交唤醒 `events.wait`（同进程毫秒级，事务后通知，100ms 兜底）；`/metrics` 增加 HTTP 延迟、gate 等待、run 状态、outbox 投递、events wait、租约接管等固定标签指标；JSON 行日志仅写 stderr，`XXT_LOG` 控级并过滤敏感字段；详见 [operations.md](../operations.md)。
 
 ## 模块完成情况
 
@@ -44,7 +45,7 @@
 |---|---|
 | `cargo fmt --all -- --check` | 通过 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 通过 |
-| `cargo test --workspace --no-fail-fast` | 通过；25 行 `test result: ok`，合计 475 passed / 0 failed |
+| `cargo test --workspace --no-fail-fast` | 通过；27 行 `test result: ok`，合计 494 passed / 0 failed / 1 ignored |
 
 实现期已执行并核对的功能与部署命令：
 
@@ -67,20 +68,21 @@
 
 | 测试目标 | 通过数 | 测试目标 | 通过数 |
 |---|---|---|---|
-| `xxt` 单元测试（lib） | 157 | `media_report` | 3 |
-| `xxt` main 单元测试 | 0 | `parse_fixtures` | 31 |
-| `agent_runner` | 32 | `serve_http` | 17 |
-| `answer_pack` | 11 | `study_pack` | 34 |
-| `checkin_pack` | 15 | `throttle` | 3 |
-| `cli_surface` | 22 | `transport_policy` | 8 |
-| `control_pack` | 23 | `v2_packs` | 20 |
-| `enc_vector` | 4 | `write_form` | 14 |
-| `kernel_commands` | 3 | `xxt-core` 单元测试 | 0 |
-| `kernel_runs` | 10 | `v2_question_contract` | 25 |
-| `kernel_store` | 13 | doc-tests（2 个目标） | 0 |
-| `library_pack` | 25 |  |  |
+| `xxt` 单元测试（lib） | 163 | `media_report` | 3 |
+| `xxt` main 单元测试 | 0 | `observability` | 9 |
+| `agent_runner` | 32 | `parse_fixtures` | 31 |
+| `answer_pack` | 11 | `perf_budget` | 0（1 ignored） |
+| `checkin_pack` | 15 | `serve_http` | 19 |
+| `cli_surface` | 22 | `session_redirect` | 5 |
+| `control_pack` | 24 | `study_pack` | 35 |
+| `enc_vector` | 4 | `throttle` | 3 |
+| `kernel_commands` | 3 | `transport_policy` | 8 |
+| `kernel_runs` | 10 | `v2_packs` | 20 |
+| `kernel_store` | 13 | `write_form` | 14 |
+| `library_pack` | 25 | `xxt-core` 单元测试 | 0 |
+| `v2_question_contract` | 25 | doc-tests（2 个目标） | 0 |
 
-25 行 `test result: ok`：21 个 `xxt` 目标 + 2 个 `xxt-core` 目标 + 2 个 doc-test 目标，合计 475 passed / 0 failed。
+27 行 `test result: ok`：23 个 `xxt` 目标 + 2 个 `xxt-core` 目标 + 2 个 doc-test 目标，合计 494 passed / 0 failed / 1 ignored（`perf_budget` 性能基线显式忽略）。
 
 ## 未验证项与已知残留
 

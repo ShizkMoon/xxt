@@ -117,7 +117,7 @@ impl ServeHandle {
         let _ = self.shutdown_tx.send(true);
     }
 
-    /// 本进程事件写入唤醒器（命令执行后已调用；外部写入事件后可调用 `notify` 加速唤醒）。
+    /// 本 serve 实例的事件唤醒器（全局事件提交经桥接转发；外部写入后可调用 `notify` 加速唤醒）。
     pub fn event_notify(&self) -> Arc<EventNotify> {
         Arc::clone(&self.events)
     }
@@ -152,6 +152,7 @@ impl ServeHandle {
 /// 启动一次 `xxt serve`：完成启动自检、绑定监听并拉起 HTTP / worker / outbox / GC 后台角色。
 /// 启动成功后立即就绪（`/readyz` 200）；失败时锁随局部句柄释放。
 pub async fn start_serve(options: ServeOptions) -> Result<ServeHandle, KernelError> {
+    crate::kernel::logging::init();
     let config = options.locations.config.clone();
     config.validate().map_err(KernelError::from)?;
 
@@ -305,6 +306,18 @@ async fn run_all(input: RunAllInput) -> Result<(), KernelError> {
         let _ = bridge_tx.send(true);
     });
 
+    // 同进程事件提交（events::append / Store / Runs）通知全局唤醒器；桥接到本 serve
+    // 实例的 HttpState 等待者，保持各 serve 实例的 receiver 计数与测试隔离。
+    let events_forward = {
+        let local_events = Arc::clone(&events);
+        let mut global_rx = crate::kernel::events::global_event_notify().subscribe();
+        tokio::spawn(async move {
+            while global_rx.changed().await.is_ok() {
+                local_events.notify();
+            }
+        })
+    };
+
     let mut http_task = tokio::spawn(run_http_server(listener, http_state, local_rx.clone()));
     let mut worker_task = tokio::spawn(run_worker_supervisor(
         db_path.clone(),
@@ -429,6 +442,7 @@ async fn run_all(input: RunAllInput) -> Result<(), KernelError> {
         }
     }
     bridge.abort();
+    events_forward.abort();
     drop(lock);
     match first_error {
         Some(err) => Err(err),

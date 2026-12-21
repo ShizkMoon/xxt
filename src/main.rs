@@ -12,6 +12,7 @@ use xxt::kernel::error::KernelError;
 const USAGE_EXIT_CODE: u8 = 2;
 
 fn main() -> ExitCode {
+    xxt::kernel::logging::init();
     // `try_parse` 而不是 `parse`：参数错误走统一退出码 2。
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,

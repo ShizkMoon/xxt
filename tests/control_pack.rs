@@ -18,6 +18,7 @@ use xxt::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSou
 use xxt::kernel::error::{ErrorCode, KernelError};
 use xxt::kernel::events::{append, EventPayload};
 use xxt::kernel::gate::{Budget, Gate};
+use xxt::kernel::metrics::{metrics_for_path, RunStateCounts};
 use xxt::kernel::registry::Registry;
 use xxt::kernel::runs::{CreateRun, Runs};
 use xxt::kernel::secrets::Secrets;
@@ -2202,4 +2203,58 @@ async fn run_resume_failed_write_unknown_study_is_readonly_and_keeps_failed() {
         .unwrap()
         .unwrap();
     assert_eq!(intent.state, WriteIntentState::Unknown);
+}
+
+#[tokio::test]
+async fn events_wait_dispatcher_records_wait_metrics() {
+    let env = Env::new("events-metrics");
+    let p = env.create_profile("13900000024", NOW);
+    let first = append_waiting_event(&env, p.id, Some("run_metric"), NOW);
+
+    // dispatcher 命中事件：outcome=event。
+    let mut ctx = env.context_with_waiter(NOW + 1, Arc::new(RecordingWaiter::new()));
+    let page = invoke_ctx(
+        &mut ctx,
+        Some(p.id),
+        "events.wait",
+        json!({"after": 0, "timeout": 0}),
+    )
+    .await
+    .unwrap();
+    let parsed: EventsPage = serde_json::from_value(page).unwrap();
+    assert_eq!(parsed.events[0].seq, first);
+
+    let metrics = metrics_for_path(&env.db_path).expect("Gate 已登记指标实例");
+    let text = metrics.render(false, &RunStateCounts::default());
+    assert!(
+        text.contains("xxt_events_waits_total{outcome=\"event\"} 1"),
+        "events wait counter missing:\n{text}"
+    );
+    assert!(
+        text.contains("xxt_events_wait_seconds_count{outcome=\"event\"} 1"),
+        "events wait histogram missing:\n{text}"
+    );
+
+    // dispatcher 超时且无新事件：outcome=timeout。
+    let mut ctx = env.context_with_waiter(NOW + 1, Arc::new(RecordingWaiter::new()));
+    let page = invoke_ctx(
+        &mut ctx,
+        Some(p.id),
+        "events.wait",
+        json!({"after": first, "timeout": 0}),
+    )
+    .await
+    .unwrap();
+    let parsed: EventsPage = serde_json::from_value(page).unwrap();
+    assert!(parsed.events.is_empty());
+    let text = metrics.render(false, &RunStateCounts::default());
+    assert!(
+        text.contains("xxt_events_waits_total{outcome=\"timeout\"} 1"),
+        "events wait timeout counter missing:\n{text}"
+    );
+    assert!(
+        text.contains("xxt_events_wait_seconds_count{outcome=\"timeout\"} 1"),
+        "events wait timeout histogram missing:\n{text}"
+    );
+    assert!(text.contains("xxt_events_waits_total{outcome=\"event\"} 1"));
 }

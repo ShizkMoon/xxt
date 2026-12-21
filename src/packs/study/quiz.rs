@@ -584,6 +584,7 @@ fn wait_prepared(
         now,
     )?;
     tx.commit().map_err(crate::packs::study::tx::db_err)?;
+    crate::kernel::events::notify_event_written();
     job_status(ctx, profile_id, run_id)
 }
 
@@ -935,6 +936,7 @@ async fn reconcile_failed_study(
             values.not_before = None;
             values.lease_owner = None;
             values.lease_until = None;
+            let mut wrote_event = false;
             if state.all_passed() {
                 values.state = StoreRunState::Done;
                 let result_text = crate::packs::study::tx::result_json(&state.result_value())?;
@@ -958,6 +960,7 @@ async fn reconcile_failed_study(
                     &ctx.config.notify,
                     now,
                 )?;
+                wrote_event = true;
             } else {
                 values.state = StoreRunState::Running;
                 let changed = crate::kernel::store::runs::update_run_if_state_in(
@@ -972,6 +975,9 @@ async fn reconcile_failed_study(
                 }
             }
             tx.commit().map_err(crate::packs::study::tx::db_err)?;
+            if wrote_event {
+                crate::kernel::events::notify_event_written();
+            }
             job_status(ctx, profile_id, run_id)
         }
         Some(false) => {
@@ -1023,6 +1029,7 @@ async fn reconcile_failed_study(
                 now,
             )?;
             tx.commit().map_err(crate::packs::study::tx::db_err)?;
+            crate::kernel::events::notify_event_written();
             job_status(ctx, profile_id, run_id)
         }
         None => {

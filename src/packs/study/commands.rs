@@ -421,6 +421,7 @@ fn claim_next(
         out
     };
     let mut claimed: Option<Claim> = None;
+    let mut wrote_event = false;
     for run_id in &ids {
         let Some(run) = run_in(&tx, run_id)? else {
             continue;
@@ -477,6 +478,7 @@ fn claim_next(
                         &ctx.config.notify,
                         now,
                     )?;
+                    wrote_event = true;
                 }
                 continue;
             }
@@ -522,6 +524,9 @@ fn claim_next(
     }
     let events_cursor = crate::packs::study::tx::latest_seq_in_tx(&tx, profile_id)?;
     tx.commit().map_err(crate::packs::study::tx::db_err)?;
+    if wrote_event {
+        crate::kernel::events::notify_event_written();
+    }
     Ok(AgentClaim {
         schema_version: AgentClaimVersion,
         claim: claimed,
@@ -721,5 +726,6 @@ fn pause_one(
         now,
     )?;
     tx.commit().map_err(crate::packs::study::tx::db_err)?;
+    crate::kernel::events::notify_event_written();
     job_status(ctx, profile_id, run_id)
 }

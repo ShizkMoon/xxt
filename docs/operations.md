@@ -63,8 +63,17 @@ journalctl -u xxt -n 200 --no-pager
 
 - `/healthz`：进程存活，恒返回 `{"ok":true,"status":"ok"}`。
 - `/readyz`：后台角色全部正常且 SQLite 健康探测通过时 200，否则 503。
-- `/metrics`：回环访问或 Bearer `admin` key；指标包括 `xxt_uptime_seconds`、`xxt_ready`、`xxt_requests_total`、`xxt_errors_total`、`xxt_rate_limited_total`、`xxt_commands_total`、`xxt_active_connections`。反代连接来自回环，须在反代屏蔽 `/metrics` 或用 `--metrics off`。
+- `/metrics`：回环访问或 Bearer `admin` key；关闭方式不变（`--metrics off` 或配置）。既有指标保持兼容：`xxt_uptime_seconds`、`xxt_ready`、`xxt_requests_total`、`xxt_errors_total`、`xxt_rate_limited_total`、`xxt_commands_total`、`xxt_active_connections`。反代连接来自回环，须在反代屏蔽 `/metrics` 或用 `--metrics off`。
+- `/metrics` 新增指标（Prometheus 文本格式，标签只含固定类别，不含 profile / run_id）：
+  - `xxt_http_request_duration_seconds{method,route,status_class}` 直方图与 `xxt_http_requests_total{method,route,status_class}`；`route` 为 `healthz` / `readyz` / `metrics` / `manifest` / `events` / `schema` / `command` / `run` / `blob` / `other`，`status_class` 为 `1xx` 至 `5xx`。
+  - `xxt_gate_wait_seconds{reason}` 直方图与 `xxt_gate_waits_total{reason}`；`reason` 为 `wait`（Gate 限速等待）或 `backoff`（端点退避）。
+  - `xxt_outbox_delivery_seconds{outcome}` 直方图、`xxt_outbox_deliveries_total{outcome}` 与 `xxt_outbox_retries_total`；`outcome` 为 `delivered` / `retry` / `dead`。
+  - `xxt_events_wait_seconds{outcome}` 直方图与 `xxt_events_waits_total{outcome}`；`outcome` 为 `event`（事件或兜底回查命中）或 `timeout`。
+  - `xxt_runs{state}` gauge 在 scrape 时从 SQLite 按状态统计（`waiting` / `running` / `failed` / `done` / `dead` / `cancelled`）；读取带 5 s busy timeout，失败时保留上次成功值并写安全 warn，不影响 `/metrics` 响应；`xxt_run_lease_takeovers_total` 为过期租约接管计数（含 worker `acquire_lease` 路径）。
+  - 指标按数据库路径隔离，随 Store / 测试临时库独立；不记录手机号、答案、cookie、token、地址等字段。
+- `events.wait` 等待：同进程事件提交（所有事务提交成功后）即时通知全局唤醒器；未收到通知时每 100 ms 兜底回查一次并阻塞等待；跨进程或远程输入仍保证本机唤醒 ≤200 ms，超时与游标语义不变。
 - 日志：serve 启动输出一行 `xxt.serve/v1` 就绪 JSON；后台角色异常写 stderr 并触发停机；`xxt agent run` 的 stdout 只输出 `xxt.agent-pass/v1` NDJSON，诊断走 stderr。
+- 结构化日志写 stderr，每行一个 JSON：`ts`（Unix 毫秒整数）、`level`、`target`、`message`，白名单字段放 `fields`（`code`、`error_code`、`driver`、`attempt`、`delay_secs`、`error`、`run`、`challenge_id`、`path`）。默认级别 `warn`；启动时读取 `XXT_LOG=off|error|warn|info|debug|trace`（非法值回退 `warn`）。密码、cookie、token、key、答案、手机号、经纬度、地址、context 等字段不输出；白名单字段值与消息文本中的 URL 凭据 / 查询串与敏感键值均会打码；stdout 不写日志。
 - `xxt --config ... doctor` 检查 db、临时目录、主密钥加解密；加 `--probe` 才发一次平台请求。
 
 ## 3 备份与恢复

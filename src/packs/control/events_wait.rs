@@ -11,7 +11,7 @@
 //! 注入的 [`Waiter`]，测试不真睡。每页至多 [`EVENTS_PAGE_LIMIT`] 条，超时或无事件返回
 //! 空 `events` 与 `next_cursor`。
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -121,6 +121,9 @@ pub async fn wait_events_with(
         other => other.unwrap_or(EVENTS_WAIT_DEFAULT_SECS),
     };
     let now = ctx.now();
+    let started = Instant::now();
+    let metrics = crate::kernel::metrics::metrics_for_path(ctx.store.path());
+    let mut events_rx = crate::kernel::events::global_event_notify().subscribe();
     let cutoff = now.saturating_sub(EVENTS_RETENTION_SECS);
     let latest_at_start = ctx
         .store
@@ -143,7 +146,7 @@ pub async fn wait_events_with(
         (None, None) => latest_at_start,
     };
 
-    let mut waited: u32 = 0;
+    let mut remaining = Duration::from_secs(u64::from(timeout_s));
     loop {
         if after_arg.is_some() {
             check_truncated(ctx, profile_id, after, cutoff)?;
@@ -168,26 +171,32 @@ pub async fn wait_events_with(
                 .iter()
                 .map(event_record)
                 .collect::<Result<Vec<_>, _>>()?;
+            if let Some(metrics) = &metrics {
+                metrics.record_events_wait("event", started.elapsed().as_secs_f64());
+            }
             return Ok(EventsPage {
                 schema_version: EventsVersion,
                 events: records,
                 next_cursor,
             });
         }
-        if waited >= timeout_s {
+        if remaining.is_zero() {
             let latest = ctx
                 .store
                 .latest_event_seq(profile_id)
                 .map_err(KernelError::from)?;
+            if let Some(metrics) = &metrics {
+                metrics.record_events_wait("timeout", started.elapsed().as_secs_f64());
+            }
             return Ok(EventsPage {
                 schema_version: EventsVersion,
                 events: Vec::new(),
                 next_cursor: latest.max(after),
             });
         }
-        let step = EVENTS_WAIT_POLL_SECS.min(timeout_s - waited);
-        waiter.wait(Duration::from_secs(u64::from(step))).await;
-        waited += step;
+        let step = remaining.min(Duration::from_secs(u64::from(EVENTS_WAIT_POLL_SECS)));
+        let waited = waiter.wait_for_event(step, &mut events_rx).await;
+        remaining = remaining.saturating_sub(waited);
     }
 }
 

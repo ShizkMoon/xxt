@@ -6,8 +6,11 @@
 //! 或「有投递无事件」）。outbox 的实际 HTTP 投递、重试与死信留给 serve 的 dispatcher。
 //!
 //! 时间口径是 Unix 整秒；outbox 行的 `next_at` 初始为写入时刻（立即可投递）。
+//!
+//! 事件提交后经 [`global_event_notify`] 唤醒同进程长轮询等待者；通知必须在事务提交后发出，
+//! 等待者则在首次查询前订阅（generation 语义），因此不会丢唤醒。
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use serde_json::Value;
@@ -299,6 +302,7 @@ pub fn append(
     let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate)?;
     let event = append_in_tx(&tx, profile_id, run_id, payload, notify, now)?;
     tx.commit()?;
+    notify_event_written();
     Ok(event)
 }
 
@@ -341,6 +345,17 @@ impl Default for EventNotify {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// 进程内共享的事件唤醒器：serve 的长轮询、`events.wait` 与内核写路径共用同一实例。
+pub fn global_event_notify() -> Arc<EventNotify> {
+    static GLOBAL: OnceLock<Arc<EventNotify>> = OnceLock::new();
+    Arc::clone(GLOBAL.get_or_init(|| Arc::new(EventNotify::new())))
+}
+
+/// 提交事件后调用（必须在事务提交之后）：唤醒同一进程内所有长轮询等待者。
+pub fn notify_event_written() {
+    global_event_notify().notify();
 }
 
 /// 库里的 `events` 行 → 安全的事件记录：负载再校验一次 schema / 敏感键，畸形行不输出。

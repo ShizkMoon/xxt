@@ -7,8 +7,8 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,7 @@ use crate::kernel::config::Config;
 use crate::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
 use crate::kernel::error::KernelError;
 use crate::kernel::events::{event_record, EventNotify};
+use crate::kernel::metrics::{Metrics, RunStateCounts};
 use crate::kernel::runs::Runs;
 use crate::kernel::services::RuntimeServices;
 use crate::kernel::store::{ApiKey, ApiScope, Store};
@@ -55,63 +56,6 @@ const HEADER_READ_TIMEOUT_SECS: u64 = 10;
 const COMMAND_BODY_TIMEOUT_SECS: u64 = 15;
 /// blob 上传请求体读取总超时（秒）。
 const UPLOAD_TOTAL_TIMEOUT_SECS: u64 = 300;
-
-/// 进程内 Prometheus 计数器（无 profile/key 标签，避免泄露数据）。
-#[derive(Debug)]
-struct Metrics {
-    start: Instant,
-    requests: AtomicU64,
-    errors: AtomicU64,
-    rate_limited: AtomicU64,
-    commands: AtomicU64,
-    active_connections: AtomicU64,
-}
-
-impl Metrics {
-    fn new() -> Self {
-        Self {
-            start: Instant::now(),
-            requests: AtomicU64::new(0),
-            errors: AtomicU64::new(0),
-            rate_limited: AtomicU64::new(0),
-            commands: AtomicU64::new(0),
-            active_connections: AtomicU64::new(0),
-        }
-    }
-
-    fn render(&self, ready: bool) -> String {
-        let uptime = self.start.elapsed().as_secs();
-        let ready_value = u8::from(ready);
-        format!(
-            "# HELP xxt_uptime_seconds Process uptime in seconds.\n\
-             # TYPE xxt_uptime_seconds gauge\n\
-             xxt_uptime_seconds {uptime}\n\
-             # HELP xxt_ready Whether serve startup self-check completed.\n\
-             # TYPE xxt_ready gauge\n\
-             xxt_ready {ready_value}\n\
-             # HELP xxt_requests_total HTTP requests handled.\n\
-             # TYPE xxt_requests_total counter\n\
-             xxt_requests_total {}\n\
-             # HELP xxt_errors_total HTTP responses with 4xx/5xx status.\n\
-             # TYPE xxt_errors_total counter\n\
-             xxt_errors_total {}\n\
-             # HELP xxt_rate_limited_total Requests rejected by per-key token bucket.\n\
-             # TYPE xxt_rate_limited_total counter\n\
-             xxt_rate_limited_total {}\n\
-             # HELP xxt_commands_total POST /v1/commands invocations.\n\
-             # TYPE xxt_commands_total counter\n\
-             xxt_commands_total {}\n\
-             # HELP xxt_active_connections Active HTTP connections.\n\
-             # TYPE xxt_active_connections gauge\n\
-             xxt_active_connections {}\n",
-            self.requests.load(Ordering::Relaxed),
-            self.errors.load(Ordering::Relaxed),
-            self.rate_limited.load(Ordering::Relaxed),
-            self.commands.load(Ordering::Relaxed),
-            self.active_connections.load(Ordering::Relaxed),
-        )
-    }
-}
 
 struct Bucket {
     tokens: f64,
@@ -170,7 +114,8 @@ pub(crate) struct HttpState {
     pub(crate) ready: Arc<AtomicBool>,
     pub(crate) metrics_enabled: bool,
     limiter: Mutex<RateLimiter>,
-    metrics: Metrics,
+    metrics: Arc<Metrics>,
+    run_state_counts: Mutex<RunStateCounts>,
 }
 
 impl HttpState {
@@ -188,6 +133,7 @@ impl HttpState {
     ) -> Self {
         let rate = RateLimiter::new(config.limits.api_rate_per_min);
         let cas = Cas::with_limits(temp.clone(), cas_limits);
+        let metrics = services.gate.metrics();
         Self {
             db_path,
             temp,
@@ -199,7 +145,8 @@ impl HttpState {
             ready,
             metrics_enabled,
             limiter: Mutex::new(rate),
-            metrics: Metrics::new(),
+            metrics,
+            run_state_counts: Mutex::new(RunStateCounts::default()),
         }
     }
 
@@ -209,7 +156,7 @@ impl HttpState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Err(after_s) = limiter.check(&key.id, Instant::now()) {
-            self.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+            self.metrics.inc_rate_limited();
             return Err(
                 KernelError::new(ErrorCode::RateLimited, "请求超过该 API key 的速率上限")
                     .with_next(NextStep::Retry { after_s })
@@ -239,7 +186,7 @@ pub(crate) async fn run_http_server(
                         match Arc::clone(&connection_limit).try_acquire_owned() {
                             Ok(permit) => {
                                 let metrics = &state.metrics;
-                                metrics.active_connections.fetch_add(1, Ordering::Relaxed);
+                                metrics.connection_opened();
                                 let active = ActiveGuard {
                                     state: Arc::clone(&state),
                                 };
@@ -269,7 +216,7 @@ pub(crate) async fn run_http_server(
                                 });
                             }
                             Err(_) => {
-                                state.metrics.errors.fetch_add(1, Ordering::Relaxed);
+                                state.metrics.inc_errors();
                                 tokio::spawn(async move {
                                     use tokio::io::AsyncWriteExt as _;
                                     let mut stream = stream;
@@ -325,10 +272,7 @@ struct ActiveGuard {
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        self.state
-            .metrics
-            .active_connections
-            .fetch_sub(1, Ordering::Relaxed);
+        self.state.metrics.connection_closed();
     }
 }
 
@@ -361,13 +305,82 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+fn route_label(path: &str) -> &'static str {
+    if path == "/healthz" {
+        return "healthz";
+    }
+    if path == "/readyz" {
+        return "readyz";
+    }
+    if path == "/metrics" {
+        return "metrics";
+    }
+    if path == "/v1/manifest" {
+        return "manifest";
+    }
+    if path == "/v1/events" {
+        return "events";
+    }
+    if path.starts_with("/v1/schema/") {
+        return "schema";
+    }
+    if path.starts_with("/v1/commands/") {
+        return "command";
+    }
+    if path.starts_with("/v1/runs/") {
+        return "run";
+    }
+    if path.starts_with("/v1/blobs/") {
+        return "blob";
+    }
+    "other"
+}
+
+/// scrape 时读 runs 状态计数的锁等待上限，与 Store 连接配置一致（毫秒）。
+const RUN_STATE_READ_BUSY_TIMEOUT_MS: u64 = 5000;
+
+/// scrape 时读 runs 状态计数；读失败向上传递，由调用方保留上次成功值。
+fn read_run_state_counts(db_path: &Path) -> Result<RunStateCounts, rusqlite::Error> {
+    let mut counts = RunStateCounts::default();
+    let conn =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(Duration::from_millis(RUN_STATE_READ_BUSY_TIMEOUT_MS))?;
+    let mut stmt = conn.prepare("SELECT state, COUNT(*) FROM runs GROUP BY state")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    for row in rows {
+        let (state, count) = row?;
+        counts.add(&state, count.max(0) as u64);
+    }
+    Ok(counts)
+}
+
+/// 读取 runs 状态计数并更新缓存；失败时写安全 warn 并沿用上一次成功值。
+fn cached_run_state_counts(cache: &Mutex<RunStateCounts>, db_path: &Path) -> RunStateCounts {
+    match read_run_state_counts(db_path) {
+        Ok(counts) => {
+            *cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = counts;
+            counts
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "读取 runs 状态计数失败，沿用上次成功值");
+            *cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+    }
+}
+
 async fn handle_request(
     state: Arc<HttpState>,
     peer: SocketAddr,
     req: Request<hyper::body::Incoming>,
 ) -> Result<Response<ServeBody>, Infallible> {
     let request_id = random_hex(16);
-    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    let started = Instant::now();
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
@@ -376,9 +389,13 @@ async fn handle_request(
         Ok(response) => response,
         Err(err) => error_response(&err),
     };
-    if response.status().is_client_error() || response.status().is_server_error() {
-        state.metrics.errors.fetch_add(1, Ordering::Relaxed);
-    }
+    let status = response.status();
+    state.metrics.record_http_request(
+        method.as_str(),
+        route_label(&path),
+        status.as_u16(),
+        started.elapsed(),
+    );
     if let Ok(value) = hyper::header::HeaderValue::from_str(&request_id) {
         response.headers_mut().insert("x-xxt-request-id", value);
     }
@@ -554,7 +571,8 @@ async fn metrics_route(
         }
     }
     let ready = state.ready.load(Ordering::SeqCst);
-    let text = state.metrics.render(ready);
+    let run_counts = cached_run_state_counts(&state.run_state_counts, &state.db_path);
+    let text = state.metrics.render(ready, &run_counts);
     let mut response = Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
@@ -689,7 +707,7 @@ async fn command_route(
         serde_json::from_slice(&body)
             .map_err(|err| KernelError::invalid_args(format!("请求体不是合法 JSON：{err}")))?
     };
-    state.metrics.commands.fetch_add(1, Ordering::Relaxed);
+    state.metrics.inc_command();
     let store = Store::open(&state.db_path).map_err(KernelError::from)?;
     let mut ctx = Context::new(
         store,
@@ -936,12 +954,12 @@ async fn events_route(
             let store = store;
             let mut rx = state_clone.events.subscribe();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(u64::from(wait));
-            let mut first_query = true;
+            let replay_only = wait == 0;
             loop {
                 if tx.is_closed() {
                     break;
                 }
-                if !first_query && tokio::time::Instant::now() >= deadline {
+                if !replay_only && tokio::time::Instant::now() >= deadline {
                     break;
                 }
                 if let Some(after) = after_arg {
@@ -962,13 +980,10 @@ async fn events_route(
                     Err(_) => break,
                 };
                 if !events.is_empty() {
-                    // wait=0 的首次回放必须在截止时刻前完整送出（即使即时到期）；
-                    // 其余批次及持续到来的事件仍检查客户端断开与截止时间。
-                    let replay_batch = first_query && wait == 0;
                     let mut send_failed = false;
                     for event in &events {
                         if tx.is_closed()
-                            || (!replay_batch && tokio::time::Instant::now() >= deadline)
+                            || (!replay_only && tokio::time::Instant::now() >= deadline)
                         {
                             send_failed = true;
                             break;
@@ -994,13 +1009,15 @@ async fn events_route(
                         }
                         cursor = record.seq;
                     }
-                    first_query = false;
                     if send_failed {
                         break;
                     }
+                    // wait=0：继续分页取完剩余事件再结束；wait>0：继续等待后续事件。
                     continue;
                 }
-                first_query = false;
+                if replay_only {
+                    break;
+                }
                 let now_instant = tokio::time::Instant::now();
                 if now_instant >= deadline {
                     break;
@@ -1433,4 +1450,53 @@ fn method_not_allowed() -> Response<ServeBody> {
         .header("allow", "GET")
         .body(ServeBody::full("仅支持 GET"))
         .unwrap_or_else(|_| Response::new(ServeBody::empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::store::{NewProfile, NewRun, RunKind, Store};
+
+    #[test]
+    fn run_state_counts_failure_keeps_last_successful_gauge() {
+        let dir = std::env::temp_dir().join(format!("xxt-http-run-counts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("xxt.db");
+        {
+            let mut store = Store::open(&db).unwrap();
+            let profile = store
+                .create_profile(
+                    NewProfile {
+                        phone: "13800000000".to_string(),
+                        name: String::new(),
+                        uid: "uid-cache".to_string(),
+                        fid: "fid-cache".to_string(),
+                        cookie_blob_enc: vec![1],
+                    },
+                    1,
+                )
+                .unwrap();
+            store
+                .create_run(
+                    NewRun {
+                        id: "run_cache".to_string(),
+                        profile_id: profile.id,
+                        kind: RunKind::Study,
+                        input_digest: "digest-cache".to_string(),
+                        checkpoint: "{}".to_string(),
+                    },
+                    1,
+                )
+                .unwrap();
+        }
+        let cache = Mutex::new(RunStateCounts::default());
+        let first = cached_run_state_counts(&cache, &db);
+        assert_eq!(first.running, 1);
+
+        let missing = dir.join("missing").join("xxt.db");
+        let second = cached_run_state_counts(&cache, &missing);
+        assert_eq!(second, first, "读取失败时沿用上次成功值");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

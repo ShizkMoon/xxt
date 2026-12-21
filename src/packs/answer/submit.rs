@@ -643,6 +643,7 @@ fn finish_result(
     }
     tx.commit()
         .map_err(crate::kernel::store::StoreError::from)?;
+    crate::kernel::events::notify_event_written();
     Ok(result)
 }
 
@@ -1166,6 +1167,7 @@ fn finalize_handoff(
     }
     tx.commit()
         .map_err(crate::kernel::store::StoreError::from)?;
+    crate::kernel::events::notify_event_written();
     Ok(result)
 }
 
@@ -1492,6 +1494,7 @@ fn confirm_reconciled(
     }
     tx.commit()
         .map_err(crate::kernel::store::StoreError::from)?;
+    crate::kernel::events::notify_event_written();
     Ok(result)
 }
 
@@ -1590,6 +1593,7 @@ fn unknown_reconciled(
     }
     tx.commit()
         .map_err(crate::kernel::store::StoreError::from)?;
+    crate::kernel::events::notify_event_written();
     Ok(result)
 }
 

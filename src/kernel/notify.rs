@@ -383,6 +383,14 @@ pub async fn dispatch_once(
             }
         }
     };
+    let outcome_label = match &outcome {
+        OutboxOutcome::Delivered => "delivered",
+        OutboxOutcome::Retry { .. } => "retry",
+        OutboxOutcome::Dead { .. } => "dead",
+    };
+    if let Some(metrics) = crate::kernel::metrics::metrics_for_path(store.path()) {
+        metrics.record_outbox_delivery(outcome_label, delivery_started.elapsed().as_secs_f64());
+    }
     let finished = store
         .finish_outbox(entry.id, attempt, outcome, finish_now)
         .map_err(KernelError::from)?;

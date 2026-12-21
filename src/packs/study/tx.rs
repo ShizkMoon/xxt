@@ -88,6 +88,7 @@ pub(crate) fn wait_run(
     }
     let updated = run_in(&tx, run_id)?.ok_or_else(|| KernelError::internal("找不到 run"))?;
     tx.commit().map_err(db_err)?;
+    crate::kernel::events::notify_event_written();
     Ok(updated)
 }
 

@@ -3566,3 +3566,32 @@ async fn events_cursor_and_run_state_stay_consistent_across_pause_and_claim() {
     );
     assert_eq!(claim.events_cursor, 2);
 }
+
+#[tokio::test]
+async fn study_pause_commit_notifies_global_event_notify() {
+    let env = Env::new("pause-notify");
+    let profile = env.create_profile("13800002099", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_choice_html()).await;
+
+    let notify = xxt::kernel::events::global_event_notify();
+    let mut rx = notify.subscribe();
+    let _ = rx.borrow_and_update();
+
+    invoke(
+        &env,
+        profile.id,
+        "study.pause",
+        json!({"run": run_id, "reason": "manual"}),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        rx.has_changed().unwrap(),
+        "study.pause 事务提交后应通知全局事件唤醒器"
+    );
+    tokio::time::timeout(std::time::Duration::from_millis(100), rx.changed())
+        .await
+        .expect("通知应在 100 ms 内到达")
+        .expect("通知通道应保持打开");
+}

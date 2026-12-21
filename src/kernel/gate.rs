@@ -32,6 +32,7 @@ use rand::{Rng as _, SeedableRng as _};
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::kernel::error::{ErrorCode, KernelError, NextStep};
+use crate::kernel::metrics::{self, Metrics};
 use crate::kernel::store::Store;
 
 /// 抖动种子：固定值让节奏可复现；只有 Page / List / Media 有抖动。
@@ -220,6 +221,7 @@ pub struct Gate {
     budgets: [Budget; 6],
     jitter: Mutex<StdRng>,
     in_flight: Arc<AtomicUsize>,
+    metrics: Arc<Metrics>,
 }
 
 impl std::fmt::Debug for Gate {
@@ -248,13 +250,37 @@ impl Gate {
         clock: Arc<dyn GateClock>,
         budgets: [Budget; 6],
     ) -> Self {
+        let metrics = metrics::metrics_for_path(store.path()).unwrap_or_else(|| {
+            let metrics = Arc::new(Metrics::new());
+            metrics::register_metrics_for_path(store.path(), &metrics);
+            metrics
+        });
         Self {
             store: Mutex::new(store),
             clock,
             budgets,
             jitter: Mutex::new(StdRng::seed_from_u64(JITTER_SEED)),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            metrics,
         }
+    }
+
+    /// 与调用方共享的指标实例（HTTP `/metrics` 与内核写路径读同一份）。
+    pub fn metrics(&self) -> Arc<Metrics> {
+        Arc::clone(&self.metrics)
+    }
+
+    /// 替换指标实例并重新登记到本 Gate 的数据库路径（测试注入用）。
+    pub fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        {
+            let store = self
+                .store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            metrics::register_metrics_for_path(store.path(), &metrics);
+        }
+        self.metrics = metrics;
+        self
     }
 
     /// 只替换预算表（给测试用）。
@@ -300,9 +326,12 @@ impl Gate {
             }
         }
         if let Some((until_ms, strikes)) = active_backoff {
+            let wait_ms = until_ms.saturating_sub(now);
+            self.metrics
+                .record_gate_wait("backoff", wait_ms as f64 / 1000.0);
             return Err(GateError::Backoff {
                 until_ms,
-                wait_ms: until_ms.saturating_sub(now),
+                wait_ms,
                 strikes,
             });
         }
@@ -310,9 +339,12 @@ impl Gate {
         let stored_next_at = class_row.map_or(0, |row| row.next_at);
         let stored_strikes = class_row.map_or(0, |row| row.strikes);
         if stored_next_at > now {
+            let wait_ms = stored_next_at.saturating_sub(now);
+            self.metrics
+                .record_gate_wait("wait", wait_ms as f64 / 1000.0);
             return Err(GateError::Wait {
                 until_ms: stored_next_at,
-                wait_ms: stored_next_at.saturating_sub(now),
+                wait_ms,
             });
         }
 

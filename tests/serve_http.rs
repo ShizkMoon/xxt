@@ -1113,7 +1113,7 @@ async fn http_events_replay_filter_truncation_long_poll_and_stream() {
         vec![live_event.seq]
     );
 
-    // 长轮询兜底：不调用 Notify，靠 DB 小间隔轮询也返回新事件。
+    // 长轮询兜底：绕过通知直接写 events 表，靠 DB 100 ms 小间隔轮询也能在 ≤200 ms 内返回。
     let cursor2 = live_event.seq;
     let wait_url2 = format!("{base}/v1/events?after={cursor2}&wait=4");
     let wait_client2 = client.clone();
@@ -1124,25 +1124,31 @@ async fn http_events_replay_filter_truncation_long_poll_and_stream() {
         (resp.status().as_u16(), response_json(resp).await)
     });
     wait_event_waiters(&handle, baseline_waiters2 + 1).await;
-    let polled_event = {
-        let mut store = env.open_store();
-        append(
-            &mut store,
-            profile,
-            None,
-            &EventPayload::RunDone(RunEventData::default()),
-            &notify,
-            unix_now(),
+    let started_fallback = std::time::Instant::now();
+    let polled_seq = {
+        let db_path = env.locations.data_dir.join("xxt.db");
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        let payload = serde_json::to_string(&RunEventData::default()).unwrap();
+        conn.execute(
+            "INSERT INTO events (profile_id, run_id, type, payload, created_at)\n             VALUES (?1, NULL, 'run.done', ?2, ?3)",
+            rusqlite::params![profile, payload, unix_now()],
         )
-        .unwrap()
+        .unwrap();
+        conn.last_insert_rowid()
     };
     let (status2, polled_body) = tokio::time::timeout(Duration::from_secs(2), wait_future2)
         .await
         .expect("long poll DB fallback")
         .unwrap();
+    let fallback_elapsed = started_fallback.elapsed();
+    assert!(
+        fallback_elapsed <= Duration::from_millis(200),
+        "无通知兜底唤醒耗时 {:?}，应接近 100 ms 轮询上限",
+        fallback_elapsed
+    );
     assert_eq!(status2, 200);
     let polled_page: EventsPage = serde_json::from_value(polled_body).unwrap();
-    assert_eq!(polled_page.events[0].seq, polled_event.seq);
+    assert_eq!(polled_page.events[0].seq, polled_seq);
 
     // stream=1 NDJSON 回放：after 游标 + run 过滤，wait=0 读完即断流。
     let stream_resp = get(
@@ -1175,7 +1181,7 @@ async fn http_events_replay_filter_truncation_long_poll_and_stream() {
     );
 
     // stream=1 实时 NDJSON：等待期间 append + notify，客户端逐行收到后到 wait 结束关闭。
-    let cursor3 = polled_event.seq;
+    let cursor3 = polled_seq;
     let stream_url = format!("{base}/v1/events?after={cursor3}&stream=1&wait=1");
     let stream_client = client.clone();
     let stream_key = read_bound.clone();
@@ -2444,5 +2450,150 @@ async fn worker_supervisor_recovers_stale_running_and_due_waiting_runs() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    handle.shutdown_and_wait().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_metrics_include_latency_histogram_and_runs_gauge() {
+    let mut env = TestEnv::new("http-metrics-obs");
+    let profile = env.seed_profile("13800000077", "obs-metrics");
+    let handle = env.start().await;
+    let base = handle.base_url();
+    let client = http_client();
+
+    // 造一个 running run，验证 scrape 时按状态统计。
+    {
+        let mut store = env.open_store();
+        let created = Runs::new(&mut store, &env.locations.config.notify)
+            .create_or_reuse(
+                CreateRun {
+                    profile_id: profile,
+                    kind: RunKind::Study,
+                    input_digest: "serve-obs-digest".to_string(),
+                    checkpoint: "{}".to_string(),
+                },
+                unix_now(),
+            )
+            .unwrap();
+        assert!(created.created);
+    }
+
+    let health = get(&client, &format!("{base}/healthz"), None, None).await;
+    assert_eq!(health.status().as_u16(), 200);
+    let missing = get(&client, &format!("{base}/nope"), None, None).await;
+    assert_eq!(missing.status().as_u16(), 404);
+
+    let metrics = get(&client, &format!("{base}/metrics"), None, None).await;
+    assert_eq!(metrics.status().as_u16(), 200);
+    let text = metrics.text().await.unwrap();
+
+    // 既有固定计数器保持兼容。
+    assert!(text.contains("# TYPE xxt_requests_total counter"));
+    assert!(text.contains("xxt_ready 1"));
+
+    // HTTP 延迟直方图：固定低基数标签 + 桶/和/计数。
+    assert!(text.contains("# TYPE xxt_http_request_duration_seconds histogram"));
+    assert!(text.contains("xxt_http_request_duration_seconds_bucket{method=\"GET\",route=\"healthz\",status_class=\"2xx\",le=\"+Inf\"}"));
+    assert!(text.contains("xxt_http_request_duration_seconds_sum{method=\"GET\",route=\"healthz\",status_class=\"2xx\"}"));
+    assert!(text.contains("xxt_http_request_duration_seconds_count{method=\"GET\",route=\"healthz\",status_class=\"2xx\"}"));
+    assert!(text.contains(
+        "xxt_http_requests_total{method=\"GET\",route=\"healthz\",status_class=\"2xx\"}"
+    ));
+    assert!(text.contains("xxt_http_request_duration_seconds_count{method=\"GET\",route=\"other\",status_class=\"4xx\"}"));
+
+    // Prometheus 文本结构校验：每个直方图桶都有 le 标签，且存在 +Inf 桶。
+    let bucket_lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("xxt_http_request_duration_seconds_bucket{"))
+        .collect();
+    assert!(!bucket_lines.is_empty());
+    for line in &bucket_lines {
+        assert!(line.contains("le=\""), "桶缺 le 标签：{line}");
+        assert!(line.split(' ').next_back().unwrap().parse::<u64>().is_ok());
+    }
+
+    // runs 状态 gauge 在 scrape 时由 Store 计算，不漂移。
+    assert!(text.contains("# TYPE xxt_runs gauge"));
+    assert!(text.contains("xxt_runs{state=\"running\"} 1"));
+    assert!(text.contains("xxt_runs{state=\"waiting\"} 0"));
+    assert!(text.contains("xxt_runs{state=\"done\"} 0"));
+    assert!(text.contains("xxt_runs{state=\"failed\"} 0"));
+    assert!(!text.contains("13800000077"));
+
+    handle.shutdown_and_wait().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_events_stream_wait_zero_replays_every_page_without_gaps() {
+    let mut env = TestEnv::new("http-events-stream-pages");
+    let profile = env.seed_profile("13800000033", "events-pages");
+    let handle = env.start().await;
+    let base = handle.base_url();
+    let client = http_client();
+    let read_bound = env.issue_key("read-events-pages", &[ApiScope::Read], Some(profile));
+    let notify = env.locations.config.notify.clone();
+    let now = unix_now();
+
+    let (all_seqs, matching_seqs) = {
+        let mut store = env.open_store();
+        let mut all = Vec::new();
+        let mut matching = Vec::new();
+        for index in 0..150 {
+            let run_id = if index % 3 == 0 {
+                Some("run_page")
+            } else {
+                Some("run_other")
+            };
+            let event = append(
+                &mut store,
+                profile,
+                run_id,
+                &EventPayload::RunDone(RunEventData::default()),
+                &notify,
+                now,
+            )
+            .unwrap();
+            all.push(event.seq);
+            if run_id == Some("run_page") {
+                matching.push(event.seq);
+            }
+        }
+        (all, matching)
+    };
+    assert_eq!(all_seqs.len(), 150);
+    assert_eq!(matching_seqs.len(), 50);
+
+    let parse_seqs = |text: &str| -> Vec<i64> {
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let record: EventRecord = serde_json::from_str(line).unwrap();
+                record.seq
+            })
+            .collect()
+    };
+
+    let response = get(
+        &client,
+        &format!("{base}/v1/events?after=0&stream=1&wait=0"),
+        Some(&read_bound),
+        None,
+    )
+    .await;
+    assert_eq!(response.status().as_u16(), 200);
+    let seqs = parse_seqs(&response.text().await.unwrap());
+    assert_eq!(seqs, all_seqs, "wait=0 流式回放应无遗漏无重复");
+
+    let filtered = get(
+        &client,
+        &format!("{base}/v1/events?after=0&run=run_page&stream=1&wait=0"),
+        Some(&read_bound),
+        None,
+    )
+    .await;
+    assert_eq!(filtered.status().as_u16(), 200);
+    let filtered_seqs = parse_seqs(&filtered.text().await.unwrap());
+    assert_eq!(filtered_seqs, matching_seqs, "run 过滤分页应完整");
+
     handle.shutdown_and_wait().await.unwrap();
 }
