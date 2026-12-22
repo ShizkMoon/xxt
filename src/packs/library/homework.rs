@@ -1,5 +1,7 @@
 //! `homework.*` 五条命令：作业列表、详情、批阅结果、题目契约、题目资产物化。
 
+use std::collections::HashMap;
+
 use schemars::JsonSchema;
 use serde::Deserialize;
 use xxt_core::contract::v2::manifest::{Effect, PauseKind, Scope};
@@ -224,20 +226,28 @@ async fn list_async(
         }),
     };
     let mut rows: Vec<(HomeworkListRow, Option<DateTime>)> = Vec::new();
+    // 同一次列表里重复出现同一作业 URL 时只拉一次详情页（含失败后的 None）。
+    let mut deadlines: HashMap<String, Option<String>> = HashMap::new();
     for item in list.items {
         let pending = is_pending(&item.status);
         if !pending && !args.include_finished {
             continue;
         }
         let deadline = if pending {
-            pending_deadline(
-                &services.platform,
-                &mut ctx.store,
-                profile_id,
-                &item.url,
-                today,
-            )
-            .await?
+            if let Some(cached) = deadlines.get(&item.url) {
+                cached.clone()
+            } else {
+                let value = pending_deadline(
+                    &services.platform,
+                    &mut ctx.store,
+                    profile_id,
+                    &item.url,
+                    today,
+                )
+                .await?;
+                deadlines.insert(item.url.clone(), value.clone());
+                value
+            }
         } else {
             None
         };

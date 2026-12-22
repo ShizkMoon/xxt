@@ -5,18 +5,19 @@
 //! 不含密钥、密钥路径、响应正文或绝对资产路径。
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 use reqwest::multipart::{Form, Part};
 use tokio::io::AsyncReadExt as _;
+use tokio::task::JoinSet;
 use xxt_core::contract::v2::{
     AssetManifest, AssetRole, AssetStatus, ManifestAsset, Question, QuestionSet,
 };
 
-use super::driver::{apply_minimal_env, resolve_program};
+use super::driver::{apply_minimal_env, resolve_program, spawn_with_tree};
 use super::error::AgentError;
 use super::options::AgentOptions;
 use super::workspace::{asset_target, AgentTaskAsset};
@@ -85,9 +86,34 @@ pub fn prompt_with_transcripts(base: &str, assets: &[AgentTaskAsset]) -> String 
     prompt
 }
 
-/// 按配置的后端转写单条音频，返回裁剪首尾空白后的文本。
-///
-/// `timeout` 是已按认领剩余 deadline 截断后的单条转写上限。
+/// 同一次 attempt 内 HTTP 转写的有界并发度。
+pub const MAX_CONCURRENT_TRANSCRIPTIONS: usize = 3;
+
+/// 一次 attempt 中待转写的单条音频（按唯一 sha256 去重后提交）。
+#[derive(Clone, Debug)]
+pub struct TranscribeJob {
+    pub asset: ManifestAsset,
+    pub audio_path: PathBuf,
+    pub bytes: Vec<u8>,
+}
+
+/// 按认领剩余 deadline 与配置上限计算单次转写预算；已过期立即失败。
+pub(crate) fn effective_transcribe_timeout(
+    options: &AgentOptions,
+    deadline: tokio::time::Instant,
+) -> Result<Duration, AgentError> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(AgentError::TranscriptionFailed(
+            "剩余租约时间不足，无法转写音频".to_string(),
+        ));
+    }
+    let configured = Duration::from_millis(options.transcribe.timeout_ms);
+    Ok(configured.min(remaining))
+}
+
+/// 按配置的后端转写单条音频，返回裁剪首尾空白后的文本（仅单元测试直接使用）。
+#[cfg(test)]
 pub async fn transcribe_audio(
     options: &AgentOptions,
     workspace: &Path,
@@ -96,6 +122,26 @@ pub async fn transcribe_audio(
     bytes: Vec<u8>,
     timeout: Duration,
 ) -> Result<String, AgentError> {
+    transcribe_audio_until(
+        options,
+        workspace,
+        audio_path,
+        asset,
+        bytes,
+        tokio::time::Instant::now() + timeout,
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn transcribe_audio_until(
+    options: &AgentOptions,
+    workspace: &Path,
+    audio_path: &Path,
+    asset: &ManifestAsset,
+    bytes: Vec<u8>,
+    deadline: tokio::time::Instant,
+) -> Result<String, AgentError> {
     match options.transcribe.provider {
         crate::kernel::config::TranscribeProvider::None => {
             Err(AgentError::TranscriptionUnavailable(
@@ -103,15 +149,134 @@ pub async fn transcribe_audio(
             ))
         }
         crate::kernel::config::TranscribeProvider::Http => {
-            transcribe_http(options, asset, bytes, timeout).await
+            let timeout = effective_transcribe_timeout(options, deadline)?;
+            let client = build_http_client()?;
+            let bearer = bearer_header(options)?;
+            transcribe_http(&client, bearer.as_ref(), options, asset, bytes, timeout).await
         }
         crate::kernel::config::TranscribeProvider::Command => {
-            transcribe_command(options, workspace, audio_path, timeout).await
+            transcribe_command(options, workspace, audio_path, deadline).await
         }
     }
 }
 
+/// 批量转写当前 attempt 的音频：HTTP 后端复用单个 Client 并限制并发数，结果顺序与输入一致。
+///
+/// 整批用 `timeout_at(deadline)` 包住；每个任务只在获得并发槽后按剩余 deadline 计算预算，
+/// 命中任一错误/超时立即中止其余任务并 fail-closed。command 后端保持串行并杀整棵进程树。
+pub async fn transcribe_batch(
+    options: &AgentOptions,
+    workspace: &Path,
+    jobs: Vec<TranscribeJob>,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<String>, AgentError> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    match tokio::time::timeout_at(
+        deadline,
+        transcribe_batch_inner(options, workspace, jobs, deadline),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(AgentError::TranscriptionFailed(
+            "转写超出认领剩余时间".to_string(),
+        )),
+    }
+}
+
+async fn transcribe_batch_inner(
+    options: &AgentOptions,
+    workspace: &Path,
+    jobs: Vec<TranscribeJob>,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<String>, AgentError> {
+    let total = jobs.len();
+    match options.transcribe.provider {
+        crate::kernel::config::TranscribeProvider::None => {
+            Err(AgentError::TranscriptionUnavailable(
+                "未配置音频转写（[agent.transcribe] provider = \"none\"）".to_string(),
+            ))
+        }
+        crate::kernel::config::TranscribeProvider::Http => {
+            let client = build_http_client()?;
+            let bearer = bearer_header(options)?;
+            let mut iter = jobs.into_iter().enumerate();
+            let mut set = JoinSet::new();
+            let mut results: Vec<Option<String>> = vec![None; total];
+            for _ in 0..MAX_CONCURRENT_TRANSCRIPTIONS.min(total) {
+                if let Some((index, job)) = iter.next() {
+                    spawn_http_task(&mut set, options, &client, &bearer, index, job, deadline);
+                }
+            }
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok(Ok((index, text))) => results[index] = Some(text),
+                    Ok(Err(err)) => {
+                        set.abort_all();
+                        return Err(err);
+                    }
+                    Err(_) => {
+                        set.abort_all();
+                        return Err(AgentError::TranscriptionFailed(
+                            "转写任务异常终止".to_string(),
+                        ));
+                    }
+                }
+                if let Some((index, job)) = iter.next() {
+                    spawn_http_task(&mut set, options, &client, &bearer, index, job, deadline);
+                }
+            }
+            results
+                .into_iter()
+                .map(|value| {
+                    value.ok_or_else(|| AgentError::TranscriptionFailed("转写结果缺失".to_string()))
+                })
+                .collect()
+        }
+        crate::kernel::config::TranscribeProvider::Command => {
+            let mut results = Vec::with_capacity(total);
+            for job in jobs {
+                results
+                    .push(transcribe_command(options, workspace, &job.audio_path, deadline).await?);
+            }
+            Ok(results)
+        }
+    }
+}
+
+fn spawn_http_task(
+    set: &mut JoinSet<Result<(usize, String), AgentError>>,
+    options: &AgentOptions,
+    client: &reqwest::Client,
+    bearer: &Option<HeaderValue>,
+    index: usize,
+    job: TranscribeJob,
+    deadline: tokio::time::Instant,
+) {
+    let client = client.clone();
+    let bearer = bearer.clone();
+    let options = options.clone();
+    set.spawn(async move {
+        // 获得并发槽后才按剩余 deadline 计算预算，避免等待期间预算不递减。
+        let timeout = effective_transcribe_timeout(&options, deadline)?;
+        let text = transcribe_http(
+            &client,
+            bearer.as_ref(),
+            &options,
+            &job.asset,
+            job.bytes,
+            timeout,
+        )
+        .await?;
+        Ok::<(usize, String), AgentError>((index, text))
+    });
+}
+
 async fn transcribe_http(
+    client: &reqwest::Client,
+    bearer: Option<&HeaderValue>,
     options: &AgentOptions,
     asset: &ManifestAsset,
     bytes: Vec<u8>,
@@ -131,10 +296,9 @@ async fn transcribe_http(
     if let Some(language) = &config.language {
         form = form.text("language", language.clone());
     }
-    let client = build_http_client(timeout)?;
-    let mut request = client.post(&config.url).multipart(form);
-    if let Some(bearer) = bearer_header(options)? {
-        request = request.header(AUTHORIZATION, bearer);
+    let mut request = client.post(&config.url).timeout(timeout).multipart(form);
+    if let Some(bearer) = bearer {
+        request = request.header(AUTHORIZATION, bearer.clone());
     }
     let mut response = request.send().await.map_err(http_request_error)?;
     let status = response.status();
@@ -176,14 +340,13 @@ async fn transcribe_http(
     finish_text(body, "转写响应")
 }
 
-fn build_http_client(timeout: Duration) -> Result<reqwest::Client, AgentError> {
+fn build_http_client() -> Result<reqwest::Client, AgentError> {
     // reqwest 用 rustls-no-provider；装入 ring provider，重复安装忽略。
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(timeout.min(Duration::from_secs(10)))
-        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(10))
         .build()
         .map_err(|_| AgentError::TranscriptionFailed("无法创建转写 HTTP 客户端".to_string()))
 }
@@ -229,7 +392,7 @@ async fn transcribe_command(
     options: &AgentOptions,
     workspace: &Path,
     audio_path: &Path,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<String, AgentError> {
     let config = &options.transcribe;
     let Some(program) = config.argv.first().filter(|value| !value.is_empty()) else {
@@ -240,6 +403,8 @@ async fn transcribe_command(
     let resolved = resolve_program(Path::new(program)).ok_or_else(|| {
         AgentError::TranscriptionFailed(format!("找不到转写命令可执行文件：{program}"))
     })?;
+    let timeout = effective_transcribe_timeout(options, deadline)?;
+    let command_deadline = tokio::time::Instant::now() + timeout;
     let audio = audio_path.to_string_lossy();
     let workspace_text = workspace.to_string_lossy();
     let expand = |value: &str| {
@@ -256,32 +421,47 @@ async fn transcribe_command(
         .stderr(Stdio::null())
         .kill_on_drop(true);
     apply_minimal_env(&mut command, options)?;
-    let mut child = command
-        .spawn()
-        .map_err(|_| AgentError::TranscriptionFailed("无法启动转写命令".to_string()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| AgentError::TranscriptionFailed("转写命令缺少 stdout 管道".to_string()))?;
+    let (mut child, tree) = spawn_with_tree(
+        command,
+        |err| AgentError::TranscriptionFailed(format!("无法启动转写命令：{err}")),
+        |message| AgentError::TranscriptionFailed(format!("转写命令进程控制失败：{message}")),
+    )
+    .await?;
+    let stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            tree.kill_and_wait().await;
+            return Err(AgentError::TranscriptionFailed(
+                "转写命令缺少 stdout 管道".to_string(),
+            ));
+        }
+    };
     let limit = usize::try_from(config.max_output_bytes).unwrap_or(usize::MAX);
     let reader = tokio::spawn(read_limited(stdout, limit));
-    let deadline = tokio::time::Instant::now() + timeout;
     let timed_out =
         || AgentError::TranscriptionFailed(format!("转写命令超时（{} ms）", timeout.as_millis()));
-    let status = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(status)) => status,
+    let status = match tokio::time::timeout_at(command_deadline, child.wait()).await {
+        Ok(Ok(status)) => {
+            // 正常退出也可能留下后台孙进程；先强杀并等待整棵树退出再读输出。
+            tree.kill_and_wait().await;
+            drop(tree);
+            status
+        }
         Ok(Err(_)) => {
+            tree.kill_and_wait().await;
             return Err(AgentError::TranscriptionFailed(
                 "等待转写命令失败".to_string(),
             ));
         }
         Err(_) => {
-            let _ = child.kill().await;
+            tree.terminate_signal().await;
             let _ = child.wait().await;
+            tree.wait_for_exit().await;
+            drop(tree);
             return Err(timed_out());
         }
     };
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let remaining = command_deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
         return Err(timed_out());
     }
@@ -420,6 +600,28 @@ mod tests {
             let _ = socket.shutdown().await;
         });
         format!("http://{addr}/v1/audio/transcriptions")
+    }
+
+    #[tokio::test]
+    async fn expired_deadline_fails_immediately_without_request() {
+        let bytes = b"ID3-EXPIRED-AUDIO";
+        let options = http_options("http://127.0.0.1:1/v1/audio/transcriptions", None);
+        let deadline =
+            tokio::time::Instant::from_std(std::time::Instant::now() - Duration::from_millis(1));
+        let job = TranscribeJob {
+            asset: test_asset(bytes),
+            audio_path: PathBuf::from("workspace/assets/a.mp3"),
+            bytes: bytes.to_vec(),
+        };
+        let started = tokio::time::Instant::now();
+        let err = transcribe_batch(&options, Path::new("workspace"), vec![job], deadline)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentError::TranscriptionFailed(_)), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "过期 deadline 不应发起请求或等待"
+        );
     }
 
     #[tokio::test]

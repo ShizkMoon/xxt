@@ -103,13 +103,30 @@ impl Report<'_> {
         self.params_with_dtype(now_ms, "Video")
     }
 
-    /// 同 [`Report::params`]，但 `dtype` 可换（音频链的 `dtype`/`clipTime` 未独立取证，
-    /// 默认仍发已取证的 `Video` 形态；调用方只能按证据参数化，且完成判据始终是
-    /// 服务端 `isPassed`）。参数顺序与 16 个键保持不变。
+    /// 同 [`Report::params`]，但 `dtype` 可换（音频链的 `dtype` 证据见
+    /// `chaoxing/api/base.py:699` 与 `main.py:284`：音频发 `Audio`）。
+    /// 参数顺序与 16 个键保持不变。
     pub fn params_with_dtype(&self, now_ms: u128, dtype: &str) -> Vec<(String, String)> {
+        self.params_with_options(
+            now_ms,
+            &ReportOptions {
+                dtype,
+                ..ReportOptions::default()
+            },
+        )
+    }
+
+    /// 带卡片可选上报参数的完整形态。基础 16 键及其顺序固定；`attDuration` /
+    /// `attDurationEnc` 只在卡片有真值时追加（`base.py:713-717`），`rt` 可由调用方
+    /// 按卡片 `property.rt` / `otherInfo -rt_d|-rt_1` 传入，缺省保持 `0.9`。
+    pub fn params_with_options(
+        &self,
+        now_ms: u128,
+        options: &ReportOptions<'_>,
+    ) -> Vec<(String, String)> {
         let pair = |key: &str, value: String| (key.to_owned(), value);
         let other_info = self.other_info.split('&').next().unwrap_or_default();
-        vec![
+        let mut params = vec![
             pair("clazzId", self.clazz_id.to_owned()),
             pair("playingTime", self.playing_secs.to_string()),
             pair("duration", self.duration_secs.to_string()),
@@ -122,11 +139,48 @@ impl Report<'_> {
             pair("isdrag", self.isdrag.to_string()),
             pair("view", "pc".to_owned()),
             pair("enc", self.enc()),
-            pair("rt", "0.9".to_owned()),
-            pair("videoFaceCaptureEnc", String::new()),
-            pair("dtype", dtype.to_owned()),
+            pair("rt", options.rt.unwrap_or("0.9").to_owned()),
+            pair(
+                "videoFaceCaptureEnc",
+                options
+                    .video_face_capture_enc
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+            pair("dtype", options.dtype.to_owned()),
             pair("_t", now_ms.to_string()),
-        ]
+        ];
+        for (key, value) in [
+            ("attDuration", options.att_duration),
+            ("attDurationEnc", options.att_duration_enc),
+        ] {
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                params.push(pair(key, value.to_owned()));
+            }
+        }
+        params
+    }
+}
+
+/// 卡片透传给媒体上报的可选字段；默认值与既有 16 参数协议一致。
+#[derive(Debug, Clone, Copy)]
+pub struct ReportOptions<'a> {
+    pub dtype: &'a str,
+    pub rt: Option<&'a str>,
+    pub att_duration: Option<&'a str>,
+    pub att_duration_enc: Option<&'a str>,
+    pub video_face_capture_enc: Option<&'a str>,
+}
+
+impl Default for ReportOptions<'_> {
+    fn default() -> Self {
+        Self {
+            dtype: "Video",
+            rt: None,
+            att_duration: None,
+            att_duration_enc: None,
+            video_face_capture_enc: None,
+        }
     }
 }
 
@@ -382,5 +436,61 @@ mod tests {
         };
         assert_eq!(value("otherInfo"), "nodeId_1-cpi_100000002-enc_abc");
         assert_eq!(value("courseId"), "300000001");
+    }
+
+    #[test]
+    fn report_options_append_only_present_optional_fields_and_override_rt() {
+        let report = Report {
+            clazz_id: "1122334",
+            course_id: "23456789",
+            job_id: "9001",
+            object_id: "a0b1c2d3e4f5061728394a5b6c7d8e9f",
+            user_id: "100000001",
+            playing_secs: 30,
+            duration_secs: 60,
+            isdrag: 3,
+            other_info: "nodeId_1-cpi_100000002-rt_1&courseId=23456789",
+        };
+        let base = report.params_with_dtype(1_700_000_000_000, "Audio");
+        assert_eq!(base.len(), 16);
+        assert_eq!(base[12].1, "0.9", "缺省 rt");
+        assert_eq!(base[13].1, "", "videoFaceCaptureEnc 空值也发");
+        assert_eq!(base[14].1, "Audio");
+
+        let full = report.params_with_options(
+            1_700_000_000_000,
+            &ReportOptions {
+                dtype: "Video",
+                rt: Some("1"),
+                att_duration: Some("60"),
+                att_duration_enc: Some("att-enc"),
+                video_face_capture_enc: Some("face-enc"),
+            },
+        );
+        let value = |name: &str| {
+            full.iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+                .unwrap_or_default()
+        };
+        assert_eq!(full.len(), 18);
+        assert_eq!(value("rt"), "1");
+        assert_eq!(value("videoFaceCaptureEnc"), "face-enc");
+        assert_eq!(value("attDuration"), "60");
+        assert_eq!(value("attDurationEnc"), "att-enc");
+        assert_eq!(value("playingTime"), "30");
+        assert_eq!(value("dtype"), "Video");
+
+        let empty_optional = report.params_with_options(
+            1_700_000_000_000,
+            &ReportOptions {
+                dtype: "Video",
+                rt: Some("0.9"),
+                att_duration: Some(""),
+                att_duration_enc: None,
+                video_face_capture_enc: None,
+            },
+        );
+        assert_eq!(empty_optional.len(), 16);
     }
 }

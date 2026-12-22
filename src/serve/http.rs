@@ -374,6 +374,30 @@ fn cached_run_state_counts(cache: &Mutex<RunStateCounts>, db_path: &Path) -> Run
     }
 }
 
+/// `/readyz` 的轻量 DB 健康探测：只读打开并检查 `SELECT 1` 与 `user_version`，
+/// 不重跑 `Store::open` 的连接级 PRAGMA/迁移，也不创建缺失的库文件。
+fn check_db_health_readonly(db_path: &Path) -> Result<(), KernelError> {
+    const BUSY_TIMEOUT_MS: u64 = 2_000;
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|err| KernelError::internal(format!("打开数据库失败：{err}")))?;
+    conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
+        .map_err(|err| KernelError::internal(format!("设置 busy_timeout 失败：{err}")))?;
+    conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+        .map_err(|err| KernelError::internal(format!("数据库健康检查失败：{err}")))?;
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|err| KernelError::internal(format!("读取 schema 版本失败：{err}")))?;
+    if version != crate::kernel::store::schema::SCHEMA_VERSION {
+        return Err(KernelError::internal(format!(
+            "数据库 schema 版本不匹配：{version}"
+        )));
+    }
+    Ok(())
+}
+
 async fn handle_request(
     state: Arc<HttpState>,
     peer: SocketAddr,
@@ -423,13 +447,7 @@ async fn route(
         // ready 标志由后台角色监控维护；同时探测 DB 健康，避免进程存活但库不可用时仍报 200。
         let flag_ready = state.ready.load(Ordering::SeqCst);
         let db_ready = if flag_ready {
-            match Store::open(&state.db_path)
-                .map_err(KernelError::from)
-                .and_then(|store| store.check_health().map_err(KernelError::from))
-            {
-                Ok(()) => true,
-                Err(_) => false,
-            }
+            check_db_health_readonly(&state.db_path).is_ok()
         } else {
             false
         };
@@ -664,6 +682,107 @@ fn resolve_profile(
     }
 }
 
+/// 只读短连接解析 profile：在读取慢 body 前完成错误顺序与 profile 校验，随后立即释放连接。
+fn resolve_profile_readonly(
+    db_path: &Path,
+    key: &ApiKey,
+    header: Option<&str>,
+    required: bool,
+    command_id: &str,
+) -> Result<Option<i64>, KernelError> {
+    use rusqlite::OptionalExtension as _;
+    // 不依赖数据库即可确定的 profile 错误直接返回，不打开任何连接。
+    if key.profile_id.is_none() && header.is_none() {
+        return if required {
+            Err(KernelError::profile_required(command_id))
+        } else {
+            Ok(None)
+        };
+    }
+    if let (Some(bound), Some(raw)) = (key.profile_id, header) {
+        if let Ok(parsed) = raw.parse::<i64>() {
+            if parsed != bound {
+                return Err(KernelError::new(
+                    ErrorCode::Forbidden,
+                    "API key 绑定的 profile 与 X-XXT-Profile 不一致",
+                ));
+            }
+        }
+    }
+    const BUSY_TIMEOUT_MS: u64 = 2_000;
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|err| KernelError::internal(format!("打开数据库失败：{err}")))?;
+    conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
+        .map_err(|err| KernelError::internal(format!("设置 busy_timeout 失败：{err}")))?;
+    let profile_name = |id: i64| -> Result<Option<String>, KernelError> {
+        conn.query_row(
+            "SELECT name FROM profiles WHERE id = ?1",
+            rusqlite::params![id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|err| KernelError::internal(format!("数据库错误：{err}")))
+    };
+    if let Some(bound_id) = key.profile_id {
+        let name = profile_name(bound_id)?.ok_or_else(|| {
+            KernelError::new(
+                ErrorCode::NotFound,
+                format!("API key 绑定的 profile 不存在：{bound_id}"),
+            )
+        })?;
+        if let Some(raw) = header {
+            let matches = raw == bound_id.to_string() || (!name.is_empty() && raw == name);
+            if !matches {
+                return Err(KernelError::new(
+                    ErrorCode::Forbidden,
+                    "API key 绑定的 profile 与 X-XXT-Profile 不一致",
+                ));
+            }
+        }
+        return Ok(Some(bound_id));
+    }
+    let Some(raw) = header else {
+        return if required {
+            Err(KernelError::profile_required(command_id))
+        } else {
+            Ok(None)
+        };
+    };
+    if let Ok(id) = raw.parse::<i64>() {
+        if id > 0 && profile_name(id)?.is_some() {
+            return Ok(Some(id));
+        }
+        return Err(KernelError::new(
+            ErrorCode::NotFound,
+            format!("找不到 profile：{raw}"),
+        ));
+    }
+    let mut stmt = conn
+        .prepare("SELECT id FROM profiles WHERE name <> '' AND name = ?1 ORDER BY id ASC")
+        .map_err(|err| KernelError::internal(format!("数据库错误：{err}")))?;
+    let rows = stmt
+        .query_map(rusqlite::params![raw], |row| row.get::<_, i64>(0))
+        .map_err(|err| KernelError::internal(format!("数据库错误：{err}")))?;
+    let mut matches = Vec::new();
+    for row in rows {
+        matches.push(row.map_err(|err| KernelError::internal(format!("数据库错误：{err}")))?);
+    }
+    match matches.as_slice() {
+        [id] => Ok(Some(*id)),
+        [] => Err(KernelError::new(
+            ErrorCode::NotFound,
+            format!("找不到 profile：{raw}"),
+        )),
+        _ => Err(KernelError::new(
+            ErrorCode::AmbiguousTarget,
+            format!("profile 名称不唯一：{raw}"),
+        )),
+    }
+}
+
 async fn command_route(
     state: &Arc<HttpState>,
     req: Request<hyper::body::Incoming>,
@@ -695,12 +814,26 @@ async fn command_route(
     let requires_profile =
         spec.meta().requires_profile || matches!(id, "account.login" | "temp.clean");
     let header = profile_header(&req)?;
-    let profile_id = {
-        let store = Store::open(&state.db_path).map_err(KernelError::from)?;
-        resolve_profile(&store, key, header.as_deref(), requires_profile, id)?
+    // 先用短生命周期只读连接完成全部 profile 校验并立即释放，profile 错误顺序与旧逻辑一致；
+    // 再读取受限请求体，最后才打开执行用可写连接，慢 body 不会占用 SQLite 连接。
+    let profile_id = match resolve_profile_readonly(
+        &state.db_path,
+        key,
+        header.as_deref(),
+        requires_profile,
+        id,
+    ) {
+        Ok(profile_id) => profile_id,
+        Err(err) => {
+            // 保持 profile 错误先于 body 错误返回；后台排空请求体，避免 HTTP/1 连接在
+            // 响应写出前因未消费 body 被重置（不阻塞响应，也不持有任何 DB 连接）。
+            drain_body_in_background(req.into_body());
+            return Err(err);
+        }
     };
-
     let body = read_body_limited(req.into_body(), MAX_COMMAND_BODY_BYTES).await?;
+    let store = Store::open(&state.db_path).map_err(KernelError::from)?;
+
     let args: Value = if body.is_empty() {
         json!({})
     } else {
@@ -708,7 +841,6 @@ async fn command_route(
             .map_err(|err| KernelError::invalid_args(format!("请求体不是合法 JSON：{err}")))?
     };
     state.metrics.inc_command();
-    let store = Store::open(&state.db_path).map_err(KernelError::from)?;
     let mut ctx = Context::new(
         store,
         state.temp.clone(),
@@ -727,6 +859,22 @@ async fn command_route(
     state.events.notify();
     let value = outcome?;
     json_response(StatusCode::OK, &value)
+}
+
+fn drain_body_in_background(mut body: hyper::body::Incoming) {
+    tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(COMMAND_BODY_TIMEOUT_SECS);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, body.frame()).await {
+                Ok(Some(Ok(_))) => {}
+                _ => break,
+            }
+        }
+    });
 }
 
 async fn read_body_limited(
@@ -930,6 +1078,8 @@ async fn events_route(
     let store = Store::open(&state.db_path).map_err(KernelError::from)?;
     let profile_id = resolve_profile(&store, key, header.as_deref(), true, "events.wait")?
         .ok_or_else(|| KernelError::profile_required("events.wait"))?;
+    // 首次回库前订阅：cursor 查询与首次等待之间写入的事件不会丢掉唤醒。
+    let events_rx = state.events.subscribe();
     let now = unix_now();
     let cutoff = now.saturating_sub(EVENTS_RETENTION_SECS);
     if let Some(after) = params.after {
@@ -945,14 +1095,13 @@ async fn events_route(
 
     if params.stream {
         let (tx, body) = byte_channel();
-        let state_clone = Arc::clone(state);
         let run = params.run.clone();
         let after_arg = params.after;
         let wait = params.wait;
         let stream_cutoff = cutoff;
         tokio::spawn(async move {
             let store = store;
-            let mut rx = state_clone.events.subscribe();
+            let mut rx = events_rx;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(u64::from(wait));
             let replay_only = wait == 0;
             loop {
@@ -1049,7 +1198,7 @@ async fn events_route(
     }
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(u64::from(params.wait));
-    let mut rx = state.events.subscribe();
+    let mut rx = events_rx;
     loop {
         if let Some(after) = params.after {
             check_events_not_truncated(&store, profile_id, after, cutoff)?;

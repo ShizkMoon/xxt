@@ -85,7 +85,15 @@ model = "whisper-1"
 api_key_env = "XXT_TRANSCRIBE_API_KEY"
 ```
 
-转写密钥只写环境变量名或 `0600` 文件路径，不写入配置文件正文、Agent 工作区、日志或错误信息。转写文本仅写入当前 attempt 工作区的 `transcripts/<sha256>.txt`（`0600`），随工作区清理，不进入 CAS、数据库、事件或 pass 输出。`[study] listening_auto = true` 且 `provider = "none"` 时，独立 `xxt agent run` 启动预检失败；内嵌 Agent 启用时 `xxt serve` 启动预检失败。
+转写密钥只写环境变量名或 `0600` 文件路径，不写入配置文件正文、Agent 工作区、日志或错误信息。转写文本仅写入当前 attempt 工作区的 `transcripts/<sha256>.txt`（`0600`），随工作区清理，不进入 CAS、数据库、事件或 pass 输出。`[study] listening_auto = true` 且 `provider = "none"` 时，独立 `xxt agent run` 启动预检失败；内嵌 Agent 启用时 `xxt serve` 启动预检失败。整批转写最多 3 路并发，按音频 `sha256` 去重并受绝对 deadline 约束；`command` 超时或取消会杀整个进程树。
+
+### 视频快进（可选）
+
+默认 `[study.video]`：`mode = "fast"`、`speed_min = 1.6`、`speed_max = 2.0`、`hop_min_secs = 30`、`hop_max_secs = 90`、`jitter_ms = 2000`、`auto_solve = true`、`instant_probe = false`。速度范围 `1.0..=64.0`，hop 范围 `1..=90`，jitter 范围 `0..=3000`，且 `speed_min <= speed_max`。示例见 [xxt.toml.example](xxt.toml.example)。
+
+- 只有显式 `mode = "instant"` 且 `instant_probe = true` 才做一次瞬时探测，失败回退 `fast`；`instant_probe = false` 直接走 `fast`。
+- 媒体上报遇 `403` / `9010` 最多严格恢复 2 次：记录被拒摘要并暂停处理 challenge，解完重新读取 `media_status` 拿新 `dtoken`，摘要变化才继续且不重放旧上报；摘要未变则等待 60 s。
+- 真实证据：2901 s 视频用旧默认 `instant` + 8–16x 上报 30 次仍未 `isPassed`，最终 `Conflict`；91 s 视频 `standard` 1x 四次上报通过；默认 `fast` 1.6–2.0x + 30–90 s hop 已在真实账号 99 秒、339 秒、552 秒视频验证通过：99s 为 3 次上报、约 81–103 秒、进度 1/27→2/27；339s 为 `playing_secs=309/339`、`reports=5`（恢复前 1 次 + 续跑新增 4 次）、`card_page=2`、续跑观察约 86–148s；552s 为 `playing_secs=520/552`、`reports=6`、约 ≤4 分 47 秒；后两者所在课程进度 11/20→13/20（剩余 7 video pending），>552s 长视频与完整 20 点课程未跑完；执行期间无 `waiting(answer)` / `Captcha` / `Risk` / `Auth` / `ParseDrift` / `Unsupported` 错误。
 
 启动前自检（创建数据库、临时目录探测与主密钥自检）：
 
@@ -371,3 +379,5 @@ curl -fsS http://127.0.0.1:7777/readyz
 | 通用 antispider / 9010 挑战无法通过 | 平台安全校验返回 202 错答、302 跳登录或跳风控，或挑战已到错答上限 | 按 `captcha pending` / `captcha answer` 处理；跳登录时先重新登录；现网交互未实测，持续异常保留日志 |
 | `xxt mcp` 返回 `-32602` 或 `-32603` | 工具名未知，或在途 / 待调度调用达到上限（16 / 256） | 核对 `tools/list` 中的工具名；降低并发或等待在途调用完成；诊断看 stderr |
 | 内嵌 Agent 启动预检失败 | `[agent] enabled = true` 且 `listening_auto = true` 但转写 `provider = "none"`、`audio_mode = "native"` 或 driver 不可用 | 配置外部转写 / driver，或关闭 `listening_auto` / `enabled` |
+| 视频任务点长时间 `Conflict` / 未通过 | 旧默认 `instant` + 8–16x 在真实长视频（2901 s）上报 30 次仍未 `isPassed` | 用当前默认 `fast` 1.6–2.0x + 30–90 s hop，先核对平台是否已 `isPassed`；默认 `fast` 已在 99 秒、339 秒、552 秒视频通过，>552s 长视频与完整 20 点课程未跑完（当前 13/20，剩余 7 video pending），勿反复用 `instant` 重试 |
+| 视频上报遇 `403` / `9010` | 平台要求处理 challenge | 保持 `auto_solve = true` 或按 `captcha pending` / `captcha answer` 处理；最多恢复 2 次，摘要不变等待 60 s，不会重放旧上报 |

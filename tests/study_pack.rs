@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use xxt::chaoxing::{encode_cookies, Platform, ReplayReply, ReplayTransport, VerifyDecision};
 use xxt::kernel::cas::Cas;
-use xxt::kernel::config::Config;
+use xxt::kernel::config::{Config, VideoMode};
 use xxt::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
 use xxt::kernel::error::KernelError;
 use xxt::kernel::gate::{Budget, Gate};
@@ -91,7 +91,9 @@ struct Env {
 
 impl Env {
     fn new(tag: &str) -> Self {
-        Self::with_config(tag, Config::default())
+        let mut config = Config::default();
+        config.study.video.mode = VideoMode::Standard;
+        Self::with_config(tag, config)
     }
 
     fn with_config(tag: &str, config: Config) -> Self {
@@ -140,6 +142,13 @@ impl Env {
 
     fn push_ok(&self, body: &str) {
         self.push(ok(body));
+        // 任务卡翻页固定请求 0..=6 共 7 页：合成任务卡后补 6 页空 attachments，
+        // 让单页脚本正好覆盖全量翻页（多页用例直接用 push 逐页排脚本）。
+        if body.contains("mArg") {
+            for _ in 0..6 {
+                self.push(ok(&cards_html("")));
+            }
+        }
     }
 
     fn status(&self, code: u16, body: &str) -> ReplayReply {
@@ -331,7 +340,7 @@ mArg = ""; try {{ mArg = {{"attachments":[{attachments}]}}; }} catch(e) {{}}
 
 fn video_card(object: &str, jobid: &str, duration: u32) -> String {
     format!(
-        r#"{{"objectId":"{object}","jobid":"{jobid}","otherInfo":"{VIDEO_OTHER}","attDuration":{duration},"property":{{"module":"insertvideo","duration":{duration}}}}}"#
+        r#"{{"job":true,"objectId":"{object}","jobid":"{jobid}","otherInfo":"{VIDEO_OTHER}","property":{{"module":"insertvideo","duration":{duration}}}}}"#
     )
 }
 
@@ -340,7 +349,11 @@ fn quiz_card(jobid: &str) -> String {
 }
 
 fn media_status_json(duration: u32) -> String {
-    format!(r#"{{"status":"success","dtoken":"dtoken-study","duration":{duration}}}"#)
+    media_status_json_dtoken("dtoken-study", duration)
+}
+
+fn media_status_json_dtoken(dtoken: &str, duration: u32) -> String {
+    format!(r#"{{"status":"success","dtoken":"{dtoken}","duration":{duration}}}"#)
 }
 
 fn quiz_choice_html() -> String {
@@ -547,6 +560,7 @@ fn wait_options(sleeper: Arc<RecordingSleeper>, hop_secs: Option<u32>) -> StudyO
     StudyOptions {
         sleeper,
         hop_secs,
+        mode: VideoMode::Standard,
         ..StudyOptions::default()
     }
 }
@@ -617,7 +631,7 @@ async fn video_pass_is_decided_by_server_ispassed_and_report_has_all_16_params()
     let status: JobStatus = serde_json::from_value(out.clone()).unwrap();
     assert_eq!(status.state, ContractRunState::Done);
     assert!(status.result.is_some());
-    assert_eq!(env.replay.call_count(), 5);
+    assert_eq!(env.replay.call_count(), 11);
 
     let calls = env.replay.calls();
     let report = calls
@@ -840,6 +854,7 @@ async fn media_9010_challenge_waits_for_captcha_and_never_marks_passed() {
     env.push_ok(&cards_html(&video_card(VIDEO_OBJECT, VIDEO_JOB, 60)));
     env.push_ok(&media_status_json(60));
     env.push_ok("<html><body>9010 请完成验证码</body></html>");
+    env.push_binary(antispider_png(), None);
     let out = invoke(
         &env,
         profile.id,
@@ -851,9 +866,12 @@ async fn media_9010_challenge_waits_for_captcha_and_never_marks_passed() {
     let status: JobStatus = serde_json::from_value(out).unwrap();
     assert_eq!(status.state, ContractRunState::Waiting);
     assert_eq!(status.waiting_reason, Some(PauseKind::Captcha));
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 1);
     let run = env.open_store().run(&status.run_id).unwrap().unwrap();
     let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
     assert_eq!(checkpoint["task_points"][0]["status"], "pending");
+    assert_eq!(checkpoint["task_points"][0]["recoveries"], 1);
+    assert!(checkpoint["task_points"][0]["rejected_observation"].is_string());
 }
 
 #[tokio::test]
@@ -1050,7 +1068,11 @@ async fn document_job_completion_sends_exact_params_and_marks_passed_only_after_
     assert_eq!(result["total"], 1);
     assert_eq!(result["task_points"][0]["kind"], "document");
     assert_eq!(result["task_points"][0]["status"], "passed");
-    assert_eq!(env.replay.call_count(), 4, "课程+章节+任务卡+一次完成上报");
+    assert_eq!(
+        env.replay.call_count(),
+        10,
+        "课程+章节+任务卡(7 页全量)+一次完成上报"
+    );
 
     let job = job_call(&env, "/ananas/job/document");
     assert_eq!(job.method, xxt::proto::transport::Method::Get);
@@ -1119,7 +1141,7 @@ async fn reading_job_completion_sends_readv2_params_and_marks_passed() {
     assert_eq!(result["total"], 1);
     assert_eq!(result["task_points"][0]["kind"], "reading");
     assert_eq!(result["task_points"][0]["status"], "passed");
-    assert_eq!(env.replay.call_count(), 4);
+    assert_eq!(env.replay.call_count(), 10);
 
     let job = job_call(&env, "/ananas/job/readv2");
     assert_eq!(job.method, xxt::proto::transport::Method::Get);
@@ -1388,8 +1410,8 @@ async fn document_missing_jtoken_fails_before_sending_request() {
     );
     assert_eq!(
         env.replay.call_count(),
-        4,
-        "课程+章节+任务卡+刷新任务卡，不发完成上报"
+        10,
+        "课程+章节+任务卡(发现 7 页 + 缺 jtoken 定点回查 1 页)，不发完成上报"
     );
     let run = env.open_store().run(&run_id).unwrap().unwrap();
     assert_eq!(run.state, RunState::Failed);
@@ -1484,7 +1506,7 @@ async fn legacy_blocked_checkpoint_decodes_and_resumes_through_document_job() {
     let result = status.result.expect("续跑完成应返回安全摘要");
     assert_eq!(result["passed"], 1);
     assert_eq!(result["total"], 1);
-    assert_eq!(env.replay.call_count(), 2, "只刷新任务卡并上报一次");
+    assert_eq!(env.replay.call_count(), 8, "刷新任务卡(7 页全量)并上报一次");
     let job = job_call(&env, "/ananas/job/document");
     let value = |name: &str| {
         job.query
@@ -1623,8 +1645,8 @@ async fn legacy_pending_jobs_checkpoint_without_blocked_refreshes_each_jtoken() 
     assert_eq!(result["total"], 3);
     assert_eq!(
         env.replay.call_count(),
-        6,
-        "媒体状态+媒体上报+两次任务卡刷新+两次完成上报"
+        18,
+        "媒体状态+媒体上报+两次任务卡刷新(各 7 页)+两次完成上报"
     );
     let query_value = |call: &xxt::chaoxing::RecordedCall, name: &str| {
         call.query
@@ -1658,24 +1680,32 @@ async fn legacy_pending_jobs_checkpoint_without_blocked_refreshes_each_jtoken() 
 }
 
 #[tokio::test]
-async fn unknown_task_kind_fails_closed() {
-    let env = Env::new("unknown-fail-closed");
+async fn unknown_task_kind_blocks_without_failing_course() {
+    let env = Env::new("unknown-blocked");
     let profile = env.create_profile("13800002071", 1_760_000_000);
     push_course_and_chapter(&env);
-    let unknown_card = r#"{"objectId":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","jobid":"7003","property":{"module":"live"}}"#;
+    let unknown_card = r#"{"objectId":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","jobid":"7003","job":true,"property":{"module":"live"}}"#;
     env.push_ok(&cards_html(unknown_card));
-    let err = invoke(
+    let out = invoke(
         &env,
         profile.id,
         "study.start",
         json!({"course": "数据结构"}),
     )
     .await
-    .unwrap_err();
-    assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::Unsupported);
+    .unwrap();
+    let status: JobStatus = serde_json::from_value(out).unwrap();
+    assert_eq!(status.state, ContractRunState::Waiting);
+    assert_eq!(status.waiting_reason, Some(PauseKind::Manual));
+    assert_eq!(status.result.as_ref().unwrap()["passed"], 0);
+    assert_eq!(status.result.as_ref().unwrap()["blocked"], 1);
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM runs WHERE state='waiting' AND waiting_reason='manual'"),
+        1
+    );
     assert_eq!(
         env.count("SELECT COUNT(*) FROM runs WHERE state='failed'"),
-        1
+        0
     );
     assert_eq!(env.count("SELECT COUNT(*) FROM write_intents"), 0);
 }
@@ -3201,9 +3231,10 @@ async fn answer_success_writes_intent_never_persists_answers_and_done_only_when_
     env.push_ok(&quiz_text_html());
     env.push_ok(r#"{"status":3}"#);
     env.push_ok(r#"{"status":true}"#);
-    env.push_ok(&cards_html(
+    // 提交后回查命中来源页，只发一页，不补空页尾巴。
+    env.push(ok(&cards_html(
         r#"{"jobid":"5001","isPassed":true,"property":{"module":"work"}}"#,
-    ));
+    )));
     let out = invoke(
         &env,
         profile.id,
@@ -3225,11 +3256,12 @@ async fn answer_success_writes_intent_never_persists_answers_and_done_only_when_
         .find(|call| matches!(call.method, xxt::proto::transport::Method::Post))
         .expect("应发出一次提交 POST");
     assert!(
-        post.form
-            .iter()
-            .any(|(name, value)| name == "answer502" && value == secret),
-        "提交表单应携带答案"
+        post.form.iter().any(|(name, value)| {
+            name == "answer502" && value == "<p>SECRET_ANSWER_VALUE_9f3a</p>"
+        }),
+        "提交表单应携带 HTML 包装后的文本答案"
     );
+    assert!(!post.form.iter().any(|(_, value)| value == secret));
     assert_eq!(
         calls
             .iter()
@@ -3512,6 +3544,7 @@ async fn captcha_and_unknown_submit_outcomes_never_replay_old_write() {
     let run2 = start_quiz_env(&env2, profile2.id, &quiz_choice_html()).await;
     env2.push_ok(&quiz_choice_html());
     env2.push_ok(r#"{"status":2}"#);
+    env2.push_binary(antispider_png(), None);
     let out = invoke(
         &env2,
         profile2.id,
@@ -3851,9 +3884,10 @@ async fn multi_task_point_quiz_pass_keeps_run_running_until_all_passed() {
     env.push_ok(&quiz_choice_html());
     env.push_ok(r#"{"status":3}"#);
     env.push_ok(r#"{"status":true}"#);
-    env.push_ok(&cards_html(
+    // 提交后定点回查只请求来源页，不补空页尾巴。
+    env.push(ok(&cards_html(
         r#"{"jobid":"5001","isPassed":true,"property":{"module":"work"}},{"jobid":"5002","isPassed":false,"property":{"module":"work"}}"#,
-    ));
+    )));
     let first = invoke(
         &env,
         profile.id,
@@ -4012,7 +4046,7 @@ async fn study_start_input_submits_quiz_answers_in_sync_run() {
 async fn audio_uses_same_chain_and_never_completes_without_server_ispassed() {
     let env = Env::new("audio-pass");
     let profile = env.create_profile("13800002043", 1_760_000_000);
-    let audio_card = r#"{"objectId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","jobid":"7001","otherInfo":"nodeId_2-cpi_100000002&courseId=300000001","attDuration":30,"property":{"module":"insertaudio","duration":30}}"#;
+    let audio_card = r#"{"job":true,"objectId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","jobid":"7001","otherInfo":"nodeId_2-cpi_100000002&courseId=300000001","attDuration":30,"property":{"module":"insertaudio","duration":30}}"#;
     env.push_ok(&one_course());
     let created = invoke(
         &env,
@@ -4037,6 +4071,9 @@ async fn audio_uses_same_chain_and_never_completes_without_server_ispassed() {
         .unwrap();
     assert_eq!(done.state, ContractRunState::Done);
     assert_eq!(sleeper.waits(), vec![15]);
+    let run = env.open_store().run(&run_id).unwrap().unwrap();
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert_eq!(checkpoint["task_points"][0]["kind"], "audio");
     let reports: Vec<_> = env
         .replay
         .calls()
@@ -4051,7 +4088,7 @@ async fn audio_uses_same_chain_and_never_completes_without_server_ispassed() {
             .find(|(key, _)| key == "dtype")
             .map(|(_, value)| value.as_str())
             .unwrap();
-        assert_eq!(dtype, "Video", "音频默认沿用已取证的 Video dtype");
+        assert_eq!(dtype, "Audio", "音频 dtype 用参考证据值 Audio");
         assert_eq!(
             report
                 .query
@@ -4732,8 +4769,8 @@ async fn media_9010_creates_bound_challenge_and_resumes_after_captcha_answer() {
     .unwrap_err();
     assert_eq!(again.code(), xxt_core::contract::v2::ErrorCode::Conflict);
 
-    // resume 重新规划并继续：只新发一次 media report，不重放旧的 9010 失败历史。
-    env.push_ok(&media_status_json(60));
+    // resume 重新规划并继续：观察到新 dtoken 后才新发一次 media report，不重放旧的 9010 失败历史。
+    env.push_ok(&media_status_json_dtoken("dtoken-study-fresh", 60));
     env.push_ok(r#"{"isPassed":true,"playTime":60,"duration":60}"#);
     let resumed = invoke_at(
         &env,
@@ -4833,14 +4870,12 @@ async fn concurrent_workers_create_exactly_one_bound_open_challenge() {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let result = runtime.block_on(async {
                 let mut ctx = env.context(1_760_000_000);
-                run_study_with(
-                    &mut ctx,
-                    profile.id,
-                    &run_id,
-                    owner,
-                    &StudyOptions::default(),
-                )
-                .await
+                let options = StudyOptions {
+                    mode: VideoMode::Standard,
+                    sleeper: Arc::new(RecordingSleeper::new()),
+                    ..StudyOptions::default()
+                };
+                run_study_with(&mut ctx, profile.id, &run_id, owner, &options).await
             });
             let _ = sender.send((owner, result));
         });
@@ -4931,25 +4966,34 @@ async fn antispider_image_fetch_failure_creates_no_challenge_and_never_passes() 
         env.push_ok(&media_status_json(60));
         env.push_ok("<html><body>9010 请完成验证码</body></html>");
         env.push(reply);
-        let out = invoke(
+        let err = invoke(
             &env,
             profile.id,
             "study.start",
             json!({"course": "数据结构"}),
         )
         .await
-        .unwrap();
-        let status: JobStatus = serde_json::from_value(out).unwrap();
-        assert_eq!(status.state, ContractRunState::Waiting, "{tag}");
-        assert_eq!(status.waiting_reason, Some(PauseKind::Captcha), "{tag}");
+        .unwrap_err();
+        assert_eq!(
+            err.code(),
+            xxt_core::contract::v2::ErrorCode::Conflict,
+            "{tag}: 9010 取图/建 challenge 失败必须失败关闭"
+        );
         assert_eq!(
             env.count("SELECT COUNT(*) FROM captchas"),
             0,
             "{tag}: 取图失败不得建空 challenge"
         );
+        let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+        let (run_id, state): (String, String) = conn
+            .query_row("SELECT id, state FROM runs LIMIT 1", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(state, "failed", "{tag}");
         let events = env
             .open_store()
-            .events_after(profile.id, 0, Some(&status.run_id), 50)
+            .events_after(profile.id, 0, Some(&run_id), 50)
             .unwrap();
         assert!(
             events
@@ -4957,15 +5001,21 @@ async fn antispider_image_fetch_failure_creates_no_challenge_and_never_passes() 
                 .all(|event| event.event_type != "challenge.pending"),
             "{tag}"
         );
-        let pending = invoke(
-            &env,
-            profile.id,
-            "captcha.pending",
-            json!({"run": status.run_id}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(pending["challenges"].as_array().unwrap().len(), 0);
+        let run = env.open_store().run(&run_id).unwrap().unwrap();
+        assert_ne!(
+            run.waiting_reason,
+            Some(WaitingReason::Captcha),
+            "{tag}: 不得停在空 waiting(captcha)"
+        );
+        assert_eq!(
+            env.replay
+                .calls()
+                .iter()
+                .filter(|call| call.url.contains("multimedia/log"))
+                .count(),
+            1,
+            "{tag}: 取图失败不得重放上报"
+        );
     }
 }
 
@@ -5112,8 +5162,8 @@ async fn exhausted_challenge_blocks_resume_until_expiry_then_resumes() {
         1
     );
 
-    // TTL 到期后按设计可 resume。
-    env.push_ok(&media_status_json(60));
+    // TTL 到期后按设计可 resume；重新观察到新 dtoken 才新报一次。
+    env.push_ok(&media_status_json_dtoken("dtoken-study-fresh", 60));
     env.push_ok(r#"{"isPassed":true,"playTime":60,"duration":60}"#);
     let resumed = invoke_at(
         &env,
@@ -5230,4 +5280,1456 @@ async fn quiz_validate_captcha_binds_challenge_without_submit_and_resumes_to_sub
         "整条链路只在新生成号上提交一次"
     );
     assert!(!env.scan_db_for("Z9Q7"));
+}
+
+#[tokio::test]
+async fn knowledge_cards_paginates_dedupes_and_uses_reference_version() {
+    let env = Env::new("cards-multipage-dedupe");
+    let profile = env.create_profile("13800002051", 1_760_000_000);
+    env.push_ok(&one_course());
+    let created = invoke(
+        &env,
+        profile.id,
+        "study.start",
+        json!({"course": "数据结构", "detach": true}),
+    )
+    .await
+    .unwrap();
+    let run_id = created["run_id"].as_str().unwrap().to_string();
+    env.push_ok(&chapter_html(&["1001"]));
+    let first = video_card(VIDEO_OBJECT, VIDEO_JOB, 60);
+    let second = video_card("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "job-b", 60);
+    env.push(ok(&cards_html(&first)));
+    env.push(ok(&cards_html(&format!("{first},{second}"))));
+    // 每页都放唯一的非任务点卡：既验证续翻满 7 页，又不增加任务点总数。
+    for num in 2..=6 {
+        env.push(ok(&cards_html(&format!(
+            r#"{{"job":false,"type":"document","jobid":"noise-{num}","property":{{"module":"insertdoc"}}}}"#
+        ))));
+    }
+    env.push_ok(&media_status_json(60));
+    env.push_ok(r#"{"isPassed":true,"playTime":60,"duration":60}"#);
+    env.push_ok(&media_status_json(60));
+    env.push_ok(r#"{"isPassed":true,"playTime":60,"duration":60}"#);
+
+    let mut ctx = env.context(1_760_000_000);
+    let status = run_study_with(
+        &mut ctx,
+        profile.id,
+        &run_id,
+        "test-worker",
+        &wait_options(Arc::new(RecordingSleeper::new()), None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status.state, ContractRunState::Done);
+    let result = status.result.expect("应按卡去重后完成两个任务点");
+    assert_eq!(result["total"], 2);
+    assert_eq!(result["passed"], 2);
+
+    let card_calls: Vec<_> = env
+        .replay
+        .calls()
+        .into_iter()
+        .filter(|call| call.url.ends_with("/mooc-ans/knowledge/cards"))
+        .collect();
+    assert_eq!(card_calls.len(), 7, "num=0..=6 逐页累加");
+    assert_eq!(card_calls[0].query_value("v"), "2025-0424-1038-3");
+    for (index, call) in card_calls.iter().enumerate() {
+        assert_eq!(call.query_value("num"), index.to_string());
+    }
+}
+
+#[tokio::test]
+async fn unopened_chapter_fails_closed_without_paging() {
+    let env = Env::new("cards-unopened");
+    let profile = env.create_profile("13800002052", 1_760_000_000);
+    push_course_and_chapter(&env);
+    env.push_ok("<html><body>该章节未开放</body></html>");
+    let err = invoke(
+        &env,
+        profile.id,
+        "study.start",
+        json!({"course": "数据结构"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::ParseDrift);
+    assert_eq!(env.replay.call_count(), 3, "只请求 num=0，不继续翻页");
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM runs WHERE state='failed'"),
+        1
+    );
+    assert_eq!(env.count("SELECT COUNT(*) FROM write_intents"), 0);
+}
+
+#[test]
+fn workid_card_jobid_from_property_and_audio_kind_distinguished() {
+    let html = cards_html(
+        r#"{"type":"workid","property":{"_jobid":"work-123","workid":"456"}},
+           {"job":true,"type":"video","objectId":"video-obj","jobid":"v1","property":{"module":"insertvideo","duration":10}},
+           {"job":true,"type":"video","objectId":"audio-obj","jobid":"a1","property":{"module":"insertaudio","duration":10}}"#,
+    );
+    let cards = xxt::proto::parse::cards::parse_knowledge_cards(&html).unwrap();
+    assert_eq!(cards.len(), 3, "workid 无 job 不再被丢弃");
+    assert_eq!(cards[0].jobid.as_deref(), Some("work-123"));
+    let work_point = xxt::packs::study::state::TaskPoint::from_card("1001", 0, &cards[0]).unwrap();
+    assert_eq!(work_point.kind, xxt::packs::study::state::TaskKind::Quiz);
+    assert_eq!(work_point.jobid.as_deref(), Some("work-123"));
+    assert!(work_point.key.contains("work-123"));
+    let video_point = xxt::packs::study::state::TaskPoint::from_card("1001", 1, &cards[1]).unwrap();
+    let audio_point = xxt::packs::study::state::TaskPoint::from_card("1001", 2, &cards[2]).unwrap();
+    assert_eq!(video_point.kind, xxt::packs::study::state::TaskKind::Video);
+    assert_eq!(audio_point.kind, xxt::packs::study::state::TaskKind::Audio);
+}
+
+#[tokio::test]
+async fn card_parameters_passthrough_play_time_rt_and_optional_report_fields() {
+    let env = Env::new("card-param-passthrough");
+    let profile = env.create_profile("13800002053", 1_760_000_000);
+    push_course_and_chapter(&env);
+    let card = format!(
+        r#"{{"job":true,"type":"video","objectId":"{VIDEO_OBJECT}","jobid":"{VIDEO_JOB}","otherInfo":"nodeId_1-cpi_100000002-rt_1&courseId=300000001","playTime":30000,"attDuration":60,"attDurationEnc":"att-enc","videoFaceCaptureEnc":"face-enc","property":{{"module":"insertvideo","duration":60}}}}"#
+    );
+    env.push_ok(&cards_html(&card));
+    env.push_ok(&media_status_json(60));
+    env.push_ok(r#"{"isPassed":true,"playTime":60,"duration":60}"#);
+
+    let out = invoke(
+        &env,
+        profile.id,
+        "study.start",
+        json!({"course": "数据结构"}),
+    )
+    .await
+    .unwrap();
+    let status: JobStatus = serde_json::from_value(out).unwrap();
+    assert_eq!(status.state, ContractRunState::Done);
+
+    let calls = env.replay.calls();
+    let report = calls
+        .iter()
+        .find(|call| call.url.contains("/mooc-ans/multimedia/log/a/"))
+        .expect("应发出多媒体上报");
+    let get = |name: &str| {
+        report
+            .query
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_default()
+    };
+    assert_eq!(get("playingTime"), "30", "playTime 毫秒转秒作为起点");
+    assert_eq!(get("rt"), "1", "otherInfo 的 -rt_1 映射 1");
+    assert_eq!(get("attDuration"), "60");
+    assert_eq!(get("attDurationEnc"), "att-enc");
+    assert_eq!(get("videoFaceCaptureEnc"), "face-enc");
+    assert_eq!(get("dtype"), "Video");
+    let model = Report {
+        clazz_id: "1122334",
+        course_id: "23456789",
+        job_id: VIDEO_JOB,
+        object_id: VIDEO_OBJECT,
+        user_id: "100000001",
+        playing_secs: 30,
+        duration_secs: 60,
+        isdrag: 3,
+        other_info: "nodeId_1-cpi_100000002-rt_1&courseId=300000001",
+    };
+    assert_eq!(get("enc"), model.enc(), "enc 仍按生起点 30s 计算");
+    let keys: Vec<&str> = report.query.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(
+        &keys[..16],
+        &[
+            "clazzId",
+            "playingTime",
+            "duration",
+            "clipTime",
+            "objectId",
+            "otherInfo",
+            "courseId",
+            "jobid",
+            "userid",
+            "isdrag",
+            "view",
+            "enc",
+            "rt",
+            "videoFaceCaptureEnc",
+            "dtype",
+            "_t"
+        ]
+    );
+    assert_eq!(&keys[16..], &["attDuration", "attDurationEnc"]);
+}
+
+async fn run_status_fallback_case(tag: &str, primary: ReplayReply) {
+    let env = Env::new(tag);
+    let profile = env.create_profile("13800002054", 1_760_000_000);
+    push_course_and_chapter(&env);
+    env.push_ok(&cards_html(&video_card(VIDEO_OBJECT, VIDEO_JOB, 60)));
+    env.push(primary);
+    env.push_ok(&media_status_json(60));
+    env.push_ok(r#"{"isPassed":true,"playTime":60,"duration":60}"#);
+    let out = invoke(
+        &env,
+        profile.id,
+        "study.start",
+        json!({"course": "数据结构"}),
+    )
+    .await
+    .unwrap();
+    let status: JobStatus = serde_json::from_value(out).unwrap();
+    assert_eq!(status.state, ContractRunState::Done, "{tag}");
+    let status_calls: Vec<_> = env
+        .replay
+        .calls()
+        .into_iter()
+        .filter(|call| call.url.contains("/ananas/status/"))
+        .collect();
+    assert_eq!(status_calls.len(), 2, "{tag}: 主 host 失败后只试一次备选");
+    assert!(status_calls[0]
+        .url
+        .starts_with("https://mooc1.chaoxing.com/ananas/status/"));
+    assert_eq!(
+        status_calls[1].url,
+        format!("https://mooc1-api.chaoxing.com/ananas/status/{VIDEO_OBJECT}")
+    );
+    let query = |call: &xxt::chaoxing::RecordedCall, name: &str| {
+        call.query
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str().to_owned())
+            .unwrap_or_default()
+    };
+    assert_eq!(query(&status_calls[1], "k"), "678");
+    assert_eq!(query(&status_calls[1], "flag"), "normal");
+    let dc = query(&status_calls[1], "_dc");
+    assert!(
+        !dc.is_empty() && dc.chars().all(|ch| ch.is_ascii_digit()),
+        "_dc={dc}"
+    );
+    assert_eq!(
+        status_calls[1].referer.as_deref(),
+        Some(knowledge_cards_url_for_test().as_str()),
+        "备选仍带任务卡 Referer"
+    );
+}
+
+fn knowledge_cards_url_for_test() -> String {
+    "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards?clazzid=1122334&courseid=23456789&knowledgeid=1001&num=0&ut=s&cpi=99&v=2025-0424-1038-3&mooc2=1".to_string()
+}
+
+fn status_reply(code: u16, body: &str) -> ReplayReply {
+    ReplayReply::Response(Response {
+        status: code,
+        location: None,
+        body: body.to_string(),
+        set_cookies: Vec::new(),
+    })
+}
+
+#[tokio::test]
+async fn ananas_status_falls_back_to_api_host_only_on_explicit_unavailability() {
+    run_status_fallback_case("status-404", status_reply(404, "not found")).await;
+    run_status_fallback_case("status-405", status_reply(405, "method")).await;
+    run_status_fallback_case(
+        "status-refused",
+        ReplayReply::Error(ProtoError::Transport("连接被拒绝".to_string())),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn ananas_status_does_not_fallback_on_uncertain_failures() {
+    for (tag, reply, expected) in [
+        (
+            "status-500",
+            status_reply(500, "oops"),
+            xxt_core::contract::v2::ErrorCode::ParseDrift,
+        ),
+        (
+            "status-timeout",
+            ReplayReply::Error(ProtoError::Transport("request timed out".to_string())),
+            xxt_core::contract::v2::ErrorCode::Transport,
+        ),
+    ] {
+        let env = Env::new(tag);
+        let profile = env.create_profile("13800002055", 1_760_000_000);
+        push_course_and_chapter(&env);
+        env.push_ok(&cards_html(&video_card(VIDEO_OBJECT, VIDEO_JOB, 60)));
+        env.push(reply);
+        let err = invoke(
+            &env,
+            profile.id,
+            "study.start",
+            json!({"course": "数据结构"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), expected, "{tag}");
+        let calls = env.replay.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.url.contains("/ananas/status/"))
+                .count(),
+            1,
+            "{tag}: 不确定失败不切备选也不重试"
+        );
+        assert!(calls
+            .iter()
+            .all(|call| !call.url.contains("mooc1-api.chaoxing.com")));
+    }
+}
+
+#[tokio::test]
+async fn multimedia_log_never_switches_host_or_replays_after_uncertain_failure() {
+    for (tag, reply, expect_waiting) in [
+        (
+            "log-timeout",
+            ReplayReply::Error(ProtoError::Transport("request timed out".to_string())),
+            false,
+        ),
+        ("log-500", status_reply(500, "oops"), true),
+        ("log-unknown-200", ok("not-json"), false),
+    ] {
+        let env = Env::new(tag);
+        let profile = env.create_profile("13800002056", 1_760_000_000);
+        push_course_and_chapter(&env);
+        env.push_ok(&cards_html(&video_card(VIDEO_OBJECT, VIDEO_JOB, 60)));
+        env.push_ok(&media_status_json(60));
+        env.push(reply);
+        let result = invoke(
+            &env,
+            profile.id,
+            "study.start",
+            json!({"course": "数据结构"}),
+        )
+        .await;
+        if expect_waiting {
+            let status: JobStatus = serde_json::from_value(result.unwrap()).unwrap();
+            assert_eq!(status.waiting_reason, Some(PauseKind::Rate), "{tag}");
+        } else {
+            assert!(result.is_err(), "{tag}: 不确定写失败必须失败");
+        }
+        let calls = env.replay.calls();
+        let reports: Vec<_> = calls
+            .iter()
+            .filter(|call| call.url.contains("multimedia/log"))
+            .collect();
+        assert_eq!(reports.len(), 1, "{tag}: 写请求只发一次，不重放");
+        assert!(
+            reports[0].url.starts_with("https://mooc1.chaoxing.com/"),
+            "{tag}"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|call| !call.url.contains("mooc1-api.chaoxing.com")),
+            "{tag}"
+        );
+    }
+}
+
+trait QueryValue {
+    fn query_value(&self, name: &str) -> String;
+}
+
+impl QueryValue for xxt::chaoxing::RecordedCall {
+    fn query_value(&self, name: &str) -> String {
+        self.query
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[tokio::test]
+async fn quiz_recheck_after_accept_failure_or_missing_verdict_stays_read_only_unknown() {
+    // 缺 isPassed：POST Accepted 后回查无法判读 → failed(WriteUnknown) + intent=unknown，不重放。
+    let env = Env::new("quiz-recheck-unknown");
+    let profile = env.create_profile("13800002101", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_choice_html()).await;
+    env.push_ok(&quiz_choice_html());
+    env.push_ok(r#"{"status":3}"#);
+    env.push_ok(r#"{"status":true}"#);
+    env.push(ok(&cards_html(&quiz_card(QUIZ_JOB))));
+    let out = invoke(
+        &env,
+        profile.id,
+        "study.answer",
+        json!({"run": run_id, "answers": choice_answers()}),
+    )
+    .await
+    .unwrap();
+    let failed: JobStatus = serde_json::from_value(out).unwrap();
+    assert_eq!(failed.state, ContractRunState::Failed);
+    let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+    let (state, response_ref): (String, String) = conn
+        .query_row("SELECT state, response_ref FROM write_intents", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(state, "unknown");
+    assert_eq!(response_ref, "submit:unknown");
+    let post_count = |env: &Env| {
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.contains("addStudentWorkNewWeb"))
+            .count()
+    };
+    assert_eq!(post_count(&env), 1);
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM write_intents"),
+        1,
+        "回查失败不得新增生成号或写意图"
+    );
+
+    // 新 run 对同一课程/任务点再提交：写意图未知时拒绝 gen+1，也不发第二次 POST。
+    env.push_ok(&one_course());
+    env.push_ok(&chapter_html(&["1001"]));
+    env.push_ok(&cards_html(&quiz_card(QUIZ_JOB)));
+    env.push_ok(&quiz_choice_html());
+    let created = invoke(
+        &env,
+        profile.id,
+        "study.start",
+        json!({"course": "数据结构"}),
+    )
+    .await
+    .unwrap();
+    let run2 = created["run_id"].as_str().unwrap().to_string();
+    let err = invoke(
+        &env,
+        profile.id,
+        "study.answer",
+        json!({"run": run2, "answers": choice_answers()}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::Conflict);
+    assert_eq!(post_count(&env), 1);
+    assert_eq!(env.count("SELECT COUNT(*) FROM write_intents"), 1);
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM write_intents WHERE business_key LIKE '%:1'"),
+        1
+    );
+
+    // 再次 reconcile 仍缺 isPassed：保持 failed(WriteUnknown)，不重发旧写。
+    env.push(ok(&cards_html(&quiz_card(QUIZ_JOB))));
+    let still = invoke(&env, profile.id, "run.resume", json!({"run": run_id}))
+        .await
+        .unwrap();
+    let still: JobStatus = serde_json::from_value(still).unwrap();
+    assert_eq!(still.state, ContractRunState::Failed);
+    assert_eq!(post_count(&env), 1);
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM write_intents WHERE state = 'unknown'"),
+        1
+    );
+
+    // isPassed=true 后只读回查确认通过；仍无第二次 POST。
+    env.push(ok(&cards_html(
+        r#"{"jobid":"5001","isPassed":true,"property":{"module":"work"}}"#,
+    )));
+    let done = invoke(&env, profile.id, "run.resume", json!({"run": run_id}))
+        .await
+        .unwrap();
+    let done: JobStatus = serde_json::from_value(done).unwrap();
+    assert_eq!(done.state, ContractRunState::Done);
+    assert_eq!(done.result.as_ref().unwrap()["passed"], 1);
+    assert_eq!(post_count(&env), 1);
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM write_intents WHERE state = 'confirmed'"),
+        1
+    );
+
+    // 回查本身报错（Auth）：同样先落 unknown，不重发；只读回查恢复后确认通过。
+    let env2 = Env::new("quiz-recheck-error");
+    let profile2 = env2.create_profile("13800002102", 1_760_000_000);
+    let run3 = start_quiz_env(&env2, profile2.id, &quiz_choice_html()).await;
+    env2.push_ok(&quiz_choice_html());
+    env2.push_ok(r#"{"status":3}"#);
+    env2.push_ok(r#"{"status":true}"#);
+    env2.push(ReplayReply::Error(ProtoError::Auth));
+    let out = invoke(
+        &env2,
+        profile2.id,
+        "study.answer",
+        json!({"run": run3, "answers": choice_answers()}),
+    )
+    .await
+    .unwrap();
+    let failed: JobStatus = serde_json::from_value(out).unwrap();
+    assert_eq!(failed.state, ContractRunState::Failed);
+    let conn2 = rusqlite::Connection::open(&env2.db_path).unwrap();
+    let (state, response_ref): (String, String) = conn2
+        .query_row("SELECT state, response_ref FROM write_intents", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(state, "unknown");
+    assert_eq!(response_ref, "submit:unknown");
+    assert_eq!(
+        env2.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.contains("addStudentWorkNewWeb"))
+            .count(),
+        1
+    );
+    env2.push(ok(&cards_html(
+        r#"{"jobid":"5001","isPassed":true,"property":{"module":"work"}}"#,
+    )));
+    let done = invoke(&env2, profile2.id, "run.resume", json!({"run": run3}))
+        .await
+        .unwrap();
+    let done: JobStatus = serde_json::from_value(done).unwrap();
+    assert_eq!(done.state, ContractRunState::Done);
+    assert_eq!(
+        env2.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.contains("addStudentWorkNewWeb"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn quiz_waiting_captcha_unknown_resume_only_reconciles_cards() {
+    let env = Env::new("quiz-submit-captcha-resume");
+    let profile = env.create_profile("13800002103", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_choice_html()).await;
+    env.push_ok(&quiz_choice_html());
+    env.push_ok(r#"{"status":3}"#);
+    env.push(ReplayReply::Error(ProtoError::Captcha {
+        endpoint: "mooc-ans/work/submit".to_string(),
+    }));
+    let out = invoke(
+        &env,
+        profile.id,
+        "study.answer",
+        json!({"run": run_id, "answers": choice_answers()}),
+    )
+    .await
+    .unwrap();
+    let waiting: JobStatus = serde_json::from_value(out).unwrap();
+    assert_eq!(waiting.state, ContractRunState::Waiting);
+    assert_eq!(waiting.waiting_reason, Some(PauseKind::Captcha));
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 0);
+    let card_calls = || {
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.ends_with("/mooc-ans/knowledge/cards"))
+            .count()
+    };
+    let before_resume = card_calls();
+    let post_count = || {
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.contains("addStudentWorkNewWeb"))
+            .count()
+    };
+    assert_eq!(post_count(), 1);
+    let answer_waits = || {
+        env.open_store()
+            .events_after(profile.id, 0, Some(&run_id), 100)
+            .unwrap()
+            .iter()
+            .filter(|event| {
+                event.event_type == "run.waiting" && event.payload.contains("\"answer\"")
+            })
+            .count()
+    };
+    let before_answer_waits = answer_waits();
+
+    // 卡缺 isPassed：只读对账无法判定，保持 waiting(captcha)，绝不改成 waiting(answer)。
+    env.push(ok(&cards_html(&quiz_card(QUIZ_JOB))));
+    let still = invoke_at(
+        &env,
+        Some(profile.id),
+        "run.resume",
+        json!({"run": run_id}),
+        1_760_000_001,
+    )
+    .await
+    .unwrap();
+    let still: JobStatus = serde_json::from_value(still).unwrap();
+    assert_eq!(still.state, ContractRunState::Waiting);
+    assert_eq!(still.waiting_reason, Some(PauseKind::Captcha));
+    assert_eq!(card_calls(), before_resume + 1);
+    assert_eq!(post_count(), 1);
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM write_intents WHERE state = 'unknown'"),
+        1
+    );
+    assert_eq!(
+        answer_waits(),
+        before_answer_waits,
+        "只读对账未确认前不得落 waiting(answer)"
+    );
+
+    // 回查到 isPassed=true 才确认完成，仍不重发 POST。
+    env.push(ok(&cards_html(
+        r#"{"jobid":"5001","isPassed":true,"property":{"module":"work"}}"#,
+    )));
+    let done = invoke_at(
+        &env,
+        Some(profile.id),
+        "run.resume",
+        json!({"run": run_id}),
+        1_760_000_002,
+    )
+    .await
+    .unwrap();
+    let done: JobStatus = serde_json::from_value(done).unwrap();
+    assert_eq!(done.state, ContractRunState::Done);
+    assert_eq!(card_calls(), before_resume + 2);
+    assert_eq!(post_count(), 1);
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM write_intents WHERE state = 'confirmed'"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn quiz_worker_running_unknown_with_open_challenge_rechecks_cards_read_only() {
+    let env = Env::new("quiz-running-unknown-open-challenge");
+    let profile = env.create_profile("13800002105", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_choice_html()).await;
+    env.push_ok(&quiz_choice_html());
+    env.push_ok(r#"{"status":2}"#);
+    env.push_binary(antispider_png(), None);
+    let out = invoke(
+        &env,
+        profile.id,
+        "study.answer",
+        json!({"run": run_id, "answers": choice_answers()}),
+    )
+    .await
+    .unwrap();
+    let waiting: JobStatus = serde_json::from_value(out).unwrap();
+    assert_eq!(waiting.state, ContractRunState::Waiting);
+    assert_eq!(waiting.waiting_reason, Some(PauseKind::Captcha));
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM captchas WHERE state = 'pending'"),
+        1
+    );
+
+    // 模拟“提交 POST 结果未知”且 run 仍绑定开放 challenge，由 worker 直接认领 running 推进。
+    {
+        let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+        conn.execute(
+            "UPDATE write_intents SET state = 'unknown', response_ref = 'submit:captcha'",
+            [],
+        )
+        .unwrap();
+    }
+    let card_calls = || {
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.ends_with("/mooc-ans/knowledge/cards"))
+            .count()
+    };
+    let post_count = || {
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.contains("addStudentWorkNewWeb"))
+            .count()
+    };
+    let before_cards = card_calls();
+    let owner = "worker-open-challenge";
+    let now = 1_760_000_001;
+    let mut ctx = env.context(now);
+    {
+        let mut runs = xxt::kernel::runs::Runs::new(&mut ctx.store, &ctx.config.notify);
+        runs.resume_waiting(&run_id, owner, 30, now).unwrap();
+    }
+    // 目标页缺 isPassed：只读对账无法判定，保持 waiting(captcha) 与开放 challenge。
+    env.push(ok(&cards_html(&quiz_card(QUIZ_JOB))));
+    let still = run_study_with(
+        &mut ctx,
+        profile.id,
+        &run_id,
+        owner,
+        &wait_options(Arc::new(RecordingSleeper::new()), None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(still.state, ContractRunState::Waiting);
+    assert_eq!(still.waiting_reason, Some(PauseKind::Captcha));
+    assert_eq!(card_calls(), before_cards + 1, "只请求目标页一次");
+    assert_eq!(post_count(), 0, "只读对账不得重放提交");
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM captchas WHERE state = 'pending'"),
+        1
+    );
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM write_intents WHERE state = 'unknown'"),
+        1
+    );
+
+    // 再次由 worker 只读对账：目标页确认 isPassed=true 后完成，仍不重放提交。
+    let now = 1_760_000_002;
+    let mut ctx = env.context(now);
+    {
+        let mut runs = xxt::kernel::runs::Runs::new(&mut ctx.store, &ctx.config.notify);
+        runs.resume_waiting(&run_id, owner, 30, now).unwrap();
+    }
+    env.push(ok(&cards_html(
+        r#"{"jobid":"5001","isPassed":true,"property":{"module":"work"}}"#,
+    )));
+    let done = run_study_with(
+        &mut ctx,
+        profile.id,
+        &run_id,
+        owner,
+        &wait_options(Arc::new(RecordingSleeper::new()), None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(done.state, ContractRunState::Done);
+    assert_eq!(card_calls(), before_cards + 2);
+    assert_eq!(post_count(), 0);
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM write_intents WHERE state = 'confirmed'"),
+        1
+    );
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM captchas WHERE state = 'pending'"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn quiz_validate_captcha_image_failure_conflict_or_pause_without_empty_captcha() {
+    // 取图成功但内容非法：Conflict 上抛并失败关闭，不建空 challenge/不落空 waiting(captcha)。
+    let env = Env::new("quiz-validate-image-invalid");
+    let profile = env.create_profile("13800002104", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_choice_html()).await;
+    env.push_ok(&quiz_choice_html());
+    env.push_ok(r#"{"status":2}"#);
+    env.push(ok("<html>not png</html>"));
+    let err = invoke(
+        &env,
+        profile.id,
+        "study.answer",
+        json!({"run": run_id, "answers": choice_answers()}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), xxt_core::contract::v2::ErrorCode::Conflict);
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 0);
+    assert_eq!(
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.contains("addStudentWorkNewWeb"))
+            .count(),
+        0,
+        "取图失败不得提交"
+    );
+    let run = env.open_store().run(&run_id).unwrap().unwrap();
+    assert_eq!(run.state, RunState::Failed);
+    assert_ne!(run.waiting_reason, Some(WaitingReason::Captcha));
+    let events = env
+        .open_store()
+        .events_after(profile.id, 0, Some(&run_id), 50)
+        .unwrap();
+    assert!(events
+        .iter()
+        .all(|event| event.event_type != "challenge.pending"));
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM write_intents WHERE state = 'failed'"),
+        1
+    );
+
+    // 取图 401 → waiting(auth)，不建空 challenge。
+    let env = Env::new("quiz-validate-image-401");
+    let profile = env.create_profile("13800002105", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_choice_html()).await;
+    env.push_ok(&quiz_choice_html());
+    env.push_ok(r#"{"status":2}"#);
+    env.push(env.status(401, "login required"));
+    let out = invoke(
+        &env,
+        profile.id,
+        "study.answer",
+        json!({"run": run_id, "answers": choice_answers()}),
+    )
+    .await
+    .unwrap();
+    let status: JobStatus = serde_json::from_value(out).unwrap();
+    assert_eq!(status.state, ContractRunState::Waiting);
+    assert_eq!(status.waiting_reason, Some(PauseKind::Auth));
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 0);
+    let events = env
+        .open_store()
+        .events_after(profile.id, 0, Some(&run_id), 50)
+        .unwrap();
+    assert!(events
+        .iter()
+        .all(|event| event.event_type != "challenge.pending"));
+
+    // 取图遇风控退避 → waiting(rate)，not_before 按 until 向上取整。
+    let env = Env::new("quiz-validate-image-risk");
+    let profile = env.create_profile("13800002106", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_choice_html()).await;
+    env.push_ok(&quiz_choice_html());
+    env.push_ok(r#"{"status":2}"#);
+    let until_ms = (1_760_000_000i64 + 120) * 1_000;
+    env.push(ReplayReply::Error(ProtoError::Risk {
+        endpoint: "antispider".to_string(),
+        until: Some(until_ms),
+    }));
+    let out = invoke(
+        &env,
+        profile.id,
+        "study.answer",
+        json!({"run": run_id, "answers": choice_answers()}),
+    )
+    .await
+    .unwrap();
+    let status: JobStatus = serde_json::from_value(out).unwrap();
+    assert_eq!(status.state, ContractRunState::Waiting);
+    assert_eq!(status.waiting_reason, Some(PauseKind::Rate));
+    assert_eq!(status.not_before, Some(1_760_000_120));
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 0);
+    let events = env
+        .open_store()
+        .events_after(profile.id, 0, Some(&run_id), 50)
+        .unwrap();
+    assert!(events
+        .iter()
+        .all(|event| event.event_type != "challenge.pending"));
+}
+
+#[tokio::test]
+async fn quiz_pass_event_failure_rolls_back_intent_and_checkpoint_together() {
+    let env = Env::new("quiz-atomic-done-event");
+    let profile = env.create_profile("13800002043", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_choice_html()).await;
+    env.push_ok(&quiz_choice_html());
+    env.push_ok(r#"{"status":3}"#);
+    env.push_ok(r#"{"status":true}"#);
+    env.push(ok(&cards_html(
+        r#"{"jobid":"5001","isPassed":true,"property":{"module":"work"}}"#,
+    )));
+
+    // 在事务写入 run.done 时注入存储失败：确认意图、checkpoint 推进、done 状态必须一起回滚。
+    let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER inject_run_done_failure BEFORE INSERT ON events
+         WHEN NEW.type = 'run.done'
+         BEGIN SELECT RAISE(ABORT, 'injected run.done failure'); END;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let err = invoke(
+        &env,
+        profile.id,
+        "study.answer",
+        json!({"run": run_id, "answers": choice_answers()}),
+    )
+    .await
+    .unwrap_err();
+    assert_ne!(
+        err.code(),
+        xxt_core::contract::v2::ErrorCode::WriteUnknown,
+        "收尾失败不能伪装成写结果未知"
+    );
+
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM write_intents WHERE state = 'confirmed'"),
+        0,
+        "事务回滚后不得留下 confirmed 意图"
+    );
+    let intent_state: (String, String) = rusqlite::Connection::open(&env.db_path)
+        .unwrap()
+        .query_row("SELECT state, response_ref FROM write_intents", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(
+        intent_state.0, "unknown",
+        "持久化事务失败后应保留可对账的未知意图"
+    );
+    assert_eq!(intent_state.1, "commit:unknown");
+    let store = env.open_store();
+    let run = store.run(&run_id).unwrap().unwrap();
+    assert_eq!(run.state, RunState::Running);
+    assert_eq!(run.waiting_reason, None);
+    assert_eq!(run.result, None);
+    assert_eq!(
+        run.lease_owner, None,
+        "恢复后必须释放租约以便 resume/worker 接管"
+    );
+    assert_eq!(run.lease_until, None);
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert_eq!(
+        checkpoint["current"], 0,
+        "失败时不得推进 checkpoint 到下一个任务点"
+    );
+    assert_eq!(checkpoint["task_points"][0]["status"], "pending");
+    assert_eq!(checkpoint["phase"], "quiz_captcha");
+    let events = env
+        .open_store()
+        .events_after(profile.id, 0, Some(&run_id), 50)
+        .unwrap();
+    assert!(events.iter().all(|event| event.event_type != "run.done"));
+    let post_count = || {
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.contains("addStudentWorkNewWeb"))
+            .count()
+    };
+    let card_calls = || {
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.ends_with("/mooc-ans/knowledge/cards"))
+            .count()
+    };
+    assert_eq!(post_count(), 1);
+    let before_cards = card_calls();
+
+    // 去掉瞬时故障后：run resume 只读回查任务卡确认通过并原子提交 confirmed + Done，
+    // 全程不得重发第二次 POST。
+    {
+        let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+        conn.execute_batch("DROP TRIGGER inject_run_done_failure;")
+            .unwrap();
+    }
+    env.push(ok(&cards_html(
+        r#"{"jobid":"5001","isPassed":true,"property":{"module":"work"}}"#,
+    )));
+    let resumed = invoke(&env, profile.id, "run.resume", json!({"run": run_id}))
+        .await
+        .unwrap();
+    let status: JobStatus = serde_json::from_value(resumed).unwrap();
+    assert_eq!(status.state, ContractRunState::Done);
+    assert_eq!(status.result.as_ref().unwrap()["passed"], 1);
+    assert_eq!(post_count(), 1, "只读对账不得重发旧提交");
+    assert!(card_calls() > before_cards, "resume 应只读请求任务卡");
+    let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+    let (state, response_ref): (String, String) = conn
+        .query_row("SELECT state, response_ref FROM write_intents", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(state, "confirmed");
+    assert_eq!(response_ref, "reconcile:cards_passed");
+    let store = env.open_store();
+    let run = store.run(&run_id).unwrap().unwrap();
+    assert_eq!(run.state, RunState::Done);
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert_eq!(checkpoint["current"], 1);
+    assert_eq!(checkpoint["task_points"][0]["status"], "passed");
+}
+
+#[tokio::test]
+async fn quiz_pass_run_update_failure_rolls_back_confirmed_intent_and_checkpoint() {
+    let env = Env::new("quiz-atomic-run-update");
+    let profile = env.create_profile("13800002044", 1_760_000_000);
+    let cards = format!("{},{}", quiz_card("5001"), quiz_card("5002"));
+    push_course_and_chapter(&env);
+    env.push_ok(&cards_html(&cards));
+    env.push_ok(&quiz_choice_html());
+    let started = invoke(
+        &env,
+        profile.id,
+        "study.start",
+        json!({"course": "数据结构"}),
+    )
+    .await
+    .unwrap();
+    let started: StudyStartOutput = serde_json::from_value(started).unwrap();
+    let StudyStartOutput::QuestionSet(set) = started else {
+        panic!("应返回首个 quiz 的 question-set");
+    };
+    let run_id = set.run_id.unwrap();
+
+    env.push_ok(&quiz_choice_html());
+    env.push_ok(r#"{"status":3}"#);
+    env.push_ok(r#"{"status":true}"#);
+    env.push(ok(&cards_html(
+        r#"{"jobid":"5001","isPassed":true,"property":{"module":"work"}},{"jobid":"5002","isPassed":false,"property":{"module":"work"}}"#,
+    )));
+
+    // 多任务点路径在同一事务里确认意图并把 run 写回 running + 下一个 checkpoint；
+    // 注入该 UPDATE 失败，确认意图与 checkpoint 都必须回滚。
+    let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER inject_commit_run_failure BEFORE UPDATE ON runs
+         WHEN NEW.state = 'running'
+          AND NEW.checkpoint LIKE '%\"phase\":\"run\"%'
+          AND OLD.checkpoint LIKE '%\"phase\":\"quiz_submit\"%'
+         BEGIN SELECT RAISE(ABORT, 'injected commit_pass run update failure'); END;",
+    )
+    .unwrap();
+    drop(conn);
+
+    invoke(
+        &env,
+        profile.id,
+        "study.answer",
+        json!({"run": run_id, "answers": choice_answers()}),
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM write_intents WHERE state = 'confirmed'"),
+        0,
+        "run 更新失败时不得保留 confirmed 意图"
+    );
+    let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+    let (intent_state, response_ref): (String, String) = conn
+        .query_row("SELECT state, response_ref FROM write_intents", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(intent_state, "unknown", "事务失败后不得把写意图落成 failed");
+    assert_eq!(response_ref, "commit:unknown");
+    drop(conn);
+    let store = env.open_store();
+    let run = store.run(&run_id).unwrap().unwrap();
+    assert_eq!(run.state, RunState::Running);
+    assert_eq!(run.result, None);
+    assert_eq!(run.lease_owner, None);
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert_eq!(checkpoint["current"], 0);
+    assert_eq!(checkpoint["task_points"][0]["status"], "pending");
+    assert_eq!(checkpoint["task_points"][1]["status"], "pending");
+    assert_eq!(checkpoint["phase"], "quiz_captcha");
+    let post_count = || {
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.contains("addStudentWorkNewWeb"))
+            .count()
+    };
+    assert_eq!(post_count(), 1);
+
+    // 去掉瞬时故障后只读回查显示未通过：不得伪造通过，也不得重发 POST。
+    {
+        let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+        conn.execute_batch("DROP TRIGGER inject_commit_run_failure;")
+            .unwrap();
+    }
+    env.push(ok(&cards_html(
+        r#"{"jobid":"5001","isPassed":false,"property":{"module":"work"}},{"jobid":"5002","isPassed":false,"property":{"module":"work"}}"#,
+    )));
+    let resumed = invoke(&env, profile.id, "run.resume", json!({"run": run_id}))
+        .await
+        .unwrap();
+    let status: JobStatus = serde_json::from_value(resumed).unwrap();
+    assert_eq!(status.state, ContractRunState::Waiting);
+    assert_eq!(status.waiting_reason, Some(PauseKind::Answer));
+    assert_eq!(post_count(), 1, "只读回查未通过时不得重发提交");
+    let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+    let (intent_state, response_ref): (String, String) = conn
+        .query_row("SELECT state, response_ref FROM write_intents", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(intent_state, "failed");
+    assert_eq!(response_ref, "reconcile:cards_not_passed");
+    let store = env.open_store();
+    let run = store.run(&run_id).unwrap().unwrap();
+    assert_eq!(run.state, RunState::Waiting);
+    assert_eq!(run.result, None, "未通过不得写完成结果");
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert_eq!(checkpoint["current"], 0);
+    assert_eq!(checkpoint["task_points"][0]["status"], "pending");
+    let events = store
+        .events_after(profile.id, 0, Some(&run_id), 50)
+        .unwrap();
+    assert!(events.iter().all(|event| event.event_type != "run.done"));
+}
+
+#[tokio::test]
+async fn resume_after_captcha_unknown_reconcile_continues_to_next_task_point() {
+    let env = Env::new("quiz-captcha-reconcile-continue");
+    let profile = env.create_profile("13800002042", 1_760_000_000);
+    let cards = format!("{},{}", quiz_card("5001"), quiz_card("5002"));
+    push_course_and_chapter(&env);
+    env.push_ok(&cards_html(&cards));
+    env.push_ok(&quiz_choice_html());
+    let started = invoke(
+        &env,
+        profile.id,
+        "study.start",
+        json!({"course": "数据结构"}),
+    )
+    .await
+    .unwrap();
+    let started: StudyStartOutput = serde_json::from_value(started).unwrap();
+    let StudyStartOutput::QuestionSet(set) = started else {
+        panic!("应返回首个 quiz 的 question-set");
+    };
+    let run_id = set.run_id.unwrap();
+
+    // 提交响应命中 9010 拦截页：写意图未知 + waiting(captcha)，无开放 challenge。
+    env.push_ok(&quiz_choice_html());
+    env.push_ok(r#"{"status":3}"#);
+    env.push_ok("<html><body>错误码 9010：请完成验证码校验</body></html>");
+    let waiting = invoke(
+        &env,
+        profile.id,
+        "study.answer",
+        json!({"run": run_id, "answers": choice_answers()}),
+    )
+    .await
+    .unwrap();
+    let waiting: JobStatus = serde_json::from_value(waiting).unwrap();
+    assert_eq!(waiting.state, ContractRunState::Waiting);
+    assert_eq!(waiting.waiting_reason, Some(PauseKind::Captcha));
+    let post_count = |env: &Env| {
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.contains("addStudentWorkNewWeb"))
+            .count()
+    };
+    assert_eq!(post_count(&env), 1);
+
+    // 只读回查任务卡确认 5001 通过且还有 5002：resume 应直接继续执行到下一任务点，
+    // 不停在 running 等待第二次 resume。
+    env.push(ok(&cards_html(
+        r#"{"jobid":"5001","isPassed":true,"property":{"module":"work"}},{"jobid":"5002","isPassed":false,"property":{"module":"work"}}"#,
+    )));
+    env.push_ok(&quiz_choice_html_for_second());
+    let resumed = invoke(&env, profile.id, "run.resume", json!({"run": run_id}))
+        .await
+        .unwrap();
+    let status: JobStatus = serde_json::from_value(resumed).unwrap();
+    assert_eq!(status.state, ContractRunState::Waiting);
+    assert_eq!(
+        status.waiting_reason,
+        Some(PauseKind::Answer),
+        "对账确认后应继续推进到第二个 quiz 并等待作答"
+    );
+    assert_eq!(post_count(&env), 1, "只读回查不得重发旧提交");
+    let store = env.open_store();
+    let run = store.run(&run_id).unwrap().unwrap();
+    assert_eq!(run.state, RunState::Waiting);
+    assert_eq!(run.lease_owner, None);
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert_eq!(checkpoint["current"], 1);
+    assert_eq!(checkpoint["task_points"][0]["status"], "passed");
+    assert_eq!(checkpoint["task_points"][1]["status"], "pending");
+    assert_eq!(checkpoint["phase"], "quiz_wait");
+    assert_eq!(
+        checkpoint["quiz"]["task_point_key"], "quiz:1001:5002",
+        "第二个 quiz 应已物化题目集"
+    );
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM write_intents WHERE state = 'confirmed'"),
+        1
+    );
+    assert!(
+        env.replay
+            .calls()
+            .iter()
+            .any(|call| call.url.contains("workId=5002")),
+        "继续执行应请求第二个任务点的作答页"
+    );
+}
+
+#[tokio::test]
+async fn quiz_commit_pass_failure_resume_read_only_confirms_without_repost() {
+    let env = Env::new("quiz-commit-pass-recover");
+    let profile = env.create_profile("13800002047", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_choice_html()).await;
+    env.push_ok(&quiz_choice_html());
+    env.push_ok(r#"{"status":3}"#);
+    env.push_ok(r#"{"status":true}"#);
+    env.push(ok(&cards_html(
+        r#"{"jobid":"5001","isPassed":true,"property":{"module":"work"}}"#,
+    )));
+
+    // 平台已确认通过，但 commit_pass 推进 checkpoint 时事务失败。
+    let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER inject_commit_pass_update_failure BEFORE UPDATE ON runs
+         WHEN NEW.checkpoint LIKE '%\"phase\":\"run\"%'
+          AND OLD.checkpoint LIKE '%\"phase\":\"quiz_submit\"%'
+         BEGIN SELECT RAISE(ABORT, 'injected commit_pass update failure'); END;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let err = invoke(
+        &env,
+        profile.id,
+        "study.answer",
+        json!({"run": run_id, "answers": choice_answers()}),
+    )
+    .await
+    .unwrap_err();
+    assert_ne!(
+        err.code(),
+        xxt_core::contract::v2::ErrorCode::WriteUnknown,
+        "本地事务失败不能伪装成写结果未知"
+    );
+    let post_count = || {
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.contains("addStudentWorkNewWeb"))
+            .count()
+    };
+    let card_calls = || {
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.ends_with("/mooc-ans/knowledge/cards"))
+            .count()
+    };
+    assert_eq!(post_count(), 1);
+    let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+    let (intent_state, response_ref): (String, String) = conn
+        .query_row("SELECT state, response_ref FROM write_intents", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_ne!(intent_state, "failed");
+    assert_eq!(intent_state, "unknown");
+    assert_eq!(response_ref, "commit:unknown");
+    drop(conn);
+    let store = env.open_store();
+    let run = store.run(&run_id).unwrap().unwrap();
+    assert_ne!(run.state, RunState::Failed);
+    assert_eq!(run.state, RunState::Running);
+    assert_eq!(run.lease_owner, None);
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert_eq!(checkpoint["current"], 0);
+    assert_eq!(checkpoint["task_points"][0]["status"], "pending");
+    assert_eq!(checkpoint["phase"], "quiz_captcha");
+    let before_cards = card_calls();
+
+    // 故障消失后 run resume 只读回查任务卡：确认通过后恢复 confirmed/Done，POST 仍为一次。
+    {
+        let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+        conn.execute_batch("DROP TRIGGER inject_commit_pass_update_failure;")
+            .unwrap();
+    }
+    env.push(ok(&cards_html(
+        r#"{"jobid":"5001","isPassed":true,"property":{"module":"work"}}"#,
+    )));
+    let resumed = invoke(&env, profile.id, "run.resume", json!({"run": run_id}))
+        .await
+        .unwrap();
+    let status: JobStatus = serde_json::from_value(resumed).unwrap();
+    assert_eq!(status.state, ContractRunState::Done);
+    assert_eq!(status.result.as_ref().unwrap()["passed"], 1);
+    assert_eq!(post_count(), 1, "只读回查不得重发第二次 POST");
+    assert!(card_calls() > before_cards);
+    let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+    let (intent_state, response_ref): (String, String) = conn
+        .query_row("SELECT state, response_ref FROM write_intents", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(intent_state, "confirmed");
+    assert_eq!(response_ref, "reconcile:cards_passed");
+    let run = store.run(&run_id).unwrap().unwrap();
+    assert_eq!(run.state, RunState::Done);
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert_eq!(checkpoint["current"], 1);
+    assert_eq!(checkpoint["task_points"][0]["status"], "passed");
+}
+
+#[tokio::test]
+async fn quiz_worker_waiting_captcha_unknown_reconcile_continues_to_second_quiz() {
+    let env = Env::new("quiz-worker-captcha-continue");
+    let profile = env.create_profile("13800002048", 1_760_000_000);
+    let cards = format!("{},{}", quiz_card("5001"), quiz_card("5002"));
+    push_course_and_chapter(&env);
+    env.push_ok(&cards_html(&cards));
+    env.push_ok(&quiz_choice_html());
+    let started = invoke(
+        &env,
+        profile.id,
+        "study.start",
+        json!({"course": "数据结构"}),
+    )
+    .await
+    .unwrap();
+    let started: StudyStartOutput = serde_json::from_value(started).unwrap();
+    let StudyStartOutput::QuestionSet(set) = started else {
+        panic!("应返回首个 quiz 的 question-set");
+    };
+    let run_id = set.run_id.unwrap();
+
+    // 提交响应命中 9010 拦截页：写意图未知 + waiting(captcha)，无开放 challenge。
+    env.push_ok(&quiz_choice_html());
+    env.push_ok(r#"{"status":3}"#);
+    env.push_ok("<html><body>错误码 9010：请完成验证码校验</body></html>");
+    let waiting = invoke(
+        &env,
+        profile.id,
+        "study.answer",
+        json!({"run": run_id, "answers": choice_answers()}),
+    )
+    .await
+    .unwrap();
+    let waiting: JobStatus = serde_json::from_value(waiting).unwrap();
+    assert_eq!(waiting.state, ContractRunState::Waiting);
+    assert_eq!(waiting.waiting_reason, Some(PauseKind::Captcha));
+    let post_count = || {
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.contains("addStudentWorkNewWeb"))
+            .count()
+    };
+    assert_eq!(post_count(), 1);
+
+    // 直接由 worker 分派 waiting(captcha) 的未知提交：只读回查确认 5001 通过后，
+    // 应走 continue 分支在同一轮推进到第二个 quiz 并停在 waiting(answer)。
+    env.push(ok(&cards_html(
+        r#"{"jobid":"5001","isPassed":true,"property":{"module":"work"}},{"jobid":"5002","isPassed":false,"property":{"module":"work"}}"#,
+    )));
+    env.push_ok(&quiz_choice_html_for_second());
+    let mut ctx = env.context(1_760_000_001);
+    let status = run_study_with(
+        &mut ctx,
+        profile.id,
+        &run_id,
+        "worker-captcha-continue",
+        &wait_options(Arc::new(RecordingSleeper::new()), None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status.state, ContractRunState::Waiting);
+    assert_eq!(
+        status.waiting_reason,
+        Some(PauseKind::Answer),
+        "worker 对账确认后应继续推进到第二个 quiz"
+    );
+    assert_eq!(post_count(), 1, "只读对账不得重发第一题提交");
+    let store = env.open_store();
+    let run = store.run(&run_id).unwrap().unwrap();
+    assert_eq!(run.state, RunState::Waiting);
+    assert_eq!(run.lease_owner, None);
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert_eq!(checkpoint["current"], 1);
+    assert_eq!(checkpoint["task_points"][0]["status"], "passed");
+    assert_eq!(checkpoint["task_points"][1]["status"], "pending");
+    assert_eq!(checkpoint["phase"], "quiz_wait");
+    assert_eq!(checkpoint["quiz"]["task_point_key"], "quiz:1001:5002");
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM write_intents WHERE state = 'confirmed'"),
+        1
+    );
+    assert!(env
+        .replay
+        .calls()
+        .iter()
+        .any(|call| call.url.contains("workId=5002")));
+}
+
+#[tokio::test]
+async fn quiz_commit_pass_and_recovery_write_failure_keeps_intent_then_resume_reconciles() {
+    let env = Env::new("quiz-commit-pass-recovery-write-failure");
+    let profile = env.create_profile("13800002049", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_choice_html()).await;
+    env.push_ok(&quiz_choice_html());
+    env.push_ok(r#"{"status":3}"#);
+    env.push_ok(r#"{"status":true}"#);
+    env.push(ok(&cards_html(
+        r#"{"jobid":"5001","isPassed":true,"property":{"module":"work"}}"#,
+    )));
+
+    // commit_pass 与随后 best-effort 恢复写 runs 都失败。
+    let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER inject_runs_update_failure BEFORE UPDATE ON runs
+         WHEN OLD.checkpoint LIKE '%\"phase\":\"quiz_submit\"%'
+          AND (NEW.checkpoint LIKE '%\"phase\":\"run\"%'
+               OR NEW.checkpoint LIKE '%\"phase\":\"quiz_captcha\"%')
+         BEGIN SELECT RAISE(ABORT, 'injected runs update failure'); END;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let err = invoke(
+        &env,
+        profile.id,
+        "study.answer",
+        json!({"run": run_id, "answers": choice_answers()}),
+    )
+    .await
+    .unwrap_err();
+    assert_ne!(
+        err.code(),
+        xxt_core::contract::v2::ErrorCode::WriteUnknown,
+        "本地事务失败不能伪装成写结果未知"
+    );
+    let post_count = || {
+        env.replay
+            .calls()
+            .iter()
+            .filter(|call| call.url.contains("addStudentWorkNewWeb"))
+            .count()
+    };
+    assert_eq!(post_count(), 1);
+    let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+    let intent_state: String = conn
+        .query_row("SELECT state FROM write_intents", [], |row| row.get(0))
+        .unwrap();
+    assert_ne!(intent_state, "failed");
+    assert_eq!(intent_state, "intent");
+    drop(conn);
+    let store = env.open_store();
+    let run = store.run(&run_id).unwrap().unwrap();
+    assert_eq!(run.state, RunState::Running);
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert_eq!(checkpoint["phase"], "quiz_submit");
+    assert_eq!(checkpoint["current"], 0);
+
+    // 存储恢复且租约过期后，run resume 仍走只读卡片对账恢复 confirmed/Done，POST 仍 1 次。
+    {
+        let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+        conn.execute_batch("DROP TRIGGER inject_runs_update_failure;")
+            .unwrap();
+    }
+    env.push(ok(&cards_html(
+        r#"{"jobid":"5001","isPassed":true,"property":{"module":"work"}}"#,
+    )));
+    let resumed = invoke_at(
+        &env,
+        Some(profile.id),
+        "run.resume",
+        json!({"run": run_id}),
+        1_760_000_500,
+    )
+    .await
+    .unwrap();
+    let status: JobStatus = serde_json::from_value(resumed).unwrap();
+    assert_eq!(status.state, ContractRunState::Done);
+    assert_eq!(post_count(), 1, "只读回查不得重发第二次 POST");
+    let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+    let (state, response_ref): (String, String) = conn
+        .query_row("SELECT state, response_ref FROM write_intents", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(state, "confirmed");
+    assert_eq!(response_ref, "reconcile:cards_passed");
+    let run = store.run(&run_id).unwrap().unwrap();
+    assert_eq!(run.state, RunState::Done);
+    let checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
+    assert_eq!(checkpoint["task_points"][0]["status"], "passed");
 }

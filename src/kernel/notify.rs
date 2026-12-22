@@ -6,6 +6,7 @@
 //! `delivering` 行。`notify_test` 只直接投递一条测试事件一次，不写事件 / outbox。
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use hmac::{Hmac, Mac};
@@ -173,6 +174,16 @@ fn build_webhook_client() -> Result<reqwest::Client, KernelError> {
         .map_err(|err| KernelError::internal(format!("初始化 webhook HTTP 客户端失败：{err}")))
 }
 
+/// 进程内共享 webhook HTTP 客户端：超时、重定向策略都是常量，复用连接池与 TLS 配置，
+/// 避免每条投递都重建客户端。
+fn shared_webhook_client() -> Result<reqwest::Client, KernelError> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| build_webhook_client().map_err(|err| err.message().to_string()))
+        .clone()
+        .map_err(KernelError::internal)
+}
+
 struct DeliveryReply {
     delivered: bool,
     status: Option<u16>,
@@ -336,7 +347,7 @@ pub async fn dispatch_once(
     let prepared = prepare_delivery(notify, store, &entry, now);
     let delivery_started = std::time::Instant::now();
     let delivery = match prepared {
-        Ok(prepared) => match build_webhook_client() {
+        Ok(prepared) => match shared_webhook_client() {
             Ok(client) => {
                 let reply = post_webhook(
                     &client,
@@ -520,7 +531,7 @@ pub async fn notify_test(
             })
         }
     };
-    let client = match build_webhook_client() {
+    let client = match shared_webhook_client() {
         Ok(client) => client,
         Err(err) => {
             return Ok(NotifyTestResult {
@@ -606,6 +617,32 @@ async fn sleep_or_shutdown(shutdown: &mut watch::Receiver<bool>, delay: Duration
     }
 }
 
+/// 空闲等待：定时兜底与事件唤醒二者先到者生效；事件写入在本进程内立即投递 outbox。
+async fn sleep_or_wake(
+    shutdown: &mut watch::Receiver<bool>,
+    wake: &mut watch::Receiver<u64>,
+    delay: Duration,
+) -> bool {
+    if *shutdown.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => *shutdown.borrow(),
+        _ = wait_shutdown(shutdown) => true,
+        changed = wake.changed() => {
+            if changed.is_err() {
+                // 唤醒器已关闭时退回纯定时等待，避免空转。
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => *shutdown.borrow(),
+                    _ = wait_shutdown(shutdown) => true,
+                }
+            } else {
+                *shutdown.borrow()
+            }
+        }
+    }
+}
+
 /// serve 进程内的 outbox dispatcher 循环：启动即处理到期行，空闲时短间隔轮询；
 /// 单轮 DB/客户端错误做有界退避重试而不退出；收到 shutdown 后停止领取新行并在限时内排空。
 pub async fn run_outbox_dispatcher(
@@ -615,6 +652,8 @@ pub async fn run_outbox_dispatcher(
 ) -> Result<(), KernelError> {
     let mut store: Option<Store> = None;
     let mut backoff_ms = 100u64;
+    // 订阅事件写入通知：事务提交后的 outbox 行立即被认领，不等下一轮 200 ms 轮询。
+    let mut wake = crate::kernel::events::global_event_notify().subscribe();
     loop {
         if *shutdown.borrow() {
             if let Some(store) = store.as_mut() {
@@ -649,9 +688,12 @@ pub async fn run_outbox_dispatcher(
             Ok(report) => {
                 backoff_ms = 100;
                 if report.claimed == 0 {
-                    let _ =
-                        sleep_or_shutdown(&mut shutdown, Duration::from_millis(OUTBOX_POLL_MILLIS))
-                            .await;
+                    let _ = sleep_or_wake(
+                        &mut shutdown,
+                        &mut wake,
+                        Duration::from_millis(OUTBOX_POLL_MILLIS),
+                    )
+                    .await;
                 }
             }
             Err(err) => {

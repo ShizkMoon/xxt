@@ -185,7 +185,8 @@ pub(crate) async fn dispatch_active(
 ) -> Result<JobStatus, KernelError> {
     match kind {
         StoreRunKind::Study => {
-            run_study_with(ctx, profile_id, run_id, owner, &StudyOptions::default()).await
+            let options = StudyOptions::from_config(&ctx.config.study.video);
+            run_study_with(ctx, profile_id, run_id, owner, &options).await
         }
         StoreRunKind::Materialize => run_materialize(ctx, profile_id, run_id, owner).await,
         StoreRunKind::Submit => {

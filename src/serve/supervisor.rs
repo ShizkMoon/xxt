@@ -126,35 +126,50 @@ pub(crate) async fn run_worker_supervisor(
     let semaphore = Arc::new(Semaphore::new(concurrency));
     let mut tasks: HashMap<String, RunningTask> = HashMap::new();
     let mut scan_backoff_ms = 100u64;
+    // 复用同一条连接扫描，避免每 200 ms 重开库并重跑连接级 PRAGMA。
+    let mut store: Option<Store> = None;
+    // 进程内事件通知（命令完成、worker 完成、全局事件写入）立即触发重扫。
+    let mut events_rx = events.subscribe();
 
     loop {
         reap_finished(&mut tasks).await;
         if *shutdown.borrow() {
             break;
         }
-        let candidates = match Store::open(&db_path)
-            .map_err(KernelError::from)
-            .and_then(|store| candidate_run_ids(&store, unix_now()))
-        {
-            Ok(candidates) => {
+        if store.is_none() {
+            match Store::open(&db_path) {
+                Ok(opened) => store = Some(opened),
+                Err(err) => {
+                    let code = KernelError::from(err).code();
+                    tracing::warn!(
+                        code = code.as_str(),
+                        "serve worker supervisor 打开数据库失败，退避重试"
+                    );
+                    let delay = Duration::from_millis(scan_backoff_ms);
+                    scan_backoff_ms = (scan_backoff_ms * 2).min(5_000);
+                    let _ = sleep_or_shutdown_scan(&mut shutdown, delay).await;
+                    continue;
+                }
+            }
+        }
+        let candidates = match store.as_ref().map(|s| candidate_run_ids(s, unix_now())) {
+            Some(Ok(candidates)) => {
                 scan_backoff_ms = 100;
                 candidates
             }
-            Err(err) => {
-                // 单轮 DB 瞬时错误不退出 supervisor：有界退避后重新扫描。
+            Some(Err(err)) => {
+                // 单轮 DB 瞬时错误不退出 supervisor：丢弃连接，有界退避后重开重扫。
+                store = None;
                 tracing::warn!(
                     code = err.code().as_str(),
                     "serve worker supervisor 扫描失败，退避重试"
                 );
                 let delay = Duration::from_millis(scan_backoff_ms);
                 scan_backoff_ms = (scan_backoff_ms * 2).min(5_000);
-                let mut rx = shutdown.clone();
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = wait_shutdown(&mut rx) => {}
-                }
+                let _ = sleep_or_shutdown_scan(&mut shutdown, delay).await;
                 continue;
             }
+            None => continue,
         };
         for run_id in candidates {
             if *shutdown.borrow() {
@@ -207,19 +222,7 @@ pub(crate) async fn run_worker_supervisor(
         if *shutdown.borrow() {
             break;
         }
-        if tasks.is_empty() {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(WORKER_POLL_MILLIS)) => {}
-                _ = wait_shutdown(&mut shutdown) => {}
-            }
-        } else {
-            let sleep = tokio::time::sleep(Duration::from_millis(WORKER_POLL_MILLIS));
-            tokio::pin!(sleep);
-            tokio::select! {
-                _ = &mut sleep => {}
-                _ = wait_shutdown(&mut shutdown) => {}
-            }
-        }
+        wait_scan_or_wake(&mut shutdown, &mut events_rx).await;
     }
 
     // 停机：等待到安全点；超时取消并用同一 owner 释放租约。
@@ -234,6 +237,43 @@ pub(crate) async fn run_worker_supervisor(
     let remaining: Vec<(String, RunningTask)> = tasks.drain().collect();
     release_remaining_leases(&db_path, &config, remaining).await;
     Ok(())
+}
+
+async fn wait_scan_or_wake(
+    shutdown: &mut watch::Receiver<bool>,
+    events_rx: &mut watch::Receiver<u64>,
+) {
+    let delay = Duration::from_millis(WORKER_POLL_MILLIS);
+    if *shutdown.borrow() {
+        return;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => {}
+        _ = wait_shutdown(shutdown) => {}
+        changed = events_rx.changed() => {
+            if changed.is_ok() {
+                // 10 ms 合并同一批命令/worker 连续写入的通知，避免每次事件都重扫。
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    _ = wait_shutdown(shutdown) => {}
+                }
+            } else {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = wait_shutdown(shutdown) => {}
+                }
+            }
+        }
+    }
+}
+
+/// 错误退避：只等待定时器或停机信号，不被事件通知提前唤醒。
+async fn sleep_or_shutdown_scan(shutdown: &mut watch::Receiver<bool>, delay: Duration) {
+    let mut rx = shutdown.clone();
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => {}
+        _ = wait_shutdown(&mut rx) => {}
+    }
 }
 
 fn gc_once_blocking(

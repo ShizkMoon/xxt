@@ -30,6 +30,9 @@ pub const DEFAULT_MEDIA_PREFIX: crate::proto::endpoints::MediaLogPrefix =
 /// 单任务点最多上报次数；到顶仍 `isPassed=false` 则失败，绝不冒充完成。
 pub const MAX_MEDIA_REPORTS: u32 = 64;
 
+/// 单任务点因明确 403/9010 进入 challenge 恢复的次数上限；到顶后失败关闭，避免 resume 死循环。
+pub const MAX_TASK_RECOVERIES: u32 = 2;
+
 /// 课程定位（来自已解析的课程列表，不含会话凭据）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,7 +64,7 @@ impl StudyCourse {
     }
 }
 
-/// 任务点类型；未知类型 fail-closed。
+/// 任务点类型；未知类型不再中止整门课，按不可自动完成任务点处理。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskKind {
@@ -70,6 +73,8 @@ pub enum TaskKind {
     Document,
     Reading,
     Quiz,
+    Hyperlink,
+    Live,
     Unknown,
 }
 
@@ -81,8 +86,18 @@ impl TaskKind {
             Self::Document => "document",
             Self::Reading => "reading",
             Self::Quiz => "quiz",
+            Self::Hyperlink => "hyperlink",
+            Self::Live => "live",
             Self::Unknown => "unknown",
         }
+    }
+
+    /// 是否存在已验证的自动推进路径；`hyperlink`/`live` 与未知类型仅识别不伪造完成。
+    pub const fn is_auto_executable(self) -> bool {
+        matches!(
+            self,
+            Self::Video | Self::Audio | Self::Document | Self::Reading | Self::Quiz
+        )
     }
 
     /// `property.module` → 类型。只有 `insertvideo` 有已验证的文字证据；其余取值按
@@ -94,6 +109,8 @@ impl TaskKind {
             "insertdoc" | "document" | "doc" => Self::Document,
             "read" | "reading" => Self::Reading,
             "work" | "quiz" => Self::Quiz,
+            "hyperlink" | "insertlink" | "link" => Self::Hyperlink,
+            "insertlive" | "live" => Self::Live,
             _ => Self::Unknown,
         }
     }
@@ -110,7 +127,24 @@ impl TaskKind {
             Some("video") => Self::Video,
             Some("audio") => Self::Audio,
             Some("work" | "workid" | "quiz") => Self::Quiz,
+            Some("hyperlink" | "insertlink" | "link") => Self::Hyperlink,
+            Some("insertlive" | "live") => Self::Live,
             _ => Self::Unknown,
+        }
+    }
+}
+
+/// 任务点不可自动完成的原因；只描述本地可判定事实，不含敏感信息。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskBlockReason {
+    TaskKindUnsupported,
+}
+
+impl TaskBlockReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TaskKindUnsupported => "task_kind_unsupported",
         }
     }
 }
@@ -155,18 +189,71 @@ pub struct TaskPoint {
     #[serde(default)]
     pub duration_secs: u32,
     pub status: TaskStatus,
+    /// 非测验且无已验证完成路径时的阻断原因；旧 checkpoint 缺省为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<TaskBlockReason>,
     #[serde(default)]
     pub playing_secs: u32,
     #[serde(default)]
     pub reports: u32,
+    /// instant 模式的全时长探针是否已经尝试（每任务点最多一次）；旧 checkpoint 缺省为 false。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub instant_probed: bool,
+    /// 因 403/9010 进入 challenge 恢复的累计次数；旧 checkpoint 缺省为 0。
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub recoveries: u32,
+    /// 最近一次明确 403 拒绝时的媒体观测摘要（sha256）；恢复时必须观察到新状态才重报。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_observation: Option<String>,
+    /// 卡片 `rt`（`property.rt` 或 `otherInfo -rt_d|-rt_1`）；缺省上报用 0.9。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rt: Option<String>,
+    /// 卡片 `attDuration` 原始值（有值才发）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub att_duration: Option<String>,
+    /// 卡片 `attDurationEnc`（有值才发）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub att_duration_enc: Option<String>,
+    /// 卡片 `videoFaceCaptureEnc`；上报时空值也必须带同名参数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_face_capture_enc: Option<String>,
+    /// 发现该任务卡时命中的任务卡页号 `num`；旧 checkpoint 缺省为 `None`，回查走整章扫描。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_page: Option<u8>,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl TaskPoint {
-    /// 从一张卡片生成任务点。非任务点文档（`job != true`）和 `property.read=true`
-    /// 的阅读卡片返回 `None`；卡片 `isPassed=true` 直接记为已通过。
+    /// 从一张卡片生成任务点。非任务点附件（`job != true` 的视频/音频/文档/链接）与
+    /// `property.read=true` 的阅读卡片返回 `None`；作业卡（`workid`/`property._jobid`）
+    /// 可缺 `job` 字段，仍保留为任务点。卡片 `isPassed=true` 直接记为已通过。
     pub fn from_card(knowledge_id: &str, index: usize, card: &CardAttachment) -> Option<Self> {
+        Self::from_card_at_page(knowledge_id, index, card, None)
+    }
+
+    /// 同 [`Self::from_card`]，并记录卡片来源页号（供后续定点回查）。
+    pub fn from_card_at_page(
+        knowledge_id: &str,
+        index: usize,
+        card: &CardAttachment,
+        card_page: Option<u8>,
+    ) -> Option<Self> {
         let kind = TaskKind::from_card(card);
-        if kind == TaskKind::Document && card.job != Some(true) {
+        let non_task = match card.job {
+            Some(true) => false,
+            Some(false) => kind != TaskKind::Quiz,
+            // 已核实参考规则：视频/音频/文档/链接/直播等只有 `job=true` 才算任务点，缺 `job` 不收；
+            // 作业卡（workid/quiz）与阅读卡例外，缺 `job` 仍保留。
+            None => !matches!(kind, TaskKind::Quiz | TaskKind::Reading),
+        };
+        if non_task {
             return None;
         }
         if kind == TaskKind::Reading && card.property_read == Some(true) {
@@ -193,8 +280,24 @@ impl TaskPoint {
             jtoken: card.jtoken.clone(),
             duration_secs: card.duration_secs.unwrap_or(0),
             status,
-            playing_secs: 0,
+            blocked_reason: if status == TaskStatus::Pending && !kind.is_auto_executable() {
+                Some(TaskBlockReason::TaskKindUnsupported)
+            } else {
+                None
+            },
+            playing_secs: card
+                .play_time_ms
+                .map(|ms| u32::try_from(ms / 1000).unwrap_or(u32::MAX))
+                .unwrap_or(0),
             reports: 0,
+            instant_probed: false,
+            recoveries: 0,
+            rejected_observation: None,
+            rt: card.rt.clone(),
+            att_duration: card.att_duration.clone(),
+            att_duration_enc: card.att_duration_enc.clone(),
+            video_face_capture_enc: card.video_face_capture_enc.clone(),
+            card_page,
         })
     }
 }
@@ -434,17 +537,46 @@ impl StudyState {
             .count()
     }
 
+    pub fn blocked_count(&self) -> usize {
+        self.task_points
+            .iter()
+            .filter(|point| point.status != TaskStatus::Passed && point_is_blocked(point))
+            .count()
+    }
+
+    /// 剩余未完成项是否全部不可自动完成（旧 checkpoint 缺 `blocked_reason` 时按类型判定）。
+    pub fn all_unfinished_blocked(&self) -> bool {
+        let mut any = false;
+        for point in &self.task_points {
+            if point.status == TaskStatus::Passed {
+                continue;
+            }
+            any = true;
+            if !point_is_blocked(point) {
+                return false;
+            }
+        }
+        any
+    }
+
     /// 完成结果的安全摘要（不含答案/URL/objectid）。
     pub fn result_value(&self) -> serde_json::Value {
         let points: Vec<serde_json::Value> = self
             .task_points
             .iter()
             .map(|point| {
-                serde_json::json!({
+                let mut entry = serde_json::json!({
                     "task_point_key": point.key,
                     "kind": point.kind.as_str(),
                     "status": point.status.as_str(),
-                })
+                });
+                if point.status != TaskStatus::Passed && point_is_blocked(point) {
+                    let reason = point
+                        .blocked_reason
+                        .unwrap_or(TaskBlockReason::TaskKindUnsupported);
+                    entry["blocked_reason"] = serde_json::json!(reason.as_str());
+                }
+                entry
             })
             .collect();
         serde_json::json!({
@@ -452,6 +584,7 @@ impl StudyState {
             "clazz_id": self.course.clazz_id,
             "passed": self.passed_count(),
             "total": self.task_points.len(),
+            "blocked": self.blocked_count(),
             "task_points": points,
         })
     }
@@ -478,6 +611,10 @@ impl StudyState {
             quiz.question_set(cas, profile_id)?,
         )))
     }
+}
+
+fn point_is_blocked(point: &TaskPoint) -> bool {
+    point.blocked_reason.is_some() || !point.kind.is_auto_executable()
 }
 
 /// 题目策略判定；`blocked_reason=None` 表示自动认领在策略上允许。

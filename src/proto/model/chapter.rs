@@ -17,3 +17,23 @@ pub struct ChapterTree {
     pub progress: Option<Progress>,
     pub nodes: Vec<ChapterNode>,
 }
+
+/// 章节完成状态。只从页面明确标记推断；缺少标记或标记冲突时保持 `Unknown`，
+/// 调用方必须按全量扫描处理，禁止猜测「已完成」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChapterCompletion {
+    /// 明确已完成且没有任何未完成/待学标记。
+    Completed,
+    /// 明确存在未完成、待学、暂未开放等标记（即使同时出现已完成图标也不跳过）。
+    Unfinished,
+    /// 页面没有给出可判定的状态标记。
+    Unknown,
+}
+
+/// 带 `knowledgeid` 的章节目录条目；顺序与页面 `toOld(...)` 顺序一致。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ChapterEntry {
+    pub knowledge_id: String,
+    pub completion: ChapterCompletion,
+}

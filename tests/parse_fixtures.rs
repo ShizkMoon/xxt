@@ -1125,3 +1125,28 @@ fn fixture_manifest_matches_directory() {
     assert_eq!(PARSED_PAGES.len(), 12, "六试点页 + M2 五页 + A4 合成听力页");
     assert_eq!(PARSED_JSON.len(), 3, "课表 / 通知 / 云盘");
 }
+
+#[test]
+fn knowledge_cards_parse_tolerates_old_shape_and_fails_closed_when_unopened() {
+    let html = r#"<html><script>mArg = ""; try { mArg = {"attachments":[
+        {"type":"video","objectId":"obj-v","jobid":"v1","otherInfo":"nodeId_1-cpi_x-rt_d&courseId=1","playTime":3000,"attDuration":60,"attDurationEnc":"e","videoFaceCaptureEnc":"f","property":{"module":"insertvideo","duration":60}},
+        {"type":"workid","property":{"_jobid":"work-9","workid":"9"}}
+    ]}; } catch(e) {}</script></html>"#;
+    let cards =
+        xxt::proto::parse::cards::parse_knowledge_cards(html).expect("旧形态任务卡应能解析");
+    assert_eq!(cards.len(), 2);
+    assert_eq!(cards[0].play_time_ms, Some(3000));
+    assert_eq!(cards[0].rt.as_deref(), Some("0.9"));
+    assert_eq!(cards[0].att_duration.as_deref(), Some("60"));
+    assert_eq!(cards[0].att_duration_enc.as_deref(), Some("e"));
+    assert_eq!(cards[0].video_face_capture_enc.as_deref(), Some("f"));
+    assert_eq!(cards[1].jobid.as_deref(), Some("work-9"));
+
+    let err =
+        xxt::proto::parse::cards::parse_knowledge_cards("<html><body>该章节未开放</body></html>")
+            .expect_err("章节未开放必须 fail-closed");
+    assert!(
+        matches!(err, xxt::proto::ProtoError::ParseDrift { ref detail, .. } if detail.contains("章节未开放")),
+        "实际 {err:?}"
+    );
+}

@@ -58,6 +58,26 @@ secret_env = "XXT_WEBHOOK_OPS_SECRET"
 # 设为 true 时必须配置可用的 [agent.transcribe] provider（http 或 command），否则 agent 启动预检失败。
 listening_auto = false
 
+[study.video]
+# 默认保守极速：fast 1.6–2.0x、hop 30–90s、抖动 2000ms。
+# 真实测试：2901s 视频用 instant（1 次 isdrag=4 全时长探针）+ fast 8–16x 共 29 次上报，
+# 累计约 390 秒 worker 时间达到 playing_secs=2901/2901，平台始终未返回 isPassed，最终 Conflict 失败；
+# 91s 视频 1x 用 4 次上报通过；默认 fast 已在真实账号 99 秒视频验证通过：3 次上报，
+# 约 81–103 秒，目标 passed，课程进度 1/27→2/27，无错误码、无遗留进程；339s 视频（playing_secs=309/339, reports=5）与
+# 552s 视频（playing_secs=520/552, reports=6）也通过，所在课程 11/20→13/20；>552s 长视频和完整 20 点课程尚未跑完。
+# 参考实现 2x 稳定、3/4x 会被播放器重置。
+# standard：固定 1x 低特征；fast：随机倍速+随机 hop；instant：先发单次全时长探针，失败回退 fast。
+# 更高倍速（>2x）属实验性配置，可能不被平台接受或触发风控/9010。
+mode = "fast"                # standard | fast | instant
+speed_min = 1.6              # 1.0–64.0，且 speed_min <= speed_max；默认 1.6–2.0
+speed_max = 2.0
+hop_min_secs = 30            # 1–90，且 hop_min_secs <= hop_max_secs；默认 30–90
+hop_max_secs = 90
+jitter_ms = 2000             # 0–3000；fast/instant 回退时请求前后随机抖动
+auto_solve = true            # 媒体 403/9010 时用 solver 链自动过验证；默认链 ["agent"] 仍只交接
+instant_probe = false        # 仅显式 mode="instant" 且本项为 true 才发 isdrag=4 全时长探针；
+                             # 真账号 2901s 视频未获 isPassed，可能触发风控/9010，失败自动回退 fast
+
 [agent]
 # 仅本机 serve 可开启；云部署保持 false。开启后进程内常驻同一 AgentRunner。
 enabled = false

@@ -1,6 +1,6 @@
 //! 本地解题循环：发现可领任务 → claim → 工作区 → 驱动 → 校验 → 提交/释放 → 清理。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -12,11 +12,16 @@ use xxt_core::contract::v2::{
 
 use crate::kernel::temp::new_attempt_id;
 
-use super::driver::{run_driver, validate_driver, LEASE_MARGIN_SECS, PROMPT_MD};
+use super::driver::{
+    driver_fingerprint, run_driver, validate_driver, DriverFingerprint, LEASE_MARGIN_SECS,
+    PROMPT_MD,
+};
 use super::error::AgentError;
 use super::options::AgentOptions;
 use super::port::AgentPort;
-use super::transcribe::{prompt_with_transcripts, select_audio_indices, transcribe_audio};
+use super::transcribe::{
+    prompt_with_transcripts, select_audio_indices, transcribe_batch, TranscribeJob,
+};
 use super::workspace::{
     create_workspace, ensure_manifest_usable, validate_answers_output, write_answer_schema,
     write_asset, write_prompt, write_question_set, write_task, write_transcript, AgentTask,
@@ -31,6 +36,33 @@ const MAX_LEASE_SKEW_SECS: i64 = 5;
 /// release 的可重试次数与退避基数（仅对 transient 错误）。
 const RELEASE_MAX_RETRIES: u32 = 2;
 const RELEASE_RETRY_DELAY: Duration = Duration::from_millis(40);
+/// 常驻循环失败后的初始退避与上限下限，避免失败 claim 或瞬时错误形成热循环。
+const FAILURE_BACKOFF_MIN: Duration = Duration::from_millis(200);
+const FAILURE_BACKOFF_MAX_FLOOR: Duration = Duration::from_secs(2);
+
+struct FailureBackoff {
+    next: Duration,
+    cap: Duration,
+}
+
+impl FailureBackoff {
+    fn new(poll_interval: Duration) -> Self {
+        Self {
+            next: FAILURE_BACKOFF_MIN,
+            cap: poll_interval.max(FAILURE_BACKOFF_MAX_FLOOR),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.next = FAILURE_BACKOFF_MIN;
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let delay = self.next;
+        self.next = (self.next * 2).min(self.cap);
+        delay
+    }
+}
 
 /// 一次认领处理的结果类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,11 +126,21 @@ impl AgentPass {
 pub struct AgentRunner<P> {
     options: AgentOptions,
     port: P,
+    /// 驱动探测结果缓存：记录探测时的可执行文件指纹，替换或运行失败后重新探测。
+    ///
+    /// 探测失败不置位，下次调用仍会重试。
+    driver_validated: bool,
+    driver_fingerprint: Option<DriverFingerprint>,
 }
 
 impl<P: AgentPort> AgentRunner<P> {
     pub fn new(options: AgentOptions, port: P) -> Self {
-        Self { options, port }
+        Self {
+            options,
+            port,
+            driver_validated: false,
+            driver_fingerprint: None,
+        }
     }
 
     pub fn options(&self) -> &AgentOptions {
@@ -122,7 +164,7 @@ impl<P: AgentPort> AgentRunner<P> {
     pub async fn run_once(&mut self) -> Result<Option<AgentPass>, AgentError> {
         self.options.validate()?;
         let mut cancel = Box::pin(std::future::pending::<()>());
-        validate_driver(&self.options, &mut cancel).await?;
+        self.ensure_driver_validated(&mut cancel).await?;
         let outcome = self.run_round(&mut cancel).await?;
         Ok(outcome.map(|outcome| outcome.pass))
     }
@@ -136,38 +178,96 @@ impl<P: AgentPort> AgentRunner<P> {
     {
         self.options.validate()?;
         let mut cancel = Box::pin(cancel);
-        match validate_driver(&self.options, &mut cancel).await {
+        match self.ensure_driver_validated(&mut cancel).await {
             Ok(()) => {}
             Err(AgentError::Cancelled) => return Ok(()),
             Err(err) => return Err(err),
         }
+        let mut backoff = FailureBackoff::new(self.options.poll_interval);
+        let mut last_transient: Option<String> = None;
         loop {
-            match self.run_round(&mut cancel).await {
+            // 驱动被替换或上次运行失败后重新探测；指纹未变时只做一次元数据比较。
+            if !self.driver_validated
+                || driver_fingerprint(&self.options) != self.driver_fingerprint
+            {
+                match self.ensure_driver_validated(&mut cancel).await {
+                    Ok(()) => {}
+                    Err(AgentError::Cancelled) => return Ok(()),
+                    Err(err) => return Err(err),
+                }
+            }
+            let sleep_for = match self.run_round(&mut cancel).await {
                 Ok(Some(outcome)) => {
                     let cancelled = outcome.cancelled;
-                    on_pass(outcome.pass);
+                    let pass = outcome.pass;
+                    let failed = pass.outcome == AgentOutcome::Failed;
+                    if failed
+                        && matches!(
+                            pass.error_code.as_deref(),
+                            Some("DriverFailed" | "DriverUnavailable")
+                        )
+                    {
+                        self.driver_validated = false;
+                        self.driver_fingerprint = None;
+                    }
+                    on_pass(pass);
                     if cancelled {
                         return Ok(());
                     }
+                    if failed {
+                        // 失败 claim（release 后可再次 claimable）必须退避，不能热循环。
+                        Some(backoff.next_delay())
+                    } else {
+                        // 成功处理完一单立即重查队列，不额外等待 poll_interval。
+                        backoff.reset();
+                        last_transient = None;
+                        None
+                    }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    backoff.reset();
+                    last_transient = None;
+                    Some(self.options.poll_interval)
+                }
                 Err(AgentError::Cancelled) => return Ok(()),
                 Err(err) if err.is_transient() => {
-                    eprintln!(
-                        "xxt agent: run {} 端口暂时不可用（{}），稍后重试",
-                        self.options.profile,
-                        err.error_code()
-                    );
+                    let code = err.error_code().to_string();
+                    if last_transient.as_deref() != Some(code.as_str()) {
+                        eprintln!(
+                            "xxt agent: run {} 端口暂时不可用（{}），稍后重试",
+                            self.options.profile, code
+                        );
+                        last_transient = Some(code);
+                    }
+                    Some(backoff.next_delay())
                 }
                 Err(err) => return Err(err),
-            }
+            };
+            let Some(sleep_for) = sleep_for else {
+                continue;
+            };
 
             tokio::select! {
                 biased;
                 _ = cancel.as_mut() => return Ok(()),
-                _ = tokio::time::sleep(self.options.poll_interval) => {}
+                _ = tokio::time::sleep(sleep_for) => {}
             }
         }
+    }
+
+    /// 首次调用时探测 driver；成功后缓存，后续 `run_once` / `run` 不再起子进程。
+    async fn ensure_driver_validated<C: Future<Output = ()> + Send>(
+        &mut self,
+        cancel: &mut Pin<Box<C>>,
+    ) -> Result<(), AgentError> {
+        let fingerprint = driver_fingerprint(&self.options);
+        if self.driver_validated && self.driver_fingerprint == fingerprint {
+            return Ok(());
+        }
+        validate_driver(&self.options, cancel).await?;
+        self.driver_validated = true;
+        self.driver_fingerprint = fingerprint;
+        Ok(())
     }
 
     async fn run_round<C: Future<Output = ()> + Send>(
@@ -407,20 +507,6 @@ fn status_to_submit(status: &JobStatus) -> SubmitStatus {
     }
 }
 
-fn effective_transcribe_timeout(
-    options: &AgentOptions,
-    deadline: tokio::time::Instant,
-) -> Result<Duration, AgentError> {
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
-        return Err(AgentError::TranscriptionFailed(
-            "剩余租约时间不足，无法转写音频".to_string(),
-        ));
-    }
-    let configured = Duration::from_millis(options.transcribe.timeout_ms);
-    Ok(configured.min(remaining))
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn attempt_claim<A: AgentPort, C: Future<Output = ()> + Send>(
     options: &AgentOptions,
@@ -441,8 +527,12 @@ async fn attempt_claim<A: AgentPort, C: Future<Output = ()> + Send>(
     let audio_indices: HashSet<usize> = select_audio_indices(&claim.question_set, &manifest)
         .into_iter()
         .collect();
-    let mut transcript_paths: BTreeMap<String, String> = BTreeMap::new();
     let mut task_assets = Vec::with_capacity(manifest.assets.len());
+    // 本 attempt 内按唯一 sha256 提交一次转写；重复 sha 复用同一结果与 transcripts/<sha>.txt。
+    let mut transcript_jobs: Vec<TranscribeJob> = Vec::new();
+    let mut transcript_shas: Vec<String> = Vec::new();
+    let mut pending_transcripts: Vec<(usize, String)> = Vec::new();
+    let mut seen_transcript_shas: HashSet<String> = HashSet::new();
     for (index, asset) in manifest.assets.iter().enumerate() {
         ensure_manifest_usable(asset)?;
         if asset.status == AssetStatus::Materialized {
@@ -450,7 +540,7 @@ async fn attempt_claim<A: AgentPort, C: Future<Output = ()> + Send>(
                 .await
                 .map_err(|err| err.redact_secrets(&[&claim.claim_token]))?;
             let ordinal = task_assets.len();
-            let mut task_asset = write_asset(workspace, asset, &bytes, ordinal)?;
+            let task_asset = write_asset(workspace, asset, &bytes, ordinal)?;
             if audio_indices.contains(&index) {
                 if options.transcribe.provider == crate::kernel::config::TranscribeProvider::None {
                     return Err(AgentError::TranscriptionUnavailable(
@@ -458,23 +548,36 @@ async fn attempt_claim<A: AgentPort, C: Future<Output = ()> + Send>(
                             .to_string(),
                     ));
                 }
-                let transcript = if let Some(existing) = transcript_paths.get(&task_asset.sha256) {
-                    existing.clone()
-                } else {
-                    let timeout = effective_transcribe_timeout(options, deadline)?;
+                let sha256 = task_asset.sha256.clone();
+                pending_transcripts.push((ordinal, sha256.clone()));
+                if seen_transcript_shas.insert(sha256.clone()) {
                     let audio_path = workspace.join(&task_asset.path);
-                    let text = cancellable(
-                        transcribe_audio(options, workspace, &audio_path, asset, bytes, timeout),
-                        cancel,
-                    )
-                    .await?;
-                    let relative = write_transcript(workspace, &task_asset.sha256, &text)?;
-                    transcript_paths.insert(task_asset.sha256.clone(), relative.clone());
-                    relative
-                };
-                task_asset.transcript = Some(transcript);
+                    transcript_shas.push(sha256);
+                    transcript_jobs.push(TranscribeJob {
+                        asset: asset.clone(),
+                        audio_path,
+                        bytes,
+                    });
+                }
             }
             task_assets.push(task_asset);
+        }
+    }
+    if !transcript_jobs.is_empty() {
+        let texts = cancellable(
+            transcribe_batch(options, workspace, transcript_jobs, deadline),
+            cancel,
+        )
+        .await?;
+        let mut written: HashMap<String, String> = HashMap::new();
+        for (sha256, text) in transcript_shas.iter().zip(texts.iter()) {
+            let relative = write_transcript(workspace, sha256, text)?;
+            written.insert(sha256.clone(), relative);
+        }
+        for (ordinal, sha256) in pending_transcripts {
+            if let Some(relative) = written.get(&sha256) {
+                task_assets[ordinal].transcript = Some(relative.clone());
+            }
         }
     }
 
@@ -499,4 +602,34 @@ async fn attempt_claim<A: AgentPort, C: Future<Output = ()> + Send>(
     .await
     .map_err(|err| err.redact_secrets(&[&claim.claim_token]))?;
     Ok(status_to_submit(&status))
+}
+
+#[cfg(test)]
+mod backoff_tests {
+    use super::*;
+
+    #[test]
+    fn failure_backoff_is_exponential_and_bounded() {
+        let mut backoff = FailureBackoff::new(Duration::from_secs(1));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(200));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(400));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(800));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(1600));
+        assert_eq!(backoff.next_delay(), Duration::from_secs(2));
+        assert_eq!(backoff.next_delay(), Duration::from_secs(2));
+        backoff.reset();
+        assert_eq!(backoff.next_delay(), Duration::from_millis(200));
+    }
+
+    #[test]
+    fn failure_backoff_cap_not_below_poll_interval() {
+        let mut backoff = FailureBackoff::new(Duration::from_secs(5));
+        for expected in [200, 400, 800, 1600, 3200, 5000, 5000] {
+            assert_eq!(
+                backoff.next_delay(),
+                Duration::from_millis(expected),
+                "expected {expected}ms"
+            );
+        }
+    }
 }

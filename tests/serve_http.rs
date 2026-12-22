@@ -2597,3 +2597,191 @@ async fn http_events_stream_wait_zero_replays_every_page_without_gaps() {
 
     handle.shutdown_and_wait().await.unwrap();
 }
+
+#[tokio::test]
+async fn slow_command_body_does_not_block_concurrent_requests_or_hold_store() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut env = TestEnv::new("slow-body");
+    let profile_id = env.seed_profile("13800001201", "slow-body");
+    let read_key = env.issue_key("slow-read", &[ApiScope::Read], Some(profile_id));
+    let handle = env.start().await;
+    let addr = handle.addr();
+    let base = format!("http://{addr}");
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST /v1/commands/course.download HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {read_key}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    // 慢 body 尚未结束时，其他请求仍应立即得到响应。
+    let client = http_client();
+    let started = tokio::time::Instant::now();
+    let concurrent = tokio::time::timeout(
+        Duration::from_secs(2),
+        post_json(
+            &client,
+            &format!("{base}/v1/commands/course.download"),
+            Some(&read_key),
+            None,
+            &json!({}),
+        ),
+    )
+    .await
+    .expect("慢 body 不应阻塞其他命令请求");
+    assert_eq!(concurrent.status().as_u16(), 400);
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    stream.write_all(b"}").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
+        .await
+        .expect("补全 body 后应完成响应")
+        .unwrap();
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.starts_with("HTTP/1.1 400"), "{text}");
+    handle.shutdown_and_wait().await.unwrap();
+}
+
+async fn raw_command_response(
+    addr: std::net::SocketAddr,
+    path: &str,
+    key: &str,
+    profile: Option<&str>,
+    content_length: usize,
+    initial_body: &[u8],
+) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut reader, mut writer) = stream.into_split();
+    let reader_task = tokio::spawn(async move {
+        let mut response = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let read = tokio::time::timeout(Duration::from_secs(3), reader.read(&mut buf))
+                .await
+                .expect("profile 错误应在读取慢/超限 body 前返回");
+            let read = match read {
+                Ok(read) => read,
+                Err(_) if !response.is_empty() => break,
+                Err(err) => panic!("读取响应失败：{err}"),
+            };
+            if read == 0 {
+                break;
+            }
+            response.extend_from_slice(&buf[..read]);
+            let text = String::from_utf8_lossy(&response);
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let content_length = head
+                    .lines()
+                    .find_map(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if body.len() >= content_length && content_length > 0 {
+                    break;
+                }
+            }
+        }
+        response
+    });
+    tokio::task::yield_now().await;
+    let mut head =
+        format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\n");
+    if let Some(profile) = profile {
+        head.push_str(&format!("X-XXT-Profile: {profile}\r\n"));
+    }
+    head.push_str(&format!(
+        "Content-Type: application/json\r\nContent-Length: {content_length}\r\n\r\n"
+    ));
+    let mut request = head.into_bytes();
+    request.extend_from_slice(initial_body);
+    writer.write_all(&request).await.unwrap();
+    writer.flush().await.unwrap();
+    let response = reader_task.await.unwrap();
+    String::from_utf8_lossy(&response).to_string()
+}
+
+#[tokio::test]
+async fn profile_errors_return_before_slow_or_oversized_body() {
+    let mut env = TestEnv::new("profile-before-body");
+    let profile_a = env.seed_profile("13800001202", "alpha");
+    let _dup_a = env.seed_profile("13800001203", "dup-name");
+    let _dup_b = env.seed_profile("13800001204", "dup-name");
+    let read_bound = env.issue_key("bound", &[ApiScope::Read], Some(profile_a));
+    let read_unbound = env.issue_key("unbound", &[ApiScope::Read], None);
+    let act_unbound = env.issue_key("act-unbound", &[ApiScope::Act], None);
+    let handle = env.start().await;
+    let addr = handle.addr();
+
+    // 绑定 key 的非数字 header 不匹配：Forbidden 且不等待慢 body（仅声明 Content-Length 而不发送）。
+    let forbidden = raw_command_response(
+        addr,
+        "/v1/commands/course.download",
+        &read_bound,
+        Some("wrong-name"),
+        100,
+        b"",
+    )
+    .await;
+    assert!(forbidden.starts_with("HTTP/1.1 403"), "{forbidden}");
+    assert!(forbidden.contains("Forbidden"), "{forbidden}");
+
+    // 未绑定 key 指向不存在的 profile：NotFound 且不等待慢 body。
+    let missing = raw_command_response(
+        addr,
+        "/v1/commands/course.download",
+        &read_unbound,
+        Some("missing-name"),
+        100,
+        b"",
+    )
+    .await;
+    assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    assert!(missing.contains("NotFound"), "{missing}");
+
+    // 未绑定 key 指向重名 profile：AmbiguousTarget 且不等待慢 body。
+    let ambiguous = raw_command_response(
+        addr,
+        "/v1/commands/course.download",
+        &read_unbound,
+        Some("dup-name"),
+        100,
+        b"",
+    )
+    .await;
+    assert!(ambiguous.contains("AmbiguousTarget"), "{ambiguous}");
+
+    // 超限 body 同时 profile 不匹配时，仍先返回 profile 错误而非 InvalidArgs。
+    let oversized_body = vec![b'{'; 1024 * 1024 + 1];
+    let oversized = raw_command_response(
+        addr,
+        "/v1/commands/course.download",
+        &read_bound,
+        Some("wrong-name"),
+        oversized_body.len(),
+        &oversized_body,
+    )
+    .await;
+    assert!(oversized.starts_with("HTTP/1.1 403"), "{oversized}");
+    assert!(!oversized.contains("InvalidArgs"), "{oversized}");
+
+    // 不依赖数据库即可判定的错误（未绑定 key 缺少必填 profile）同样先于慢 body 返回。
+    let required = raw_command_response(
+        addr,
+        "/v1/commands/account.login",
+        &act_unbound,
+        None,
+        100,
+        b"",
+    )
+    .await;
+    assert!(required.starts_with("HTTP/1.1 400"), "{required}");
+    assert!(required.contains("ProfileRequired"), "{required}");
+
+    handle.shutdown_and_wait().await.unwrap();
+}

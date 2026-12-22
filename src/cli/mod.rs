@@ -278,7 +278,11 @@ pub enum HomeworkCommand {
 #[derive(Debug, Clone, Subcommand)]
 pub enum StudyCommand {
     Start {
-        course: String,
+        course: Option<String>,
+        #[arg(long = "course-id", alias = "courseid")]
+        course_id: Option<String>,
+        #[arg(long, alias = "class-id")]
+        clazzid: Option<String>,
         #[arg(long)]
         input: Option<String>,
         #[arg(long)]

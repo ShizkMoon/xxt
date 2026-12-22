@@ -16,63 +16,108 @@ pub async fn resolve_course(
     keyword: &str,
     clazzid: Option<&str>,
 ) -> Result<Course, KernelError> {
-    let keyword = keyword.trim();
-    if keyword.is_empty() {
-        return Err(KernelError::invalid_args("课程关键词不能为空"));
+    resolve_course_selector(platform, store, profile_id, Some(keyword), None, clazzid).await
+}
+
+/// 按课程名、课程 id 与班号共同定位：任一选择条件都可在 `course list/show` 的
+/// `courseid` / `clazzid` 中找到；同名课程用 id 唯一消歧。
+pub async fn resolve_course_selector(
+    platform: &Platform,
+    store: &mut Store,
+    profile_id: i64,
+    keyword: Option<&str>,
+    course_id: Option<&str>,
+    clazzid: Option<&str>,
+) -> Result<Course, KernelError> {
+    let keyword = keyword.map(str::trim).filter(|value| !value.is_empty());
+    let course_id = course_id.map(str::trim).filter(|value| !value.is_empty());
+    let clazzid = clazzid.map(str::trim).filter(|value| !value.is_empty());
+    if keyword.is_none() && course_id.is_none() && clazzid.is_none() {
+        return Err(KernelError::invalid_args(
+            "至少提供课程名、course_id 或 clazzid 之一",
+        ));
     }
     let courses = platform.courses(store, profile_id).await?;
-    let scoped: Vec<&Course> = match clazzid.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(clazz) => {
-            let matched: Vec<&Course> = courses
-                .iter()
-                .filter(|course| course.clazzid == clazz)
-                .collect();
-            if matched.is_empty() {
-                return Err(KernelError::new(
-                    ErrorCode::NotFound,
-                    format!("没有班号 {clazz} 的课程"),
-                )
-                .with_next(NextStep::Fix {
-                    hint: "运行 xxt course list --view full 查看课程班号".to_string(),
-                }));
-            }
-            matched
+    let mut scoped: Vec<&Course> = courses.iter().collect();
+    if let Some(id) = course_id {
+        scoped.retain(|course| course.courseid == id);
+        if scoped.is_empty() {
+            return Err(
+                KernelError::new(ErrorCode::NotFound, format!("没有课程 id {id} 的课程"))
+                    .with_next(NextStep::Fix {
+                        hint: "运行 xxt course list --view full 查看 courseid 与 clazzid"
+                            .to_string(),
+                    }),
+            );
         }
-        None => courses.iter().collect(),
-    };
+    }
+    if let Some(clazz) = clazzid {
+        scoped.retain(|course| course.clazzid == clazz);
+        if scoped.is_empty() {
+            return Err(
+                KernelError::new(ErrorCode::NotFound, format!("没有班号 {clazz} 的课程"))
+                    .with_next(NextStep::Fix {
+                        hint: "运行 xxt course list --view full 查看课程班号".to_string(),
+                    }),
+            );
+        }
+    }
 
-    let exact: Vec<&Course> = scoped
-        .iter()
-        .copied()
-        .filter(|course| course.name == keyword)
-        .collect();
-    let matches: Vec<&Course> = if exact.is_empty() {
-        scoped
-            .iter()
-            .copied()
-            .filter(|course| course.name.contains(keyword))
-            .collect()
-    } else {
-        exact
+    let matches: Vec<&Course> = match keyword {
+        Some(keyword) => {
+            let exact: Vec<&Course> = scoped
+                .iter()
+                .copied()
+                .filter(|course| course.name == keyword)
+                .collect();
+            let named: Vec<&Course> = if exact.is_empty() {
+                scoped
+                    .iter()
+                    .copied()
+                    .filter(|course| course.name.contains(keyword))
+                    .collect()
+            } else {
+                exact
+            };
+            if named.is_empty() {
+                scoped
+                    .iter()
+                    .copied()
+                    .filter(|course| course.courseid == keyword || course.clazzid == keyword)
+                    .collect()
+            } else {
+                named
+            }
+        }
+        None => scoped,
     };
     match matches.as_slice() {
         [course] => Ok((*course).clone()),
         [] => Err(KernelError::new(
             ErrorCode::NotFound,
-            format!("未找到包含「{keyword}」的课程"),
+            format!("未找到包含「{}」的课程", keyword.unwrap_or_default()),
         )
         .with_next(NextStep::Fix {
-            hint: "运行 xxt course list 查看课程名后重试".to_string(),
+            hint: "运行 xxt course list 查看课程名/courseid 后重试".to_string(),
         })),
         many => {
-            let names: Vec<&str> = many.iter().map(|course| course.name.as_str()).collect();
+            let candidates: Vec<serde_json::Value> = many
+                .iter()
+                .map(|course| {
+                    json!({
+                        "name": course.name,
+                        "courseid": course.courseid,
+                        "clazzid": course.clazzid,
+                    })
+                })
+                .collect();
             Err(KernelError::new(
                 ErrorCode::AmbiguousTarget,
-                format!("课程关键词「{keyword}」匹配到 {} 门课", names.len()),
+                format!("课程选择匹配到 {} 门课", candidates.len()),
             )
-            .with_details(json!({ "candidates": names }))
+            .with_details(json!({ "candidates": candidates }))
             .with_next(NextStep::Fix {
-                hint: "输入完整课程名，或用 clazzid 指定班号".to_string(),
+                hint: "用 --course-id 与 --clazzid 指定课程和班号".to_string(),
             }))
         }
     }

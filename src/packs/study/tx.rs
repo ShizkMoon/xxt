@@ -58,6 +58,7 @@ pub(crate) fn wait_run(
     cause: Option<WaitingCause>,
     extra_events: &[EventPayload],
     challenge: Option<&AntispiderPlan>,
+    require_challenge: bool,
     now: i64,
 ) -> Result<Run, KernelError> {
     crate::kernel::runs::validate_checkpoint(checkpoint)?;
@@ -83,6 +84,12 @@ pub(crate) fn wait_run(
     } else {
         None
     };
+    if require_challenge && pending_challenge.is_none() {
+        return Err(KernelError::new(
+            ErrorCode::Conflict,
+            "平台安全校验 challenge 未建立，拒绝进入空 waiting(captcha)",
+        ));
+    }
     let mut values = RunUpdate::from_run(&run);
     values.state = RunState::Waiting;
     values.waiting_reason = Some(reason_to_store(reason));
@@ -110,6 +117,49 @@ pub(crate) fn wait_run(
     let updated = run_in(&tx, run_id)?.ok_or_else(|| KernelError::internal("找不到 run"))?;
     tx.commit().map_err(db_err)?;
     crate::kernel::events::notify_event_written();
+    Ok(updated)
+}
+
+/// 自动过验证未成功时把已恢复 `running` 的 run 静默放回 `waiting(captcha)`：
+/// 首次暂停事务已写 `run.waiting`/`challenge.pending`，这里不重复追加事件，保留现有上下文。
+pub(crate) fn wait_captcha_quiet(
+    store: &mut Store,
+    run_id: &str,
+    owner: &str,
+    now: i64,
+) -> Result<Run, KernelError> {
+    let tx = store.begin_immediate()?;
+    let run = run_in(&tx, run_id)?.ok_or_else(|| KernelError::internal("找不到 run"))?;
+    if run.state != RunState::Running {
+        return Err(KernelError::new(
+            ErrorCode::Conflict,
+            format!(
+                "run {run_id} 当前状态 {} 不能回到 waiting(captcha)",
+                run.state.as_str()
+            ),
+        ));
+    }
+    if !has_valid_lease(&run, owner, now) {
+        return Err(KernelError::new(
+            ErrorCode::Conflict,
+            format!("run {run_id} 的租约已失效"),
+        ));
+    }
+    let mut values = RunUpdate::from_run(&run);
+    values.state = RunState::Waiting;
+    values.waiting_reason = Some(WaitingReason::Captcha);
+    values.not_before = None;
+    values.lease_owner = None;
+    values.lease_until = None;
+    let changed = update_run_if_leased_in(&tx, run_id, RunState::Running, owner, &values, now)?;
+    if !changed {
+        return Err(KernelError::new(
+            ErrorCode::Conflict,
+            format!("run {run_id} 的租约已失效"),
+        ));
+    }
+    let updated = run_in(&tx, run_id)?.ok_or_else(|| KernelError::internal("找不到 run"))?;
+    tx.commit().map_err(db_err)?;
     Ok(updated)
 }
 

@@ -6,11 +6,14 @@
 //!
 //! 这里不进 manifest；CLI 隐藏命令与 `--detach` 拉起同 bin `__worker <id>` 都调用本模块。
 
+use std::ffi::OsStr;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::json;
-use xxt_core::contract::v2::{JobStatus, NextStep};
+use serde_json::{json, Value};
+use xxt_core::contract::v2::{JobStatus, JobStatusVersion, NextStep};
 
 use crate::kernel::command::BoxFuture;
 use crate::kernel::dispatcher::Context;
@@ -230,23 +233,95 @@ fn no_task(run: &Run) -> KernelError {
     })
 }
 
-/// `--detach` 拉起同 bin `__worker <run-id>`（不在测试里真启动）。
+/// `--detach` 拉起同 bin `__worker <run-id>` 的命令构造。
 ///
-/// 只把 run id 作为独立 argv 传入，不走 shell、不经命令行传任何密钥；环境继承以便同机
-/// `XXT_HOME` / 配置仍指向同一数据目录。
-pub fn spawn_detached_worker(run_id: &str) -> std::io::Result<std::process::Child> {
+/// `data_dir` / `config` 只在显式给出时追加到 `__worker` 子命令之前（clap 全局参数）；
+/// 只把 run id 作为独立 argv 传入，不走 shell、不经命令行传任何密钥。
+pub fn detached_worker_command(
+    exe: impl AsRef<OsStr>,
+    run_id: &str,
+    data_dir: Option<&Path>,
+    config: Option<&Path>,
+) -> std::io::Result<Command> {
+    validate_run_id(run_id)?;
+    let mut command = Command::new(exe);
+    if let Some(dir) = data_dir {
+        command.arg("--data-dir").arg(dir);
+    }
+    if let Some(path) = config {
+        command.arg("--config").arg(path);
+    }
+    command
+        .arg("__worker")
+        .arg(run_id)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Ok(command)
+}
+
+/// `--detach` 拉起同 bin `__worker <run-id>`（沿用当前环境的数据目录与配置）。
+pub fn spawn_detached_worker(run_id: &str) -> std::io::Result<Child> {
+    spawn_detached_worker_with(run_id, None, None)
+}
+
+/// 同 [`spawn_detached_worker`]，并把显式给出的 `--data-dir` / `--config` 传给子进程，
+/// 保证 worker 指向同一数据目录与配置。
+pub fn spawn_detached_worker_with(
+    run_id: &str,
+    data_dir: Option<&Path>,
+    config: Option<&Path>,
+) -> std::io::Result<Child> {
+    validate_run_id(run_id)?;
+    let exe = std::env::current_exe()?;
+    detached_worker_command(exe, run_id, data_dir, config)?.spawn()
+}
+
+/// 是否属于带 `--detach` 选项的三条命令。
+pub fn is_detach_command(command_id: &str) -> bool {
+    matches!(
+        command_id,
+        "study.start" | "course.download" | "homework.files"
+    )
+}
+
+/// 判断一条成功的命令输出是否应拉起 `__worker`，需要时返回 run id。
+///
+/// 只有 `study.start` / `course.download` / `homework.files` 且 `detach=true`，输出为
+/// 可自动推进的 `xxt.job-status/v1` 且 run id 合法时才拉起：`running`，或
+/// `waiting(captcha|rate|window)`。`waiting(answer|manual|auth)` 需要人工输入或显式
+/// `run resume`，拉起 worker 会绕过暂停/等待语义；终态、无 run id 或其他输出一律不拉起。
+pub fn detached_worker_target(command_id: &str, args: &Value, output: &Value) -> Option<String> {
+    if !is_detach_command(command_id) {
+        return None;
+    }
+    if args.get("detach") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    if output.get("schema_version").and_then(Value::as_str) != Some(JobStatusVersion::AS_STR) {
+        return None;
+    }
+    match output.get("state").and_then(Value::as_str)? {
+        "running" => {}
+        "waiting" => {
+            let reason = output.get("waiting_reason").and_then(Value::as_str)?;
+            if !matches!(reason, "captcha" | "rate" | "window") {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let run_id = output.get("run_id").and_then(Value::as_str)?;
+    validate_run_id(run_id).ok()?;
+    Some(run_id.to_string())
+}
+
+fn validate_run_id(run_id: &str) -> std::io::Result<()> {
     if run_id.is_empty() || run_id.starts_with('-') {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "run id 不合法",
         ));
     }
-    let exe = std::env::current_exe()?;
-    std::process::Command::new(exe)
-        .arg("__worker")
-        .arg(run_id)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+    Ok(())
 }

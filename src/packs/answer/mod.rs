@@ -374,24 +374,35 @@ pub(crate) fn fill_form(
             }
             ValidatedAnswer::Text { text, .. } => {
                 let field = require_answer_field(&slot, qid)?;
-                set_field(&mut form, &field, text)?;
+                set_field(&mut form, &field, &render_text_html(text))?;
                 fields.push(field);
             }
             ValidatedAnswer::FillBlank { blanks, .. } => {
                 let mut blanks = blanks.clone();
                 blanks.sort_by_key(|blank| blank.index);
-                for blank in &blanks {
-                    let expected = format!("answerEditor{}{}", qid, blank.index);
-                    let field = if slot.editor_fields.iter().any(|name| name == &expected) {
-                        expected
-                    } else {
-                        return Err(KernelError::new(
-                            ErrorCode::ParseDrift,
-                            format!("作答页缺少题 {qid} 第 {} 空的提交字段", blank.index),
-                        ));
-                    };
-                    set_field(&mut form, &field, &blank.text)?;
+                if slot.editor_fields.is_empty() {
+                    let joined = blanks
+                        .iter()
+                        .map(|blank| blank.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let field = require_answer_field(&slot, qid)?;
+                    set_field(&mut form, &field, &render_text_html(&joined))?;
                     fields.push(field);
+                } else {
+                    for blank in &blanks {
+                        let expected = format!("answerEditor{}{}", qid, blank.index);
+                        let field = if slot.editor_fields.iter().any(|name| name == &expected) {
+                            expected
+                        } else {
+                            return Err(KernelError::new(
+                                ErrorCode::ParseDrift,
+                                format!("作答页缺少题 {qid} 第 {} 空的提交字段", blank.index),
+                            ));
+                        };
+                        set_field(&mut form, &field, &blank.text)?;
+                        fields.push(field);
+                    }
                 }
             }
             ValidatedAnswer::Composite { answers, .. } => {
@@ -487,6 +498,35 @@ fn encode_composite_answer(
     }
     out.push_str("}]");
     Ok(out)
+}
+
+/// 文本答案按编辑器的 HTML 形状提交：每行一个 `<p>`，HTML 特殊字符转义。
+/// 与参考 `wrap_text_answer` 一致；契约层仍只接受纯文本。
+fn render_text_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split(['\n', '\r']) {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        out.push_str("<p>");
+        escape_html_into(line, &mut out);
+        out.push_str("</p>");
+    }
+    out
+}
+
+fn escape_html_into(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
 }
 
 fn require_answer_field(

@@ -260,12 +260,27 @@ impl MediaLogPrefix {
 /// 媒体元数据的路径尾段（`/ananas/status/{objectid}`）。
 const MEDIA_STATUS_PATH: &str = "ananas/status";
 
+/// 媒体元数据主 host。
+pub const MEDIA_STATUS_HOST: &str = "https://mooc1.chaoxing.com";
+/// 媒体元数据备选 host：只读状态查询在主 host 明确不可用时才尝试。
+pub const MEDIA_STATUS_ALT_HOST: &str = "https://mooc1-api.chaoxing.com";
+
 /// 媒体元数据地址。不带 Referer 会 403（2026-12-07 实测），调用方必须传。
 pub fn media_status_url(object_id: &str) -> String {
-    format!("https://mooc1.chaoxing.com/{MEDIA_STATUS_PATH}/{object_id}")
+    format!("{MEDIA_STATUS_HOST}/{MEDIA_STATUS_PATH}/{object_id}")
 }
 
-/// 章节任务卡。查询参数见 `session::media` 的调用方；`num` 从 0 起试探。
+/// 备选媒体元数据地址（`mooc1-api`），仅用于 `ananas/status` 只读主机备选。
+pub fn media_status_alt_url(object_id: &str) -> String {
+    format!("{MEDIA_STATUS_ALT_HOST}/{MEDIA_STATUS_PATH}/{object_id}")
+}
+
+/// 任务卡版本参数：参考实现 `chaoxing/api/base.py:623`（`v=2025-0424-1038-3`）。
+pub const KNOWLEDGE_CARDS_VERSION: &str = "2025-0424-1038-3";
+/// 任务卡分页 `num` 上限（含 `6`，共 7 页）：参考实现遍历 `"0123456"`（`base.py:628`）。
+pub const KNOWLEDGE_CARDS_MAX_NUM: u8 = 6;
+
+/// 章节任务卡。查询参数由 `chaoxing::study` 逐页构造：`num` 取 `0..=KNOWLEDGE_CARDS_MAX_NUM`。
 pub const KNOWLEDGE_CARDS: Endpoint = Endpoint {
     id: "mooc-ans/knowledge/cards",
     method: Method::Get,

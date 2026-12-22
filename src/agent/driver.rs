@@ -5,7 +5,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tokio::process::Command;
 
@@ -38,6 +38,118 @@ const TREE_EXIT_POLL_STEP: Duration = Duration::from_millis(10);
 struct DriverSpec {
     program: PathBuf,
     args: Vec<String>,
+}
+
+/// 驱动可执行文件的解析路径与元信息；变化时缓存失效并重新探测。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DriverFingerprint {
+    pub path: PathBuf,
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+}
+
+/// 计算当前配置指向的 driver 指纹；无法解析时返回 None（调用方会按未缓存处理）。
+pub(crate) fn driver_fingerprint(options: &AgentOptions) -> Option<DriverFingerprint> {
+    let raw = match options.driver {
+        AgentDriver::Pi => options
+            .driver_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("pi")),
+        AgentDriver::Codex => options
+            .driver_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("codex")),
+        AgentDriver::Command => options.driver_path.clone().or_else(|| {
+            options
+                .command_argv
+                .first()
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })?,
+    };
+    let resolved = resolve_program(&raw)?;
+    let path = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    let meta = std::fs::metadata(&path).ok()?;
+    Some(DriverFingerprint {
+        path,
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
+/// 以独立进程组/Job Object 启动子进程；失败时清理已启动的直接子进程。
+pub(super) async fn spawn_with_tree<F, G>(
+    mut command: Command,
+    on_spawn: F,
+    on_internal: G,
+) -> Result<(tokio::process::Child, ProcessTree), AgentError>
+where
+    F: FnOnce(std::io::Error) -> AgentError,
+    G: Fn(String) -> AgentError,
+{
+    #[cfg(unix)]
+    {
+        command.process_group(0);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt as _;
+        let parent_pid = std::process::id() as i32;
+        // 父进程退出或被杀时内核向子进程发送 SIGKILL；先检查 getppid 以关闭 fork 后父死竞态。
+        unsafe {
+            command.pre_exec(move || {
+                if sys_getppid() != parent_pid {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "parent exited before exec",
+                    ));
+                }
+                if sys_prctl(1, 9, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        // CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP：先入 Job Object 再恢复执行。
+        command.creation_flags(0x0000_0004 | 0x0000_0200);
+    }
+
+    #[cfg(windows)]
+    let job = win_job::JobObject::create().map_err(&on_internal)?;
+
+    let mut child = command.spawn().map_err(on_spawn)?;
+
+    #[cfg(windows)]
+    let tree = {
+        let raw = match child.raw_handle() {
+            Some(raw) => raw,
+            None => {
+                job.terminate();
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(on_internal("子进程句柄不可用".to_string()));
+            }
+        };
+        if let Err(message) = job.assign(raw) {
+            job.terminate();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(on_internal(format!("Job Object 绑定失败：{message}")));
+        }
+        if let Err(message) = win_job::resume_process(raw) {
+            job.terminate();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(on_internal(format!("恢复挂起子进程失败：{message}")));
+        }
+        ProcessTree::new(child.id().map(|pid| pid as i32), job)
+    };
+    #[cfg(not(windows))]
+    let tree = ProcessTree::new(child.id().map(|pid| pid as i32));
+    Ok((child, tree))
 }
 
 /// 启动前校验 driver 可用性（设计 §5.3：先校验 driver，再 `study claim`）。
@@ -117,9 +229,13 @@ async fn probe_output<C: Future<Output = ()> + Send>(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     apply_minimal_env(&mut command, options)?;
-    let mut child = command
-        .spawn()
-        .map_err(|_| AgentError::Config(format!("{label} 探测失败")))?;
+    let probe_error = || AgentError::Config(format!("{label} 探测失败"));
+    let (mut child, tree) = spawn_with_tree(
+        command,
+        |_| probe_error(),
+        |message| AgentError::Config(format!("{label} 探测失败：{message}")),
+    )
+    .await?;
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
     let stdout_task = tokio::spawn(async move {
@@ -140,16 +256,29 @@ async fn probe_output<C: Future<Output = ()> + Send>(
     let waited = tokio::select! {
         biased;
         _ = cancel.as_mut() => {
-            let _ = child.kill().await;
+            tree.terminate_signal().await;
             let _ = child.wait().await;
+            tree.wait_for_exit().await;
+            drop(tree);
             Err(AgentError::Cancelled)
         }
         result = tokio::time::timeout(PROBE_TIMEOUT, child.wait()) => match result {
-            Ok(Ok(status)) => Ok(status),
-            Ok(Err(_)) => Err(AgentError::Config(format!("{label} 探测失败"))),
+            Ok(Ok(status)) => {
+                // 探测进程正常退出也可能留下后台孙进程；先清理整棵树再收输出。
+                tree.kill_and_wait().await;
+                drop(tree);
+                Ok(status)
+            }
+            Ok(Err(_)) => {
+                tree.kill_and_wait().await;
+                drop(tree);
+                Err(AgentError::Config(format!("{label} 探测失败")))
+            }
             Err(_) => {
-                let _ = child.kill().await;
+                tree.terminate_signal().await;
                 let _ = child.wait().await;
+                tree.wait_for_exit().await;
+                drop(tree);
                 Err(AgentError::Config(format!(
                     "{label} 探测超时（{}）",
                     PROBE_TIMEOUT.as_secs()
@@ -212,77 +341,13 @@ pub async fn run_driver<C: Future<Output = ()> + Send>(
         .stderr(Stdio::null())
         .kill_on_drop(true);
     apply_minimal_env(&mut command, options)?;
-
-    #[cfg(unix)]
-    {
-        command.process_group(0);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt as _;
-        let parent_pid = std::process::id() as i32;
-        // 父进程退出或被杀时内核向子进程发送 SIGKILL；先检查 getppid 以关闭 fork 后父死竞态。
-        unsafe {
-            command.pre_exec(move || {
-                if sys_getppid() != parent_pid {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        "parent exited before exec",
-                    ));
-                }
-                if sys_prctl(1, 9, 0, 0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
-    #[cfg(windows)]
-    {
-        // CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP：先入 Job Object 再恢复执行。
-        command.creation_flags(0x0000_0004 | 0x0000_0200);
-    }
-
-    #[cfg(windows)]
-    let job = win_job::JobObject::create().map_err(AgentError::Internal)?;
-
-    let mut child = command.spawn().map_err(|err| {
-        AgentError::DriverUnavailable(format!("无法启动驱动 {}：{err}", spec.program.display()))
-    })?;
-
-    #[cfg(windows)]
-    let tree = {
-        let raw = match child.raw_handle() {
-            Some(raw) => raw,
-            None => {
-                job.terminate();
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(AgentError::DriverUnavailable(
-                    "子进程句柄不可用".to_string(),
-                ));
-            }
-        };
-        if let Err(message) = job.assign(raw) {
-            job.terminate();
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Err(AgentError::Internal(format!(
-                "Job Object 绑定失败：{message}"
-            )));
-        }
-        if let Err(message) = win_job::resume_process(raw) {
-            job.terminate();
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Err(AgentError::Internal(format!(
-                "恢复挂起子进程失败：{message}"
-            )));
-        }
-        ProcessTree::new(child.id().map(|pid| pid as i32), job)
-    };
-    #[cfg(not(windows))]
-    let tree = ProcessTree::new(child.id().map(|pid| pid as i32));
+    let program_display = spec.program.display().to_string();
+    let (mut child, tree) = spawn_with_tree(
+        command,
+        |err| AgentError::DriverUnavailable(format!("无法启动驱动 {program_display}：{err}")),
+        AgentError::Internal,
+    )
+    .await?;
 
     enum Stop {
         Timeout,
@@ -515,7 +580,7 @@ pub fn apply_minimal_env(command: &mut Command, options: &AgentOptions) -> Resul
     Ok(())
 }
 
-struct ProcessTree {
+pub(super) struct ProcessTree {
     #[cfg(unix)]
     pgid: Option<i32>,
     #[cfg(windows)]
@@ -539,7 +604,7 @@ impl ProcessTree {
     }
 
     /// 发送终止信号/终止 Job，但不等待（调用方需先 child.wait 回收直接子进程，再 wait_for_exit）。
-    async fn terminate_signal(&self) {
+    pub(super) async fn terminate_signal(&self) {
         #[cfg(unix)]
         {
             if let Some(pgid) = self.pgid {
@@ -557,7 +622,7 @@ impl ProcessTree {
     }
 
     /// 正常退出后的兜底：强杀同组/同 Job 的残留孙进程并等待其退出。
-    async fn kill_and_wait(&self) {
+    pub(super) async fn kill_and_wait(&self) {
         #[cfg(unix)]
         {
             if let Some(pgid) = self.pgid {
@@ -574,7 +639,7 @@ impl ProcessTree {
     }
 
     /// 有界等待整棵树退出：Windows 轮询 Job ActiveProcesses==0；Unix 轮询进程组 ESRCH。
-    async fn wait_for_exit(&self) {
+    pub(super) async fn wait_for_exit(&self) {
         #[cfg(unix)]
         if let Some(pgid) = self.pgid {
             let began = tokio::time::Instant::now();

@@ -203,6 +203,8 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
         Command::Study { command } => match command {
             StudyCommand::Start {
                 course,
+                course_id,
+                clazzid,
                 input,
                 detach,
             } => {
@@ -211,7 +213,9 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
                         "--input 与 --detach 互斥，不能同时给出",
                     ));
                 }
-                map.insert("course".to_string(), Value::String(course.clone()));
+                put(&mut map, "course", course.clone());
+                put(&mut map, "course_id", course_id.clone());
+                put(&mut map, "clazzid", clazzid.clone());
                 if let Some(input) = input {
                     map.insert("answers".to_string(), read_json_input(input)?);
                 }
@@ -356,8 +360,44 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
 #[cfg(test)]
 mod tests {
     use super::build_args;
-    use crate::cli::{CheckinCommand, Command};
+    use crate::cli::{CheckinCommand, Command, StudyCommand};
     use serde_json::json;
+
+    #[test]
+    fn study_start_maps_course_selector_flags_to_contract_args() {
+        let (id, args) = build_args(&Command::Study {
+            command: StudyCommand::Start {
+                course: Some("重复课程".to_string()),
+                course_id: Some("1002".to_string()),
+                clazzid: Some("2002".to_string()),
+                input: None,
+                detach: true,
+            },
+        })
+        .unwrap();
+        assert_eq!(id, "study.start");
+        assert_eq!(
+            args,
+            json!({
+                "course": "重复课程",
+                "course_id": "1002",
+                "clazzid": "2002",
+                "detach": true
+            })
+        );
+
+        let (_, args) = build_args(&Command::Study {
+            command: StudyCommand::Start {
+                course: None,
+                course_id: None,
+                clazzid: Some("2001".to_string()),
+                input: None,
+                detach: true,
+            },
+        })
+        .unwrap();
+        assert_eq!(args, json!({"clazzid": "2001", "detach": true}));
+    }
 
     #[test]
     fn checkin_commands_map_to_stable_ids_and_args() {

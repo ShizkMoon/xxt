@@ -1082,6 +1082,7 @@ async fn homework_questions_normalizes_enabled_types_and_marks_other_codes_unsup
 <input type="hidden" id="answertype203" value="4" />
 <input type="hidden" id="answertype204" value="6" />
 <input type="hidden" id="answertype205" value="10" />
+<input type="hidden" id="answertype206" value="" />
 <h2 class="mark_title">合成题型</h2>
 <div class="questionLi" id="question201" typeName="填空题">
 <h3 class="mark_name">甲<input type="text" name="answerEditor2011" />乙<input type="text" name="answerEditor2012" />丙</h3>
@@ -1101,7 +1102,7 @@ async fn homework_questions_normalizes_enabled_types_and_marks_other_codes_unsup
 <h3 class="mark_name"><p>其它题型</p></h3>
 </div>
 <div class="questionLi" id="question206" typeName="单选题">
-<h3 class="mark_name"><p>缺隐藏题型</p></h3>
+<h3 class="mark_name"><p>隐藏题型码为空</p></h3>
 <div class="answerBg"><span data="B" class="num_option">A</span><div class="answer_p"><p>x</p></div></div>
 </div>
 </form></body></html>"#;
@@ -1154,12 +1155,11 @@ async fn homework_questions_normalizes_enabled_types_and_marks_other_codes_unsup
 
     let essay = by_qid("204");
     assert_eq!(essay.raw_answer_type, 6);
-    assert!(essay.is_unsupported());
+    assert!(!essay.is_unsupported());
     assert!(matches!(
         essay.response,
-        QuestionResponse::Unsupported {
-            candidate: Some(xxt_core::contract::v2::UnsupportedCandidate::TextLong),
-            ..
+        QuestionResponse::Text {
+            mode: xxt_core::contract::v2::TextMode::Long
         }
     ));
 
@@ -3039,4 +3039,43 @@ async fn read_commands_expose_data_or_challenge_union_in_schema() {
             "{id} 不应自动包成 Data/Challenge 联合"
         );
     }
+}
+
+#[tokio::test]
+async fn homework_list_dedupes_deadline_fetch_for_repeated_pending_url() {
+    let env = Env::new("homework-list-dedupe");
+    let profile = env.create_profile("13800001991", true, 1_760_000_000);
+    let duplicate_li = r#"    <li onclick="goTask(this);" data="https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=23456789&amp;classId=1122334&amp;cpi=99&amp;workId=202&amp;answerId=0&amp;enc=w-202">
+        <p class="overHidden2 fl">第二章 导数与微分 作业（重复条目）</p>
+        <p class="status fl">未交</p>
+    </li>
+"#;
+    let duplicated = WORK_LIST.replacen("</ul>", &format!("{duplicate_li}</ul>"), 1);
+    env.push_ok(&one_course());
+    env.push_ok(COURSE_PAGE);
+    env.push_ok(&duplicated);
+    env.push_ok(META_HTML);
+
+    let value = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Local,
+        "homework.list",
+        json!({"course": "数据结构", "view": "full"}),
+    )
+    .await
+    .unwrap();
+    let list: HomeworkList = serde_json::from_value(value).unwrap();
+    assert_eq!(list.rows.len(), 2);
+    assert_eq!(list.tallies[0].pending, 2);
+    assert!(list.rows.iter().all(|row| {
+        row.deadline
+            .as_deref()
+            .is_some_and(|deadline| deadline.contains("11-24"))
+    }));
+    assert_eq!(
+        env.replay.call_count(),
+        4,
+        "重复 pending URL 应复用同一次详情页请求"
+    );
 }

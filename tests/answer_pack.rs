@@ -40,6 +40,90 @@ const COURSE_PAGE: &str = include_str!("fixtures/pages/mooc1_visit_stucoursemidd
 const WORK_LIST: &str = include_str!("fixtures/pages/mooc1_mooc2_work_list.html");
 const FINAL_QUIZ: &str = include_str!("fixtures/pages/biz-final-quiz.html");
 const LISTENING: &str = include_str!("fixtures/pages/synthetic-dowork-listening.html");
+const ANSWER_TYPES: &str = r#"<!DOCTYPE html>
+<html lang="zh">
+<head><meta charset="utf-8"><title>合成页：题型与表单编码</title></head>
+<body>
+<!-- 合成页：覆盖 raw 6 论述、raw 2 多空（有/无 editor 字段）、raw 3 判断、
+     raw 0/1 选项 data key 与显示字母不同。仅用于离线测试，不含真实账号数据。 -->
+<form id="submitForm" action="/mooc-ans/work/addStudentWorkNewWeb" method="post">
+<input type="hidden" id="courseId" name="courseId" value="23456789" />
+<input type="hidden" id="classId" name="classId" value="1122334" />
+<input type="hidden" id="cpi" name="cpi" value="99" />
+<input type="hidden" id="workId" name="workRelationId" value="301" />
+<input type="hidden" id="answerId" name="workAnswerId" value="0" />
+<input type="hidden" id="userId" value="1" />
+<input type="hidden" id="uploadEnc" value="u" />
+<input type="hidden" id="uploadTimeStamp" value="1" />
+<input type="hidden" id="uploadtype" value="work" />
+<input type="hidden" id="enc" value="e" />
+<input type="hidden" id="workTimesEnc" name="workTimesEnc" value="" />
+<input type="hidden" id="answerwqbid" name="answerwqbid" value="" />
+<input type="hidden" id="answertype601" name="answertype601" value="6" />
+<input type="hidden" id="answer601" name="answer601" value="" />
+<input type="hidden" id="answertype602" name="answertype602" value="2" />
+<input type="hidden" id="answer602" name="answer602" value="" />
+<input type="hidden" id="answertype603" name="answertype603" value="2" />
+<input type="hidden" id="answer603" name="answer603" value="" />
+<input type="hidden" id="answertype604" name="answertype604" value="3" />
+<input type="hidden" id="answer604" name="answer604" value="" />
+<input type="hidden" id="answertype605" name="answertype605" value="0" />
+<input type="hidden" id="answer605" name="answer605" value="" />
+<input type="hidden" id="answertype606" name="answertype606" value="1" />
+<input type="hidden" id="answer606" name="answer606" value="" />
+<h2 class="mark_title">合成题型作业</h2>
+
+<div class="questionLi" id="question601" typeName="论述题">
+  <h3 class="mark_name"><span class="colorShallow">(论述题)</span><p>论述题题干</p></h3>
+</div>
+
+<div class="questionLi" id="question602" typeName="填空题">
+  <h3 class="mark_name"><span class="colorShallow">(填空题)</span><p>甲<input type="text" name="answerEditor6021" value="" />乙<input type="text" name="answerEditor6022" value="" />丙</p></h3>
+</div>
+
+<div class="questionLi" id="question603" typeName="填空题">
+  <h3 class="mark_name"><span class="colorShallow">(填空题)</span><p>甲【1】乙【2】丙</p></h3>
+</div>
+
+<div class="questionLi" id="question604" typeName="判断题">
+  <h3 class="mark_name"><span class="colorShallow">(判断题)</span><p>判断题</p></h3>
+  <div class="answerBg workTextWrap">
+    <span class="choice604 num_option" data="true">A</span>
+    <div class="answer_p"><p>正确</p></div>
+  </div>
+  <div class="answerBg workTextWrap">
+    <span class="choice604 num_option" data="false">B</span>
+    <div class="answer_p"><p>错误</p></div>
+  </div>
+</div>
+
+<div class="questionLi" id="question605" typeName="单选题">
+  <h3 class="mark_name"><span class="colorShallow">(单选题)</span><p>选项 key 与 label 不同</p></h3>
+  <div class="answerBg workTextWrap">
+    <span class="choice605 num_option" data="K2">A</span>
+    <div class="answer_p"><p>第一项</p></div>
+  </div>
+  <div class="answerBg workTextWrap">
+    <span class="choice605 num_option" data="K1">B</span>
+    <div class="answer_p"><p>第二项</p></div>
+  </div>
+</div>
+
+<div class="questionLi" id="question606" typeName="多选题">
+  <h3 class="mark_name"><span class="colorShallow">(多选题)</span><p>多选 data key</p></h3>
+  <div class="answerBg workTextWrap">
+    <span class="choice606 num_option_dx" data="M2">A</span>
+    <div class="answer_p"><p>红</p></div>
+  </div>
+  <div class="answerBg workTextWrap">
+    <span class="choice606 num_option_dx" data="M1">B</span>
+    <div class="answer_p"><p>蓝</p></div>
+  </div>
+</div>
+
+</form>
+</body>
+</html>"#;
 
 static NEXT_CASE: AtomicU32 = AtomicU32::new(0);
 static NEXT_PROFILE: AtomicI64 = AtomicI64::new(0);
@@ -1119,4 +1203,102 @@ async fn type_19_encode_mixed_children_in_page_order_with_escaped_qids() {
     assert_eq!(parsed[0]["c\"1\\z"]["answer"], "K2");
     assert_eq!(parsed[0]["c3"]["answer"], false);
     assert_eq!(value_of("answer89"), "A");
+}
+
+#[tokio::test]
+async fn form_encodes_essay_html_blanks_judge_and_option_keys() {
+    let env = Env::new("answer-types-form");
+    let profile = env.create_profile("13800000011", 1_760_000_000);
+    let answers = AnswerSet {
+        schema_version: AnswerSetVersion,
+        answers: vec![
+            Answer {
+                qid: "601".to_string(),
+                response: AnswerResponse::Text(TextAnswer {
+                    text: "第一行 & < 3\n\n第二行 \"引号\"".to_string(),
+                }),
+            },
+            Answer {
+                qid: "602".to_string(),
+                response: AnswerResponse::FillBlank(FillBlankAnswer {
+                    blanks: vec![
+                        BlankAnswer {
+                            index: 1,
+                            text: "main".to_string(),
+                        },
+                        BlankAnswer {
+                            index: 2,
+                            text: "argv".to_string(),
+                        },
+                    ],
+                }),
+            },
+            Answer {
+                qid: "603".to_string(),
+                response: AnswerResponse::FillBlank(FillBlankAnswer {
+                    blanks: vec![
+                        BlankAnswer {
+                            index: 1,
+                            text: "甲".to_string(),
+                        },
+                        BlankAnswer {
+                            index: 2,
+                            text: "乙".to_string(),
+                        },
+                    ],
+                }),
+            },
+            Answer {
+                qid: "604".to_string(),
+                response: AnswerResponse::Judge(JudgeAnswer { value: false }),
+            },
+            Answer {
+                qid: "605".to_string(),
+                response: AnswerResponse::Choice(ChoiceAnswer {
+                    option_keys: vec!["K2".to_string()],
+                }),
+            },
+            Answer {
+                qid: "606".to_string(),
+                response: AnswerResponse::MultiChoice(MultiChoiceAnswer {
+                    option_keys: vec!["M2".to_string(), "M1".to_string()],
+                }),
+            },
+        ],
+    };
+
+    env.push_ok(&course_list_html());
+    env.push_ok(COURSE_PAGE);
+    env.push_ok(WORK_LIST);
+    env.push_ok(ANSWER_TYPES);
+    env.push_ok(r#"{"status":3}"#);
+    env.push(ok(r#"{"status":true}"#));
+    let result = invoke(
+        &env,
+        profile.id,
+        "homework.submit",
+        submit_args(&answers, false, true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["status"], "submitted");
+
+    let form = post_form(&env);
+    let value_of = |name: &str| {
+        form.iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_else(|| panic!("表单缺少字段 {name}"))
+    };
+    assert_eq!(
+        value_of("answer601"),
+        "<p>第一行 &amp; &lt; 3</p><p>第二行 &quot;引号&quot;</p>"
+    );
+    assert_eq!(value_of("answerEditor6021"), "main");
+    assert_eq!(value_of("answerEditor6022"), "argv");
+    assert_eq!(value_of("answer602"), "");
+    assert_eq!(value_of("answer603"), "<p>甲</p><p>乙</p>");
+    assert_eq!(value_of("answer604"), "false");
+    assert_eq!(value_of("answer605"), "K2");
+    assert_eq!(value_of("answer606"), "M1M2");
 }

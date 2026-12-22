@@ -77,6 +77,21 @@ pub const MAX_TRANSCRIBE_MAX_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
 /// `audio_mode = "native"` 的统一拒绝原因：当前没有任何驱动具备音频输入通道。
 pub const NATIVE_AUDIO_UNAVAILABLE: &str = "audio_mode = \"native\" 当前不可用：Pi 1.10.0 只有 text/image 输入，codex 与 command 也未实现音频输入通道；请使用 audio_mode = \"transcribe\" 并配置 [agent.transcribe]";
 
+/// `[study.video]`：视频推进与自动过验证策略。
+/// 默认保守极速：真实 2901s 视频用 instant（isdrag=4）+ fast 8–16x 未获 isPassed，
+/// 91s 视频 1x 通过，参考实现 2x 稳定、3/4x 会被播放器重置；默认 fast 1.6–2.0x、
+/// hop 30–90s。更高倍速保留为显式实验配置，可能不被平台接受或触发风控/9010。
+pub const MIN_VIDEO_SPEED: f64 = 1.0;
+pub const MAX_VIDEO_SPEED: f64 = 64.0;
+pub const DEFAULT_VIDEO_SPEED_MIN: f64 = 1.6;
+pub const DEFAULT_VIDEO_SPEED_MAX: f64 = 2.0;
+pub const MIN_VIDEO_HOP_SECS: u32 = 1;
+pub const MAX_VIDEO_HOP_SECS: u32 = 90;
+pub const DEFAULT_VIDEO_HOP_MIN_SECS: u32 = 30;
+pub const DEFAULT_VIDEO_HOP_MAX_SECS: u32 = 90;
+pub const MAX_VIDEO_JITTER_MS: u32 = 3000;
+pub const DEFAULT_VIDEO_JITTER_MS: u32 = 2000;
+
 /// 配置校验失败时的单个字段错误。`path` 是点分路径（如 `agent.max_attempts`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldError {
@@ -246,7 +261,7 @@ impl SecretRef {
 }
 
 /// 全部配置。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub server: ServerConfig,
@@ -404,12 +419,71 @@ impl WebhookConfig {
     }
 }
 
+/// 视频推进模式：默认 `fast`（证据支持的保守倍速）；显式 `instant` 才做全时长探针；
+/// `standard` 固定 1x 低特征。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoMode {
+    Standard,
+    #[default]
+    Fast,
+    Instant,
+}
+
+impl VideoMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            VideoMode::Standard => "standard",
+            VideoMode::Fast => "fast",
+            VideoMode::Instant => "instant",
+        }
+    }
+}
+
+/// `[study.video]`：视频快进参数与自动过验证开关。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VideoConfig {
+    /// `standard`=1x 低特征；`fast`=随机倍速+随机 hop（默认 1.6–2.0x、30–90s）；
+    /// `instant`=每任务点单次全时长探针后回退 fast。
+    pub mode: VideoMode,
+    /// 倍速区间（1.0–64.0）；默认 1.6–2.0，更高倍速属实验性配置。
+    pub speed_min: f64,
+    pub speed_max: f64,
+    /// 单次 hop 秒数区间（1–90）；默认 30–90。
+    pub hop_min_secs: u32,
+    pub hop_max_secs: u32,
+    pub jitter_ms: u32,
+    /// 媒体 403/9010 建好绑定 challenge 后是否调用 solver 链自动作答（默认链 `agent` 仍只交接）。
+    pub auto_solve: bool,
+    /// `instant` 模式是否发送 `isdrag=4` 全时长探针，默认 false。开启后若探针未确认
+    /// `isPassed=true` 自动回退 `fast`；真账号 2901s 视频使用该探针未获平台通过，
+    /// 且可能触发风控/9010，仅显式 `mode="instant"` 且开启本项时尝试。
+    pub instant_probe: bool,
+}
+
+impl Default for VideoConfig {
+    fn default() -> Self {
+        Self {
+            mode: VideoMode::Fast,
+            speed_min: DEFAULT_VIDEO_SPEED_MIN,
+            speed_max: DEFAULT_VIDEO_SPEED_MAX,
+            hop_min_secs: DEFAULT_VIDEO_HOP_MIN_SECS,
+            hop_max_secs: DEFAULT_VIDEO_HOP_MAX_SECS,
+            jitter_ms: DEFAULT_VIDEO_JITTER_MS,
+            auto_solve: true,
+            instant_probe: false,
+        }
+    }
+}
+
 /// `[study]`：刷课策略。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StudyConfig {
     /// 真听力页验收前保持 false（设计 §5.3）。
     pub listening_auto: bool,
+    pub video: VideoConfig,
 }
 
 /// 本地 Agent driver：`pi` | `codex` | `command`。
@@ -710,12 +784,89 @@ impl Config {
         self.limits.validate(&mut fields);
         self.solver.validate(&mut fields);
         self.notify.validate(&mut fields);
+        self.study.validate(&mut fields);
         self.agent.validate(&mut fields);
         if fields.is_empty() {
             Ok(())
         } else {
             Err(ConfigError::Invalid { fields })
         }
+    }
+}
+
+impl StudyConfig {
+    fn validate(&self, fields: &mut Vec<FieldError>) {
+        self.video.validate(fields);
+    }
+}
+
+impl VideoConfig {
+    fn validate(&self, fields: &mut Vec<FieldError>) {
+        check_f64_range(
+            fields,
+            "study.video.speed_min",
+            self.speed_min,
+            MIN_VIDEO_SPEED,
+            MAX_VIDEO_SPEED,
+        );
+        check_f64_range(
+            fields,
+            "study.video.speed_max",
+            self.speed_max,
+            MIN_VIDEO_SPEED,
+            MAX_VIDEO_SPEED,
+        );
+        if self.speed_min.is_finite()
+            && self.speed_max.is_finite()
+            && self.speed_min >= MIN_VIDEO_SPEED
+            && self.speed_min <= MAX_VIDEO_SPEED
+            && self.speed_max >= MIN_VIDEO_SPEED
+            && self.speed_max <= MAX_VIDEO_SPEED
+            && self.speed_min > self.speed_max
+        {
+            fields.push(FieldError::new(
+                "study.video.speed_max",
+                format!(
+                    "必须不小于 study.video.speed_min（{}），收到 {}",
+                    self.speed_min, self.speed_max
+                ),
+            ));
+        }
+        check_range(
+            fields,
+            "study.video.hop_min_secs",
+            u64::from(self.hop_min_secs),
+            u64::from(MIN_VIDEO_HOP_SECS),
+            u64::from(MAX_VIDEO_HOP_SECS),
+        );
+        check_range(
+            fields,
+            "study.video.hop_max_secs",
+            u64::from(self.hop_max_secs),
+            u64::from(MIN_VIDEO_HOP_SECS),
+            u64::from(MAX_VIDEO_HOP_SECS),
+        );
+        if self.hop_min_secs >= MIN_VIDEO_HOP_SECS
+            && self.hop_min_secs <= MAX_VIDEO_HOP_SECS
+            && self.hop_max_secs >= MIN_VIDEO_HOP_SECS
+            && self.hop_max_secs <= MAX_VIDEO_HOP_SECS
+            && self.hop_min_secs > self.hop_max_secs
+        {
+            fields.push(FieldError::new(
+                "study.video.hop_max_secs",
+                format!(
+                    "必须不小于 study.video.hop_min_secs（{}），收到 {}",
+                    self.hop_min_secs, self.hop_max_secs
+                ),
+            ));
+        }
+        check_range(
+            fields,
+            "study.video.jitter_ms",
+            u64::from(self.jitter_ms),
+            0,
+            u64::from(MAX_VIDEO_JITTER_MS),
+        );
     }
 }
 
@@ -970,6 +1121,21 @@ fn check_range(
     }
 }
 
+fn check_f64_range(
+    fields: &mut Vec<FieldError>,
+    path: impl Into<String>,
+    value: f64,
+    min: f64,
+    max: f64,
+) {
+    if !value.is_finite() || value < min || value > max {
+        fields.push(FieldError::new(
+            path,
+            format!("必须在 {min}–{max} 之间，收到 {value}"),
+        ));
+    }
+}
+
 fn validate_argv(fields: &mut Vec<FieldError>, path: &str, argv: &[String]) {
     if argv.is_empty() {
         fields.push(FieldError::new(path, "argv 不能为空"));
@@ -1068,7 +1234,7 @@ fn valid_env_name(raw: &str) -> bool {
 }
 
 /// 数据目录与配置文件的解析结果。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Locations {
     pub data_dir: PathBuf,
     pub config_file: PathBuf,
@@ -1237,6 +1403,14 @@ claim_lease_s = 600
         assert_eq!(config.notify.max_attempts, 8);
         assert!(config.notify.webhooks.is_empty());
         assert!(!config.study.listening_auto);
+        assert_eq!(config.study.video.mode, VideoMode::Fast);
+        assert_eq!(config.study.video.speed_min, 1.6);
+        assert_eq!(config.study.video.speed_max, 2.0);
+        assert_eq!(config.study.video.hop_min_secs, 30);
+        assert_eq!(config.study.video.hop_max_secs, 90);
+        assert_eq!(config.study.video.jitter_ms, 2000);
+        assert!(config.study.video.auto_solve);
+        assert!(!config.study.video.instant_probe);
         assert!(!config.agent.enabled);
         assert_eq!(config.agent.driver, AgentDriver::Pi);
         assert_eq!(config.agent.profile, "default");
@@ -1319,6 +1493,91 @@ claim_lease_s = 600
         assert_eq!(config.agent.driver, AgentDriver::Pi);
         assert!(config.study.listening_auto);
         assert_eq!(config.server.listen, DEFAULT_LISTEN);
+        assert_eq!(config.study.video, VideoConfig::default());
+    }
+
+    #[test]
+    fn study_video_defaults_and_modes_parse() {
+        let config = Config::from_toml(
+            "[study.video]\nmode = \"fast\"\nspeed_min = 1.5\nspeed_max = 2.0\nhop_min_secs = 30\nhop_max_secs = 90\njitter_ms = 0\nauto_solve = false\ninstant_probe = false\n",
+        )
+        .unwrap();
+        assert_eq!(config.study.video.mode, VideoMode::Fast);
+        assert_eq!(config.study.video.speed_min, 1.5);
+        assert_eq!(config.study.video.speed_max, 2.0);
+        assert_eq!(config.study.video.hop_min_secs, 30);
+        assert_eq!(config.study.video.hop_max_secs, 90);
+        assert_eq!(config.study.video.jitter_ms, 0);
+        assert!(!config.study.video.auto_solve);
+        assert!(!config.study.video.instant_probe);
+
+        let standard = Config::from_toml("[study.video]\nmode = \"standard\"\n").unwrap();
+        assert_eq!(standard.study.video.mode, VideoMode::Standard);
+        assert_eq!(standard.study.video.speed_min, 1.6);
+        assert_eq!(standard.study.video.speed_max, 2.0);
+        assert_eq!(standard.study.video.hop_min_secs, 30);
+        assert_eq!(standard.study.video.hop_max_secs, 90);
+        assert!(!standard.study.video.instant_probe);
+
+        // 旧配置只写部分字段时沿用安全默认；缺省 instant_probe 为 false。
+        let legacy = Config::from_toml("[study.video]\nmode = \"instant\"\n").unwrap();
+        assert_eq!(legacy.study.video.mode, VideoMode::Instant);
+        assert!(!legacy.study.video.instant_probe);
+        assert_eq!(
+            legacy.study.video,
+            VideoConfig {
+                mode: VideoMode::Instant,
+                ..VideoConfig::default()
+            }
+        );
+        let partial = Config::from_toml("[study.video]\nmode = \"fast\"\n").unwrap();
+        assert_eq!(partial.study.video, VideoConfig::default());
+
+        // 显式实验高倍速仍在配置范围内允许，但不是默认。
+        let experimental = Config::from_toml(
+            "[study.video]\nmode = \"fast\"\nspeed_min = 1.0\nspeed_max = 64.0\nhop_min_secs = 1\nhop_max_secs = 90\njitter_ms = 3000\ninstant_probe = true\n",
+        )
+        .unwrap();
+        assert_eq!(experimental.study.video.speed_min, 1.0);
+        assert_eq!(experimental.study.video.speed_max, 64.0);
+        assert_eq!(experimental.study.video.hop_min_secs, 1);
+        assert_eq!(experimental.study.video.hop_max_secs, 90);
+        assert_eq!(experimental.study.video.jitter_ms, 3000);
+        assert!(experimental.study.video.instant_probe);
+    }
+
+    #[test]
+    fn study_video_rejects_out_of_range_and_inverted_values() {
+        for (text, field) in [
+            ("[study.video]\nspeed_min = 0.5\n", "study.video.speed_min"),
+            ("[study.video]\nspeed_max = 64.5\n", "study.video.speed_max"),
+            ("[study.video]\nspeed_min = 20.0\n", "study.video.speed_max"),
+            (
+                "[study.video]\nhop_min_secs = 0\n",
+                "study.video.hop_min_secs",
+            ),
+            (
+                "[study.video]\nhop_max_secs = 91\n",
+                "study.video.hop_max_secs",
+            ),
+            (
+                "[study.video]\nhop_min_secs = 20\nhop_max_secs = 10\n",
+                "study.video.hop_max_secs",
+            ),
+            ("[study.video]\njitter_ms = 3001\n", "study.video.jitter_ms"),
+        ] {
+            let err = Config::from_toml(text).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains(field),
+                "应拒绝非法配置：{text} -> {message}"
+            );
+        }
+
+        let err = Config::from_toml("[study.video]\nmode = \"turbo\"\n").unwrap_err();
+        assert!(matches!(err, ConfigError::Syntax { .. }));
+        let err = Config::from_toml("[study.video]\ninstant_probe = \"false\"\n").unwrap_err();
+        assert!(matches!(err, ConfigError::Syntax { .. }));
     }
 
     #[test]

@@ -16,7 +16,7 @@
 |---|---|
 | 看 | 课程、资料、章节任务点、作业与已批阅结果（`homework result`）、question-set；稳定 id 与分页游标 |
 | 取 | 资产物化为 `path` + `sha256` + `bytes` + `mime` + `role`；CAS 单文件 200 MiB、每 profile 2 GiB |
-| 做 | 作业两段式提交（`--dry-run` / `--yes`）；study 五类任务点推进（视频 / 音频认服务端 `isPassed`，文档 / 阅读认完成响应确认，quiz 认领与提交）；`--detach` 可暂停恢复 |
+| 做 | 作业两段式提交（`--dry-run` / `--yes`）；study 五类任务点推进（视频 / 音频认服务端 `isPassed`，文档 / 阅读认完成响应确认，quiz 认领与提交）；本机 `--detach` 成功后拉起隐藏 `__worker` 后台推进，`waiting(answer\|manual\|auth)` 不自动拉起 |
 | 签到 | `checkin list` 实时活动；仅提交无需拍照的点击签到与已保存位置的定位签到；手机专属类型返回 `PhoneOnly` |
 | 过 | 统一 challenge 生命周期 + Solver 链（`agent` / `http:<name>` / `command:<name>`）；通用 antispider / 9010 图形挑战；Gate 六类预算与退避 |
 | 报 | `events` 日志 + 事务 outbox + Webhook（HMAC-SHA256、指数退避、死信）；`events wait` 长轮询 |
@@ -63,7 +63,7 @@ xxt study pending --profile 13800000000
 xxt study files <run> --profile 13800000000
 xxt study claim --run <run> --lease 600 --profile 13800000000
 xxt study answer <run> --input answers.json --profile 13800000000
-xxt study pause --reason manual --profile 13800000000
+xxt study pause <run> --reason manual --profile 13800000000
 
 # 签到：实时列表、保存当前 profile 位置、提交允许的服务端签到
 xxt checkin list <course_id> <class_id> --profile 13800000000
@@ -84,6 +84,8 @@ xxt temp clean --older-than 7d
 ```
 
 `homework submit` 的 `--dry-run` 与 `--yes` 互斥；只预览用前者，确认提交用后者。`homework result` 只读，未提交或待批阅 / 只读查看页不提供批阅结果时返回 `Conflict`。`study answer` 不接受 `--detach`，当场提交并回查；含音频的 quiz 在 `[study] listening_auto = false` 时不发放自动 claim，人工仍可提交。`checkin answer` 只提交无需拍照的点击签到或已保存位置的定位签到，其他类型返回 `PhoneOnly`，未保存位置返回 `LocationRequired`，写请求单发不重放。
+
+本机 CLI 与本地 MCP 共用同一入口：`study.start` / `course.download` / `homework.files` 且 `detach=true` 成功返回 `xxt.job-status/v1` 时，仅 `running` 或 `waiting(captcha|rate|window)` 才拉起同 bin `__worker <run-id>`；`waiting(answer|manual|auth)` 与终态不拉起。显式 `--data-dir` / `--config` 作为全局参数放在 `__worker` 前，子进程 stdin / stdout / stderr 为 null，后台线程负责回收；spawn 失败返回 `Internal`，非法 run id 拒绝。真实账号 `study start --detach` 已验证：返回 `xxt.job-status/v1` `state=running`，自动拉起 `__worker`（`tasklist` 出现新 `xxt.exe`、租约 `worker:*` 写入），自动通过 11 个 document 任务点（进度 0/20→11/20）；暂停后 worker ≤5 秒退出、无遗留进程。
 
 ## 远程部署调用
 
@@ -138,6 +140,8 @@ xxt --server https://xxt.example.invalid --key-file ~/.config/xxt/api.key --prof
 
 本地 Agent 默认 `[agent] audio_mode = "transcribe"`；`[agent.transcribe].provider` 默认 `none`，可配外部 `http`（OpenAI 兼容 `POST /audio/transcriptions`）或 `command`（无 shell argv）。转写文本只写入当前 attempt 工作区的 `transcripts/<sha256>.txt`，不进入 CAS、数据库、事件或日志。`audio_mode = "native"` 当前对所有驱动都拒绝；`listening_auto = true` 且未配置转写时 Agent 启动预检失败。
 
+视频快进 `[study.video]` 默认 `mode = "fast"`、`speed_min = 1.6`、`speed_max = 2.0`、`hop_min_secs = 30`、`hop_max_secs = 90`、`jitter_ms = 2000`、`auto_solve = true`、`instant_probe = false`。范围校验：倍速 `1.0..=64.0`、hop `1..=90`、jitter `0..=3000`，且 `speed_min <= speed_max`、`hop_min_secs <= hop_max_secs`。仅显式 `mode = "instant"` 且 `instant_probe = true` 才发一次全时长探测，失败回退 `fast`；`instant_probe = false` 直接走 `fast`。默认 `fast` 已在真实账号 99 秒、339 秒、552 秒视频验证通过：99s 为 3 次上报、约 81–103 秒、课程进度 1/27→2/27；339s 为 `playing_secs=309/339`、`reports=5`（恢复前 1 次 + 续跑新增 4 次）、`card_page=2`、续跑观察约 86–148s；552s 为 `playing_secs=520/552`、`reports=6`、约 ≤4 分 47 秒；后两者所在课程进度 11/20→13/20（剩余 7 video pending），>552s 长视频与完整 20 点课程未跑完；执行期间无 `waiting(answer)` / `Captcha` / `Risk` / `Auth` / `ParseDrift` / `Unsupported` 错误。
+
 ## 文档
 
 - [docs/design/architecture.md](docs/design/architecture.md)：已实现架构（模块、存储、状态机、API、30 命令、MCP、未验证项）。
@@ -158,7 +162,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-最近一次全量：27 个测试目标合计 545 passed / 0 failed / 1 ignored（`perf_budget` 手工性能基线；另 2 个 0 用例 doc-test 套件）；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。逐目标明细见 [docs/design/implementation-status.md](docs/design/implementation-status.md)。
+最近一次全量：35 个测试目标合计 721 passed / 0 failed / 1 ignored（`perf_budget` 手工性能基线；另 2 个 0 用例 doc-test 套件，共 37 个 `test result` 行）；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 通过。逐目标明细见 [docs/design/implementation-status.md](docs/design/implementation-status.md)。
 
 测试以页面 fixture、fake / replay transport 与脚本化 HTTP mock 为主，不访问真实外网学习通。
 
@@ -168,14 +172,16 @@ cargo fmt --all -- --check
 - 真实外部转写服务与 Pi 原生音频未打通：Pi 1.10.0 只有 text/image 输入，`audio_mode = "native"` 在配置与启动预检对所有驱动拒绝；`http` / `command` 转写只有离线 mock / helper 测试，未连接真实外部服务或本地模型；`listening_auto = true` 且 `provider = "none"` 会预检失败。
 - 登录二次校验协议未取证：`purpose=login` 的短信 / 图形校验 challenge 返回 `Unsupported`，不能自动续跑登录。
 - `document` / `reading` 已完成上报并严格确认响应（`status` / `success` / `isPassed` 为真或 `code` 成功；纯 `msg` 或无显式正向信号按 `ParseDrift` fail-closed）：真实账号验证了 2 个 Document 任务点（写后卡片 `job` 字段消失），Reading 只有离线 fixture；未知任务类型 fail closed。
-- 通用 antispider / 9010 图形挑战（`processVerifyPng` 取图、`processVerify` 校验、主备端点回退、CAS 取图）只有离线 mock 与回归测试；302 通过 / 202 错答 / 302 跳登录归 `Auth` 的现网交互未实测。
+- 真实只读章节验证：20 门课程、535 条章节全量 GET；`Completed` 188 条全部真实无未完成；`Unfinished` 且真实有未完成 147 条（`catalog_points_yi` 1–9）；`Unfinished` 但真实无未完成 200 条（`catalog_points_yi` 文本 `"0"`）；`Unknown` 0。章节跳过只对明确 `Completed` 且无未完成标记的章节生效，其余全量扫描任务卡，fail-closed。
+- 视频快进 `[study.video]` 默认（`fast` 1.6–2.0x、hop 30–90s、jitter 2000ms、`auto_solve = true`、`instant_probe = false`）已在真实账号 99 秒视频验证通过：3 次上报，约 81–103 秒，目标 `passed`，课程进度 1/27→2/27，无错误码、无遗留进程；339 秒（`playing_secs=309/339`，`reports=5`，`card_page=2`，续跑观察约 86–148s）与 552 秒（`playing_secs=520/552`，`reports=6`，约 ≤4 分 47 秒）视频也通过，所在课程进度 11/20→13/20（剩余 7 video pending，>552s 长视频与完整 20 点课程未跑完）；执行期间无 `waiting(answer)` / `Captcha` / `Risk` / `Auth` / `ParseDrift` / `Unsupported` 错误。手动暂停后前台 `run resume` 以 `Conflict(lease_heartbeat: lost)` 退出（暂停回收租约的预期结果），最终 run `waiting(manual)`、租约清空、无遗留 `xxt.exe`。真实证据：2901s 视频用旧默认 `instant` + `fast` 8–16x 共 30 次上报（`instant` 1 次 + `fast` 29 次），约 390 秒 worker 时间后 `playing_secs` 达 2901/2901，平台仍未返回 `isPassed`，最终 `Conflict`；91s 视频 `standard` 1x 4 次上报通过；参考实现 2x 稳定、3/4x 会被播放器重置。
+- 通用 antispider / 9010 图形挑战（`processVerifyPng` 取图、`processVerify` 校验、主备端点回退、CAS 取图）只有离线 mock 与回归测试；302 通过 / 202 错答 / 302 跳登录归 `Auth` 的现网交互未实测。8 条纯读命令（`course.list/show/materials`、`homework.list/show/questions/result`、`checkin.list`）的读 challenge 取图、交码与重跑只有离线覆盖，现网未实测。
 - 真实账号 `checkin list` 仅只读验证 8 个 course / class 均成功，当时无活动；`checkin answer` 未做真实提交，位置读写与签到协议仅由离线测试 / 合成 fixture 验证。
-- `homework result` 仅由 fixture / 离线测试覆盖，未在真实账号的已批阅作业上验证。
+- `homework result` 已有 3 个真实只读已批阅样本成功解析（单选、多选、听力各 1；听力样本答案字段为空），另 2 个只读 / 待批阅样本返回 `Conflict`，1 次读请求遇 Captcha（仅验证返回错误，未现网解挑战）；不输出题目与答案。
 - `xxt mcp` 的 stdio 协议、并发上限与远程路由由测试覆盖（本机 + 脚本化 HTTP mock）；真实 MCP 客户端、真实账号与外网远程未验证。
 - 旧 quiz checkpoint 的题干迁移 CAS 与明文清理有回归测试；未在真实旧库上执行迁移。
 - M1 刷课上报：`isdrag` 最终取值与 `multimedia/log` 全部参数是否必需仍未完全验证（`isdrag=3` 未翻 `isPassed`，见 [docs/design/m1-spike.md](docs/design/m1-spike.md)）。
 - Pi / Codex driver 未在真机完成端到端认领→作答→提交；测试用假 driver 验证探测、超时、进程树清理与答案校验。
-- 真实学习通账号只做了有限验证：Document 2 个任务点与 `checkin list` 只读；其余写提交、验证码验证与真 DFS 文件下载仍只按 fixture / mock 验证。
+- 真实学习通账号只做了有限验证：Document 2 个任务点、`--detach` 自动通过 11 个 document 任务点、`checkin list` 8 个 course / class 只读、`homework.result` 3 个已批阅样本、20 门课程 535 条章节全量 GET 与视频 99s / 339s / 552s 默认 `fast` 上报试验；`study claim/answer`、`checkin answer`、作业提交、真实测验答案、验证码验证与真 DFS 文件下载仍只按 fixture / mock 验证。
 - `xxt serve` 不内置 TLS：非回环监听必须由本机反代终止 TLS，或在可信网络下显式 `--allow-insecure`。
 - Linux systemd / Docker 未在实机运行；历史 work/view 结果页题目未解析。
 - 跨进程 CAS 配额（每 profile 2 GiB、单文件 200 MiB）与 Gate 并发未做多进程压测；配额与限流逻辑有单进程测试。

@@ -272,6 +272,23 @@ fn schema_returns_valid_json_and_unknown_command_is_v2_error() {
     assert!(any_of.iter().any(|arm| arm["$ref"] == "#/$defs/CourseList"));
     let download = assert_ok(&home.run(&["schema", "course.download"]));
     assert!(!download["output"].to_string().contains("ChallengeResponse"));
+    let study_start = assert_ok(&home.run(&["schema", "study.start"]));
+    let properties = study_start["args"]["properties"]
+        .as_object()
+        .expect("study.start args properties");
+    for key in ["course", "course_id", "clazzid", "answers", "detach"] {
+        assert!(
+            properties.contains_key(key),
+            "study.start schema 缺少 {key}：{study_start}"
+        );
+    }
+    let study_help = home.run(&["study", "start", "--help"]);
+    assert_eq!(study_help.status.code(), Some(0));
+    let study_help = String::from_utf8_lossy(&study_help.stdout);
+    assert!(
+        study_help.contains("--course-id") && study_help.contains("--clazzid"),
+        "study start --help 缺少课程消歧参数：{study_help}"
+    );
 
     assert_error(&home.run(&["schema", "__worker"]), "UnknownCommand", 2);
     assert_error(&home.run(&["schema", "nope"]), "UnknownCommand", 2);

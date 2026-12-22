@@ -19,6 +19,9 @@ use crate::kernel::store::Store;
 use crate::kernel::temp::TempRoot;
 use crate::kernel::SystemClock;
 use crate::packs;
+use crate::packs::control::worker::{
+    detached_worker_target, is_detach_command, spawn_detached_worker_with,
+};
 
 /// 解析全局数据目录与配置。
 pub fn locations(cli: &Cli) -> Result<Locations, KernelError> {
@@ -115,11 +118,35 @@ async fn invoke_with_services(
         locations.config.clone(),
     )
     .with_services(services);
+    // 只有 detach 命令需要保留入参，判断输出是否应拉起 `__worker`。
+    let detach_args = is_detach_command(id).then(|| args.clone());
     let mut request = CommandRequest::new(id, args, InvocationSource::Local);
     if let Some(profile_id) = profile_id {
         request = request.with_profile(profile_id);
     }
-    dispatcher.invoke(&mut ctx, request).await
+    let output = dispatcher.invoke(&mut ctx, request).await?;
+    if let Some(detach_args) = detach_args {
+        if let Some(run_id) = detached_worker_target(id, &detach_args, &output) {
+            spawn_detached_worker(cli, &run_id)?;
+        }
+    }
+    Ok(output)
+}
+
+/// 本机 `--detach` 成功后拉起 `__worker <run-id>`；沿用同一数据目录与配置。
+fn spawn_detached_worker(cli: &Cli, run_id: &str) -> Result<(), KernelError> {
+    let mut child =
+        spawn_detached_worker_with(run_id, cli.data_dir.as_deref(), cli.config.as_deref())
+            .map_err(|err| worker_spawn_error(run_id, &err))?;
+    // 不阻塞命令返回；后台等待回收，避免长期驻留的 MCP 服务积累僵尸进程。
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn worker_spawn_error(run_id: &str, err: &std::io::Error) -> KernelError {
+    KernelError::internal(format!("拉起 __worker 失败（run {run_id}）：{err}"))
 }
 
 /// 隐藏 `__worker <run-id>`：直接复用 control pack 的公共 worker 入口。
@@ -130,4 +157,20 @@ pub async fn worker(cli: &Cli, run_id: &str) -> Result<Value, KernelError> {
     let status = crate::packs::control::run_worker(&mut ctx, run_id).await?;
     serde_json::to_value(status)
         .map_err(|err| KernelError::internal(format!("序列化 worker 结果失败：{err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::error::ErrorCode;
+
+    #[test]
+    fn worker_spawn_error_is_internal_and_keeps_reason() {
+        let err = std::io::Error::new(std::io::ErrorKind::NotFound, "no such executable");
+        let mapped = worker_spawn_error("run-1", &err);
+        assert_eq!(mapped.code(), ErrorCode::Internal);
+        assert!(mapped.message().contains("拉起 __worker 失败"));
+        assert!(mapped.message().contains("run-1"));
+        assert!(mapped.message().contains("no such executable"));
+    }
 }

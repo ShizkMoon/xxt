@@ -5,6 +5,7 @@
 
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -561,43 +562,63 @@ fn restrict_path(path: &Path) -> Result<(), AgentError> {
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), AgentError> {
-    let mut file = open_private_file(path)?;
-    use std::io::Write as _;
-    file.write_all(bytes)
-        .map_err(|err| AgentError::Workspace(format!("写入工作区文件失败：{err}")))?;
-    file.flush()
-        .map_err(|err| AgentError::Workspace(format!("刷新工作区文件失败：{err}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|err| AgentError::Workspace(format!("设置文件权限失败：{err}")))?;
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .ok_or_else(|| AgentError::Workspace("工作区文件没有父目录".to_string()))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| AgentError::Workspace("工作区文件没有文件名".to_string()))?;
+    let temp = parent.join(format!(
+        ".{}.tmp-{}-{}",
+        name.to_string_lossy(),
+        std::process::id(),
+        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| -> Result<(), AgentError> {
+        let mut file = open_private_temp(&temp)?;
+        #[cfg(windows)]
+        restrict_path(&temp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
+                .map_err(|err| AgentError::Workspace(format!("设置文件权限失败：{err}")))?;
+        }
+        use std::io::Write as _;
+        file.write_all(bytes)
+            .map_err(|err| AgentError::Workspace(format!("写入工作区文件失败：{err}")))?;
+        file.flush()
+            .map_err(|err| AgentError::Workspace(format!("刷新工作区文件失败：{err}")))?;
+        drop(file);
+        std::fs::rename(&temp, path)
+            .map_err(|err| AgentError::Workspace(format!("替换工作区文件失败：{err}")))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
     }
-    #[cfg(windows)]
-    restrict_path(path)?;
-    Ok(())
+    result
 }
 
 #[cfg(unix)]
-fn open_private_file(path: &Path) -> Result<std::fs::File, AgentError> {
+fn open_private_temp(path: &Path) -> Result<std::fs::File, AgentError> {
     use std::os::unix::fs::OpenOptionsExt as _;
     std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(path)
-        .map_err(|err| AgentError::Workspace(format!("创建文件失败：{err}")))
+        .map_err(|err| AgentError::Workspace(format!("创建临时文件失败：{err}")))
 }
 
 #[cfg(not(unix))]
-fn open_private_file(path: &Path) -> Result<std::fs::File, AgentError> {
+fn open_private_temp(path: &Path) -> Result<std::fs::File, AgentError> {
     std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(path)
-        .map_err(|err| AgentError::Workspace(format!("创建文件失败：{err}")))
+        .map_err(|err| AgentError::Workspace(format!("创建临时文件失败：{err}")))
 }
 
 #[cfg(windows)]
@@ -748,5 +769,72 @@ mod win_acl {
             )));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod private_file_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "xxt-workspace-private-{}-{tag}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn temp_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn overwrite_replaces_existing_file_atomically() {
+        let dir = temp_dir("overwrite");
+        let target = dir.join("task.json");
+        write_private_file(&target, b"old-content").unwrap();
+        write_private_file(&target, b"new-content").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-content");
+        assert_eq!(temp_entries(&dir), vec!["task.json".to_string()]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_write_removes_temp_and_keeps_existing_target() {
+        let dir = temp_dir("cleanup");
+        let target = dir.join("task.json");
+        std::fs::create_dir(&target).unwrap();
+        let err = write_private_file(&target, b"payload").unwrap_err();
+        assert!(matches!(err, AgentError::Workspace(_)));
+        assert!(target.is_dir(), "目标不应被破坏");
+        assert_eq!(temp_entries(&dir), vec!["task.json".to_string()]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overwrite_enforces_private_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_dir("mode");
+        let target = dir.join("task.json");
+        std::fs::write(&target, b"wide").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private_file(&target, b"private").unwrap();
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read(&target).unwrap(), b"private");
+        assert_eq!(temp_entries(&dir), vec!["task.json".to_string()]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

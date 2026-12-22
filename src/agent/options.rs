@@ -12,8 +12,11 @@ use crate::kernel::config::{
 
 use super::error::AgentError;
 
-/// 常驻循环在无可认领任务或端口暂时失败后的重扫间隔（设计 §5.3 的 30 s 兜底重扫）。
-pub const DEFAULT_AGENT_POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// 常驻循环在无可认领任务或端口暂时失败后的重扫间隔。
+///
+/// 设计 §5.3 原为 30 s 兜底重扫；自动解题场景下 30 s 会让新 claim 平均等待 15 s，
+/// 改为 1 s：`study.pending` 只是一次只读查询，1 s 轮询不造成可见 CPU/IO 负担。
+pub const DEFAULT_AGENT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// 本地解题执行器选项。
 ///

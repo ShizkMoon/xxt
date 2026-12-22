@@ -1,5 +1,6 @@
 //! `study.*` 六条命令（设计 §6 行 13–18）：start / pending / claim / answer / files / pause。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use schemars::JsonSchema;
@@ -9,8 +10,9 @@ use xxt_core::contract::v2::events::{RunWaitingData, StudyClaimExhaustedData};
 use xxt_core::contract::v2::manifest::{Effect, Scope};
 use xxt_core::contract::v2::{
     answer_schema, AgentClaim, AgentClaimVersion, AssetManifest, AssetManifestVersion, AssetRole,
-    AssetStats, Claim, JobStatus, PauseKind, PendingQuiz, StudyPause, StudyPauseOutput,
-    StudyPauseReason, StudyPauseVersion, StudyPending, StudyPendingVersion, StudyStartOutput,
+    AssetStats, Claim, JobStatus, ManifestAsset, PauseKind, PendingQuiz, StudyPause,
+    StudyPauseOutput, StudyPauseReason, StudyPauseVersion, StudyPending, StudyPendingVersion,
+    StudyStartOutput,
 };
 
 use crate::kernel::cas::Cas;
@@ -24,17 +26,25 @@ use crate::kernel::store::runs::{run_for_profile_in, run_in, update_run_if_state
 use crate::kernel::store::{
     Run, RunKind as StoreRunKind, RunState as StoreRunState, WaitingReason,
 };
-use crate::packs::library::common::resolve_course;
+use crate::packs::library::common::resolve_course_selector;
 
 use super::quiz::{resume_study_run, submit_study_answer};
 use super::state::{has_valid_claim, quiz_policy, random_token_hex, StudyState};
 use super::worker::{job_status, map_run_error, run_study_with, StudyOptions};
 
-/// `xxt study start <course> [--input answers.json|--detach]` 的参数。
+/// `xxt study start [course] [--course-id id] [--clazzid id] [--input answers.json|--detach]` 的参数。
+///
+/// 课程名向后兼容；同名课程用 `course_id` / `clazzid`（沿用 `course list --view full` 与
+/// `course show` 暴露的 id）唯一选择。
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StudyStartArgs {
-    pub course: String,
+    #[serde(default)]
+    pub course: Option<String>,
+    #[serde(default, alias = "courseid")]
+    pub course_id: Option<String>,
+    #[serde(default, alias = "class_id")]
+    pub clazzid: Option<String>,
     #[serde(default)]
     #[schemars(extend("sensitive" = true))]
     pub answers: Option<xxt_core::contract::v2::AnswerSet>,
@@ -215,7 +225,15 @@ async fn start_async(
         .ok_or_else(|| KernelError::profile_required("study.start"))?;
     let services = ctx.require_services()?;
     let platform = Arc::clone(&services.platform);
-    let course = resolve_course(&platform, &mut ctx.store, profile_id, &args.course, None).await?;
+    let course = resolve_course_selector(
+        &platform,
+        &mut ctx.store,
+        profile_id,
+        args.course.as_deref(),
+        args.course_id.as_deref(),
+        args.clazzid.as_deref(),
+    )
+    .await?;
     let digest = input_digest(&json!({
         "kind": "study",
         "course_id": course.courseid,
@@ -241,9 +259,10 @@ async fn start_async(
         return Ok(StudyStartOutput::JobStatus(status));
     }
     let owner = format!("study-start:{}", random_token_hex());
+    let video = ctx.config.study.video.clone();
     let options = StudyOptions {
         answers: args.answers,
-        ..StudyOptions::default()
+        ..StudyOptions::from_config(&video)
     };
     let status = run_study_with(ctx, profile_id, &run_id, &owner, &options).await?;
     if status.state == xxt_core::contract::v2::RunState::Waiting
@@ -639,23 +658,44 @@ async fn files_async(
     let state = StudyState::from_run(&run)?;
     let local = ctx.source() == InvocationSource::Local;
     let mut assets = Vec::new();
+    let mut materialized_by_object: HashMap<String, ManifestAsset> = HashMap::new();
     if let Some(quiz) = state.quiz.as_ref() {
         for source in &quiz.assets {
+            let role = proto_role(source.role);
+            let manifest_role = match source.role {
+                AssetRole::StemImage => AssetRole::StemImage,
+                AssetRole::OptionImage => AssetRole::OptionImage,
+                AssetRole::Audio => AssetRole::Audio,
+                _ => AssetRole::Attachment,
+            };
             let asset_ref = crate::proto::model::AssetRef {
                 id: source.id.clone(),
                 qid: source.qid.clone(),
                 child_id: source.child_id.clone(),
-                role: proto_role(source.role),
+                role,
                 option_key: source.option_key.clone(),
                 source: crate::proto::model::AssetSource::ObjectId {
                     objectid: source.objectid.clone(),
                 },
                 filename: source.filename.clone(),
             };
-            let asset = crate::packs::library::assets::materialize_asset(
-                ctx, &platform, profile_id, &asset_ref, local,
-            )
-            .await?;
+            let asset = if let Some(cached) = materialized_by_object.get(&source.objectid) {
+                // 同一 objectid 只物化一次；每个引用仍保留自己的 role/qid/子题位置语义。
+                let mut cloned = cached.clone();
+                cloned.id = source.id.clone();
+                cloned.qid = Some(source.qid.clone());
+                cloned.child_id = source.child_id.clone();
+                cloned.role = manifest_role;
+                cloned.option_key = source.option_key.clone();
+                cloned
+            } else {
+                let asset = crate::packs::library::assets::materialize_asset(
+                    ctx, &platform, profile_id, &asset_ref, local,
+                )
+                .await?;
+                materialized_by_object.insert(source.objectid.clone(), asset.clone());
+                asset
+            };
             assets.push(asset);
         }
     }

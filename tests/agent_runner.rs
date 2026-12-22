@@ -6,7 +6,7 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,7 @@ use sha2::{Digest as _, Sha256};
 use xxt::agent::{
     AgentDriver, AgentError, AgentOptions, AgentOutcome, AgentPass, AgentPort, AgentRunner,
     CommandPort, CommandPortAgent, PortError, RemoteHttpPort, AGENT_PASS_VERSION,
+    DEFAULT_AGENT_POLL_INTERVAL,
 };
 use xxt::kernel::config::{AudioMode, Config, TranscribeConfig, TranscribeProvider};
 use xxt::kernel::temp::TempRoot;
@@ -69,7 +70,7 @@ use std::env;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -142,6 +143,37 @@ fn main() {
             std::process::exit(9);
         }
         "--help" => {
+            if let Ok(marker) = env::var("AGENT_TEST_PROBE_TREE_MARKER") {
+                if let Ok(started) = env::var("AGENT_TEST_PROBE_TREE_STARTED") {
+                    if !started.is_empty() {
+                        let _ = fs::write(started, b"started");
+                    }
+                }
+                let exe = env::current_exe().unwrap();
+                Command::new(exe)
+                    .arg("grandchild-short")
+                    .arg(&workspace)
+                    .arg(&marker)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                thread::sleep(Duration::from_secs(60));
+                return;
+            }
+            if let Ok(counter) = env::var("AGENT_TEST_PROBE_COUNT") {
+                let mut file = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(counter)
+                    .unwrap();
+                writeln!(file, "probe").unwrap();
+                print!(
+                    "--mode --no-session --no-extensions --no-mcp --no-skills --no-context-files"
+                );
+                return;
+            }
             if let Ok(marker) = env::var("AGENT_TEST_MARKER") {
                 let _ = fs::write(marker, b"probe-started");
             }
@@ -152,6 +184,29 @@ fn main() {
                 // arg is dump path when provided; not used in this mode normally.
             }
             std::process::exit(7);
+        }
+        "-p" => {
+            std::process::exit(7);
+        }
+        "transcribe-tree" => {
+            let started = PathBuf::from(&arg2);
+            let marker = PathBuf::from(&arg3);
+            fs::write(&started, b"started").unwrap();
+            let exe = env::current_exe().unwrap();
+            Command::new(exe)
+                .arg("grandchild-short")
+                .arg(&workspace)
+                .arg(&marker)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            thread::sleep(Duration::from_secs(60));
+        }
+        "grandchild-short" => {
+            thread::sleep(Duration::from_millis(700));
+            let _ = fs::write(&arg, b"alive");
         }
         "timeout" => {
             let started = PathBuf::from(&arg);
@@ -496,6 +551,8 @@ struct FakeState {
     answer_status: Option<JobStatus>,
     answer_delay: Duration,
     pending_delay: Duration,
+    pending_errors: Vec<PortError>,
+    queued_claims: Vec<(StudyPending, Claim)>,
     release_errors: Vec<PortError>,
     blob: Option<Vec<u8>>,
     trust_local: bool,
@@ -529,11 +586,19 @@ impl CommandPort for FakePort {
         let command = command.to_string();
         Box::pin(async move {
             if command == "study.pending" {
-                let (pending, delay) = {
+                let (pending, delay, pending_error) = {
                     let mut guard = state.lock().unwrap();
                     guard.calls.push((command.clone(), args.clone()));
-                    (guard.pending.clone(), guard.pending_delay)
+                    let error = if guard.pending_errors.is_empty() {
+                        None
+                    } else {
+                        Some(guard.pending_errors.remove(0))
+                    };
+                    (guard.pending.clone(), guard.pending_delay, error)
                 };
+                if let Some(err) = pending_error {
+                    return Err(err);
+                }
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
@@ -575,6 +640,12 @@ impl CommandPort for FakePort {
                 }
                 let mut guard = state.lock().unwrap();
                 guard.submitted = Some((run, token, answers));
+                if status.state == RunState::Done && !guard.queued_claims.is_empty() {
+                    let (pending, claim) = guard.queued_claims.remove(0);
+                    guard.expected_token = Some(claim.claim_token.clone());
+                    guard.pending = pending;
+                    guard.claim = Some(claim);
+                }
                 return serde_json::to_value(status)
                     .map_err(|_| PortError::new("Internal", "serialize status"));
             }
@@ -594,6 +665,12 @@ impl CommandPort for FakePort {
                         guard.released.push((run, release.to_string()));
                         if guard.expected_token.as_deref() != Some(release) {
                             return Err(PortError::new("ClaimExpired", "token mismatch"));
+                        }
+                        if !guard.queued_claims.is_empty() {
+                            let (pending, claim) = guard.queued_claims.remove(0);
+                            guard.expected_token = Some(claim.claim_token.clone());
+                            guard.pending = pending;
+                            guard.claim = Some(claim);
                         }
                         Ok(serde_json::to_value(AgentClaim {
                             schema_version: AgentClaimVersion,
@@ -678,6 +755,8 @@ fn make_state(
         answer_status: None,
         answer_delay: Duration::ZERO,
         pending_delay: Duration::ZERO,
+        pending_errors: vec![],
+        queued_claims: vec![],
         release_errors: vec![],
         blob: None,
         trust_local: true,
@@ -3325,4 +3404,966 @@ async fn native_audio_and_listening_auto_preflight_fail_closed() {
     AgentOptions::from_agent_config(&configured, 1, true)
         .validate()
         .unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn driver_probe_runs_once_and_is_reused_by_run_loop() {
+    let _env_lock = ENV_LOCK.lock().unwrap();
+    let dir = TestDir::new("probe-cache");
+    let helper = helper_exe(&dir);
+    let counter = dir.path().join("probe-count.txt");
+    std::env::set_var("AGENT_TEST_PROBE_COUNT", &counter);
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            std::env::remove_var("AGENT_TEST_PROBE_COUNT");
+        }
+    }
+    let _guard = Guard;
+
+    let profile_id = test_profile(9150);
+    let mut options = AgentOptions::new(AgentDriver::Pi, format!("test-{profile_id}"), profile_id);
+    options.once = true;
+    options.poll_interval = Duration::from_millis(10);
+    options.driver_path = Some(helper);
+    options.pass_env = vec!["AGENT_TEST_PROBE_COUNT".to_string()];
+
+    let state = make_state(empty_pending(), None, empty_manifest());
+    let port = CommandPortAgent::new(FakePort::new(Arc::clone(&state)));
+    let mut runner = AgentRunner::new(options, port);
+
+    assert!(runner.run_once().await.unwrap().is_none());
+    assert!(runner.run_once().await.unwrap().is_none());
+    let probes = fs::read_to_string(&counter).unwrap().lines().count();
+    assert_eq!(probes, 1, "--help 探测应只执行一次");
+
+    runner.run(async {}, |_| {}).await.unwrap();
+    let probes = fs::read_to_string(&counter).unwrap().lines().count();
+    assert_eq!(probes, 1, "run() 应复用已缓存的驱动校验结果");
+}
+
+#[tokio::test]
+async fn default_poll_interval_picks_up_new_claim_within_seconds() {
+    assert!(
+        DEFAULT_AGENT_POLL_INTERVAL <= Duration::from_secs(2),
+        "默认 poll 间隔应降至 2s 以内，实际 {:?}",
+        DEFAULT_AGENT_POLL_INTERVAL
+    );
+    let dir = TestDir::new("poll-latency");
+    let helper = helper_exe(&dir);
+    let answers_path = write_dump_source(&dir);
+    let dump_path = dir.path().join("dump.txt");
+    let run_id = test_run_id("run-poll-1");
+    let token = "claim-token-poll-1234";
+    let set = question_set();
+    let profile_id = test_profile(9151);
+
+    let mut options = AgentOptions::new(
+        AgentDriver::Command,
+        format!("test-{profile_id}"),
+        profile_id,
+    );
+    options.once = false;
+    options.command_argv = vec![
+        helper.to_string_lossy().to_string(),
+        "solve".to_string(),
+        "{workspace}".to_string(),
+        answers_path.to_string_lossy().to_string(),
+        dump_path.to_string_lossy().to_string(),
+    ];
+
+    let state = make_state(empty_pending(), None, empty_manifest());
+    let trigger_state = Arc::clone(&state);
+    let trigger_set = set.clone();
+    let trigger_run = run_id.to_string();
+    let trigger_token = token.to_string();
+    let triggered = Arc::new(Mutex::new(None::<Instant>));
+    let triggered_inner = Arc::clone(&triggered);
+    let trigger = tokio::spawn(async move {
+        loop {
+            {
+                let guard = trigger_state.lock().unwrap();
+                if guard.calls.iter().any(|(name, _)| name == "study.pending") {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut guard = trigger_state.lock().unwrap();
+        guard.pending = pending_with(&trigger_run, &trigger_set, true);
+        let claim = make_claim(&trigger_run, &trigger_token, &trigger_set, 1_000, 1_600);
+        guard.expected_token = Some(trigger_token.clone());
+        guard.claim = Some(claim);
+        drop(guard);
+        *triggered_inner.lock().unwrap() = Some(Instant::now());
+    });
+
+    let sink: Arc<Mutex<Vec<AgentPass>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_task = Arc::clone(&sink);
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let port = CommandPortAgent::new(FakePort::new(Arc::clone(&state)));
+    let runner_task = tokio::spawn(async move {
+        let mut runner = AgentRunner::new(options, port);
+        runner
+            .run(
+                async {
+                    let _ = cancel_rx.await;
+                },
+                move |pass| sink_task.lock().unwrap().push(pass),
+            )
+            .await
+    });
+
+    trigger.await.unwrap();
+    let wait_start = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if !sink.lock().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "新 claim 应在默认 poll 间隔后的数秒内被发现"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let waited = wait_start.elapsed();
+    let passes = std::mem::take(&mut *sink.lock().unwrap());
+    cancel_tx.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), runner_task)
+        .await
+        .expect("cancel 后 run() 应及时返回")
+        .unwrap();
+    result.unwrap();
+    assert_eq!(passes.len(), 1);
+    assert_eq!(passes[0].outcome, AgentOutcome::Submitted);
+    assert!(
+        waited < Duration::from_secs(4),
+        "等待新 claim 延迟应显著低于默认间隔的倍数，实际 {:?}",
+        waited
+    );
+}
+
+#[tokio::test]
+async fn run_loop_requeries_immediately_after_success() {
+    let dir = TestDir::new("run-fast-next");
+    let helper = helper_exe(&dir);
+    let answers_path = write_dump_source(&dir);
+    let dump_path = dir.path().join("dump.txt");
+    let run1 = test_run_id("run-fast-1");
+    let run2 = test_run_id("run-fast-2");
+    let token1 = "claim-fast-1";
+    let token2 = "claim-fast-2";
+    let profile_id = test_profile(9160);
+    let set = question_set();
+    let claim1 = make_claim(run1, token1, &set, 1_000, 1_600);
+    let claim2 = make_claim(run2, token2, &set, 1_000, 1_600);
+    let state = make_state(
+        pending_with(run1, &set, true),
+        Some(claim1),
+        empty_manifest(),
+    );
+    state
+        .lock()
+        .unwrap()
+        .queued_claims
+        .push((pending_with(run2, &set, true), claim2));
+
+    let mut options = AgentOptions::new(
+        AgentDriver::Command,
+        format!("test-{profile_id}"),
+        profile_id,
+    );
+    options.poll_interval = Duration::from_secs(5);
+    options.command_argv = solve_driver_argv(&helper, &answers_path, &dump_path, None);
+
+    let sink: Arc<Mutex<Vec<AgentPass>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_task = Arc::clone(&sink);
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let port = CommandPortAgent::new(FakePort::new(Arc::clone(&state)));
+    let runner_task = tokio::spawn(async move {
+        let mut runner = AgentRunner::new(options, port);
+        runner
+            .run(
+                async {
+                    let _ = cancel_rx.await;
+                },
+                move |pass| sink_task.lock().unwrap().push(pass),
+            )
+            .await
+    });
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(3);
+    loop {
+        if sink.lock().unwrap().len() >= 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "连续两单不得等待 poll_interval");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "连续处理两单耗时 {:?}，不应卡在 5s 轮询间隔",
+        started.elapsed()
+    );
+    let passes = std::mem::take(&mut *sink.lock().unwrap());
+    cancel_tx.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), runner_task)
+        .await
+        .expect("cancel 后应及时退出")
+        .unwrap();
+    result.unwrap();
+    assert_eq!(passes.len(), 2);
+    assert!(passes
+        .iter()
+        .all(|pass| pass.outcome == AgentOutcome::Submitted));
+    assert_eq!(passes[1].run_id, run2);
+    assert_cleaned(profile_id, run1);
+    assert_cleaned(profile_id, run2);
+}
+
+#[tokio::test]
+async fn empty_queue_sleeps_and_cancel_exits_promptly() {
+    let dir = TestDir::new("run-empty-sleep");
+    let helper = helper_exe(&dir);
+    let answers_path = write_dump_source(&dir);
+    let dump_path = dir.path().join("dump.txt");
+    let profile_id = test_profile(9161);
+    let state = make_state(empty_pending(), None, empty_manifest());
+    let mut options = AgentOptions::new(
+        AgentDriver::Command,
+        format!("test-{profile_id}"),
+        profile_id,
+    );
+    options.poll_interval = Duration::from_secs(10);
+    options.command_argv = solve_driver_argv(&helper, &answers_path, &dump_path, None);
+
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let port = CommandPortAgent::new(FakePort::new(Arc::clone(&state)));
+    let runner_task = tokio::spawn(async move {
+        let mut runner = AgentRunner::new(options, port);
+        runner
+            .run(
+                async {
+                    let _ = cancel_rx.await;
+                },
+                |_| {},
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    {
+        let st = state.lock().unwrap();
+        let pending_calls = st
+            .calls
+            .iter()
+            .filter(|(name, _)| name == "study.pending")
+            .count();
+        assert_eq!(pending_calls, 1, "空队列应按 poll_interval 休眠而非忙轮询");
+    }
+    cancel_tx.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), runner_task)
+        .await
+        .expect("空队列休眠中收到 cancel 应立即退出")
+        .unwrap();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn transient_failure_uses_short_backoff_not_poll_interval() {
+    let dir = TestDir::new("run-backoff");
+    let helper = helper_exe(&dir);
+    let answers_path = write_dump_source(&dir);
+    let dump_path = dir.path().join("dump.txt");
+    let profile_id = test_profile(9162);
+    let state = make_state(empty_pending(), None, empty_manifest());
+    state.lock().unwrap().pending_errors = vec![
+        PortError::new("Unavailable", "temporary-1").retryable(true),
+        PortError::new("Unavailable", "temporary-2").retryable(true),
+    ];
+    let mut options = AgentOptions::new(
+        AgentDriver::Command,
+        format!("test-{profile_id}"),
+        profile_id,
+    );
+    options.poll_interval = Duration::from_secs(10);
+    options.command_argv = solve_driver_argv(&helper, &answers_path, &dump_path, None);
+
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let port = CommandPortAgent::new(FakePort::new(Arc::clone(&state)));
+    let runner_task = tokio::spawn(async move {
+        let mut runner = AgentRunner::new(options, port);
+        runner
+            .run(
+                async {
+                    let _ = cancel_rx.await;
+                },
+                |_| {},
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    {
+        let st = state.lock().unwrap();
+        let pending_calls = st
+            .calls
+            .iter()
+            .filter(|(name, _)| name == "study.pending")
+            .count();
+        assert!(
+            pending_calls >= 3,
+            "两次瞬时失败后应按短退避重试，实际只调用 {pending_calls} 次"
+        );
+    }
+    cancel_tx.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), runner_task)
+        .await
+        .expect("应能及时退出")
+        .unwrap();
+    result.unwrap();
+}
+
+async fn read_http_request(socket: &mut tokio::net::TcpStream) {
+    use tokio::io::AsyncReadExt as _;
+    let mut request = Vec::new();
+    let mut header_end: Option<usize> = None;
+    let mut content_length = 0usize;
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = socket.read(&mut buf).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        request.extend_from_slice(&buf[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = find_bytes(&request, b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                let head = String::from_utf8_lossy(&request[..pos]).to_ascii_lowercase();
+                for line in head.lines() {
+                    if let Some(rest) = line.strip_prefix("content-length:") {
+                        content_length = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+        }
+        if let Some(start) = header_end {
+            if request.len() >= start + content_length {
+                break;
+            }
+        }
+        if request.len() > 4 * 1024 * 1024 {
+            break;
+        }
+    }
+}
+
+async fn serve_http_concurrent(
+    delay: Duration,
+    bodies: Vec<Vec<u8>>,
+) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    use tokio::io::AsyncWriteExt as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let active_server = Arc::clone(&active);
+    let max_server = Arc::clone(&max_active);
+    let handle = tokio::spawn(async move {
+        let mut tasks = Vec::new();
+        for body in &bodies {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let active = Arc::clone(&active_server);
+            let max_active = Arc::clone(&max_server);
+            let response = http_text_response("200 OK", body);
+            tasks.push(tokio::spawn(async move {
+                read_http_request(&mut socket).await;
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(current, Ordering::SeqCst);
+                tokio::time::sleep(delay).await;
+                let _ = socket.write_all(&response).await;
+                let _ = socket.shutdown().await;
+                active.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+    });
+    (
+        format!("http://{addr}/v1/audio/transcriptions"),
+        max_active,
+        handle,
+    )
+}
+
+async fn serve_http_barrier(
+    bodies: Vec<Vec<u8>>,
+) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    use tokio::io::AsyncWriteExt as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(tokio::sync::Barrier::new(bodies.len()));
+    let active_server = Arc::clone(&active);
+    let max_server = Arc::clone(&max_active);
+    let handle = tokio::spawn(async move {
+        let mut tasks = Vec::new();
+        for body in &bodies {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let active = Arc::clone(&active_server);
+            let max_active = Arc::clone(&max_server);
+            let barrier = Arc::clone(&barrier);
+            let response = http_text_response("200 OK", body);
+            tasks.push(tokio::spawn(async move {
+                read_http_request(&mut socket).await;
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(current, Ordering::SeqCst);
+                barrier.wait().await;
+                let _ = socket.write_all(&response).await;
+                let _ = socket.shutdown().await;
+                active.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+    });
+    (
+        format!("http://{addr}/v1/audio/transcriptions"),
+        max_active,
+        handle,
+    )
+}
+
+async fn serve_http_error_and_hang() -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::AsyncWriteExt as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        for index in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                read_http_request(&mut socket).await;
+                if index == 0 {
+                    let response =
+                        http_text_response("500 Internal Server Error", b"SECRET-ASR-BODY");
+                    let _ = socket.write_all(&response).await;
+                } else {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    let response = http_text_response("200 OK", b"late");
+                    let _ = socket.write_all(&response).await;
+                }
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (format!("http://{addr}/v1/audio/transcriptions"), handle)
+}
+
+#[tokio::test]
+async fn http_transcription_runs_bounded_concurrently_and_keeps_distinct_transcripts() {
+    let dir = TestDir::new("audio-http-concurrent");
+    let helper = helper_exe(&dir);
+    let run_id = test_run_id("run-audio-http-concurrent");
+    let token = "claim-token-audio-http-concurrent";
+    let profile_id = test_profile(9580);
+    let answers_path = write_dump_source(&dir);
+    let dump_path = dir.path().join("driver-dump.txt");
+    let prompt_copy = dir.path().join("prompt-copy.md");
+    let key_file = dir.path().join("asr.key");
+    fs::write(&key_file, "asr-concurrent-secret\n").unwrap();
+    let audio_a = b"ID3-HTTP-AUDIO-A";
+    let audio_b = b"ID3-HTTP-AUDIO-B";
+    let sha_a = sha256_hex(audio_a);
+    let sha_b = sha256_hex(audio_b);
+    let (url, max_active, handle) =
+        serve_http_barrier(vec![b"TRANSCRIPT-A".to_vec(), b"TRANSCRIPT-B".to_vec()]).await;
+    let set = audio_question_set();
+    let claim = make_claim(run_id, token, &set, 1_000, 1_600);
+    let manifest = manifest_of(vec![
+        local_audio_asset(profile_id, "a1", Some("q-choice"), audio_a, "a.mp3"),
+        local_audio_asset(profile_id, "a2", Some("q-choice"), audio_b, "b.mp3"),
+    ]);
+    let state = make_state(pending_with(run_id, &set, true), Some(claim), manifest);
+    let mut options = command_options(
+        profile_id,
+        solve_driver_argv(&helper, &answers_path, &dump_path, Some(&prompt_copy)),
+    );
+    options.transcribe = http_transcribe_config(&url, Some(&key_file), 5_000, 1024);
+
+    let started = Instant::now();
+    let pass = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_once(Arc::clone(&state), options),
+    )
+    .await
+    .expect("两条音频应并发到达屏障，串行会导致等待超时")
+    .unwrap()
+    .expect("claimed one task");
+    let elapsed = started.elapsed();
+    assert_eq!(pass.outcome, AgentOutcome::Submitted, "pass: {pass:?}");
+    assert!(
+        max_active.load(Ordering::SeqCst) >= 2,
+        "两条音频应并发转写，最大并发 {}",
+        max_active.load(Ordering::SeqCst)
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "屏障放行后两条并发转写应快速完成，实际 {elapsed:?}"
+    );
+    let prompt = fs::read_to_string(&prompt_copy).unwrap();
+    assert!(prompt.contains(&format!("transcripts/{sha_a}.txt")));
+    assert!(prompt.contains(&format!("transcripts/{sha_b}.txt")));
+    assert_cleaned(profile_id, run_id);
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
+#[tokio::test]
+async fn http_transcription_sibling_error_aborts_batch_and_cleans_workspace() {
+    let dir = TestDir::new("audio-http-abort");
+    let helper = helper_exe(&dir);
+    let run_id = test_run_id("run-audio-http-abort");
+    let token = "claim-token-audio-http-abort";
+    let profile_id = test_profile(9581);
+    let answers_path = write_dump_source(&dir);
+    let dump_path = dir.path().join("driver-dump.txt");
+    let key_file = dir.path().join("asr.key");
+    fs::write(&key_file, "asr-abort-secret\n").unwrap();
+    let (url, handle) = serve_http_error_and_hang().await;
+    let set = audio_question_set();
+    let claim = make_claim(run_id, token, &set, 1_000, 1_600);
+    let manifest = manifest_of(vec![
+        local_audio_asset(
+            profile_id,
+            "a1",
+            Some("q-choice"),
+            b"ID3-HTTP-ABORT-A",
+            "a.mp3",
+        ),
+        local_audio_asset(
+            profile_id,
+            "a2",
+            Some("q-choice"),
+            b"ID3-HTTP-ABORT-B",
+            "b.mp3",
+        ),
+    ]);
+    let state = make_state(pending_with(run_id, &set, true), Some(claim), manifest);
+    let mut options = command_options(
+        profile_id,
+        solve_driver_argv(&helper, &answers_path, &dump_path, None),
+    );
+    options.transcribe = http_transcribe_config(&url, Some(&key_file), 5_000, 1024);
+
+    let started = Instant::now();
+    let pass = run_once(Arc::clone(&state), options)
+        .await
+        .unwrap()
+        .expect("claimed one task");
+    assert_eq!(pass.outcome, AgentOutcome::Failed);
+    assert_eq!(pass.error_code.as_deref(), Some("TranscriptionFailed"));
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "同批错误应立即中止挂起的兄弟请求，实际 {:?}",
+        started.elapsed()
+    );
+    assert!(!dump_path.exists(), "转写失败不得调用 driver");
+    let line = pass.to_ndjson_line();
+    assert!(!line.contains("SECRET-ASR-BODY"));
+    {
+        let st = state.lock().unwrap();
+        assert!(st.submitted.is_none());
+        assert_eq!(st.released, vec![(run_id.to_string(), token.to_string())]);
+    }
+    assert_cleaned(profile_id, run_id);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn duplicate_audio_sha_is_transcribed_once_and_reused() {
+    let dir = TestDir::new("audio-dup-sha");
+    let helper = helper_exe(&dir);
+    let run_id = test_run_id("run-audio-dup-sha");
+    let token = "claim-token-audio-dup-sha";
+    let profile_id = test_profile(9582);
+    let answers_path = write_dump_source(&dir);
+    let dump_path = dir.path().join("driver-dump.txt");
+    let prompt_copy = dir.path().join("prompt-copy.md");
+    let transcribe_dump = dir.path().join("transcribe-dup-dump.txt");
+    let audio_bytes = b"ID3-DUP-SAME-AUDIO";
+    let sha = sha256_hex(audio_bytes);
+    let set = audio_question_set();
+    let claim = make_claim(run_id, token, &set, 1_000, 1_600);
+    let manifest = manifest_of(vec![
+        local_audio_asset(profile_id, "a1", Some("q-choice"), audio_bytes, "a.mp3"),
+        local_audio_asset(profile_id, "a2", Some("q-choice"), audio_bytes, "b.mp3"),
+    ]);
+    let state = make_state(pending_with(run_id, &set, true), Some(claim), manifest);
+    let mut options = command_options(
+        profile_id,
+        solve_driver_argv(&helper, &answers_path, &dump_path, Some(&prompt_copy)),
+    );
+    options.transcribe = command_transcribe_config(&helper, &transcribe_dump);
+
+    let pass = run_once(Arc::clone(&state), options)
+        .await
+        .unwrap()
+        .expect("claimed one task");
+    assert_eq!(pass.outcome, AgentOutcome::Submitted, "pass: {pass:?}");
+    let captured = fs::read_to_string(&transcribe_dump).unwrap();
+    let audio_lines: Vec<&str> = captured
+        .lines()
+        .filter(|line| line.starts_with("AUDIO "))
+        .collect();
+    assert_eq!(audio_lines.len(), 1, "同 sha 音频只应转写一次：{captured}");
+    let dump = fs::read_to_string(&dump_path).unwrap();
+    let needle = format!("\"transcript\": \"transcripts/{sha}.txt\"");
+    assert_eq!(
+        dump.matches(&needle).count(),
+        2,
+        "两个资产应复用同一 transcript：{dump}"
+    );
+    assert_cleaned(profile_id, run_id);
+}
+
+#[tokio::test]
+async fn failed_claim_backs_off_without_hot_loop_and_cancel_exits() {
+    let dir = TestDir::new("failed-claim-backoff");
+    let helper = helper_exe(&dir);
+    let answers_path = write_dump_source(&dir);
+    let dump_path = dir.path().join("dump.txt");
+    let run_id = test_run_id("run-failed-backoff");
+    let token = "claim-failed-backoff";
+    let profile_id = test_profile(9163);
+    let set = question_set();
+    let claim = make_claim(run_id, token, &set, 1_000, 1_600);
+    let mut bad_asset = audio_asset(
+        "bad",
+        Some("q-choice"),
+        b"bad",
+        "audio/mpeg",
+        "bad.mp3",
+        None,
+    );
+    bad_asset.status = AssetStatus::Failed;
+    let state = make_state(
+        pending_with(run_id, &set, true),
+        Some(claim),
+        manifest_of(vec![bad_asset]),
+    );
+    {
+        let mut st = state.lock().unwrap();
+        for _ in 0..50 {
+            let next_claim = make_claim(run_id, token, &set, 1_000, 1_600);
+            st.queued_claims
+                .push((pending_with(run_id, &set, true), next_claim));
+        }
+    }
+    let mut options = AgentOptions::new(
+        AgentDriver::Command,
+        format!("test-{profile_id}"),
+        profile_id,
+    );
+    options.poll_interval = Duration::from_secs(5);
+    options.command_argv = solve_driver_argv(&helper, &answers_path, &dump_path, None);
+
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let port = CommandPortAgent::new(FakePort::new(Arc::clone(&state)));
+    let runner_task = tokio::spawn(async move {
+        let mut runner = AgentRunner::new(options, port);
+        runner
+            .run(
+                async {
+                    let _ = cancel_rx.await;
+                },
+                |_| {},
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    {
+        let st = state.lock().unwrap();
+        let claims = st.claim_requests.len();
+        assert!(
+            (2..=5).contains(&claims),
+            "失败 claim 必须退避，900ms 内 claim 次数应约 2–3 次，实际 {claims}"
+        );
+        assert_eq!(st.released.len(), claims, "每次失败都应释放认领");
+    }
+    cancel_tx.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), runner_task)
+        .await
+        .expect("失败退避期间收到 cancel 应立即退出")
+        .unwrap();
+    result.unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn driver_failure_invalidates_probe_cache_and_revalidates() {
+    let _env_lock = ENV_LOCK.lock().unwrap();
+    let dir = TestDir::new("driver-reprobe");
+    let helper = helper_exe(&dir);
+    let counter = dir.path().join("probe-count.txt");
+    std::env::set_var("AGENT_TEST_PROBE_COUNT", &counter);
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            std::env::remove_var("AGENT_TEST_PROBE_COUNT");
+        }
+    }
+    let _guard = Guard;
+
+    let run1 = test_run_id("run-reprobe-1");
+    let run2 = test_run_id("run-reprobe-2");
+    let token1 = "claim-reprobe-1";
+    let token2 = "claim-reprobe-2";
+    let profile_id = test_profile(9164);
+    let set = question_set();
+    let claim1 = make_claim(run1, token1, &set, 1_000, 1_600);
+    let claim2 = make_claim(run2, token2, &set, 1_000, 1_600);
+    let state = make_state(
+        pending_with(run1, &set, true),
+        Some(claim1),
+        empty_manifest(),
+    );
+    state
+        .lock()
+        .unwrap()
+        .queued_claims
+        .push((pending_with(run2, &set, true), claim2));
+
+    let mut options = AgentOptions::new(AgentDriver::Pi, format!("test-{profile_id}"), profile_id);
+    options.poll_interval = Duration::from_millis(100);
+    options.driver_path = Some(helper);
+    options.pass_env = vec!["AGENT_TEST_PROBE_COUNT".to_string()];
+
+    let sink: Arc<Mutex<Vec<AgentPass>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_task = Arc::clone(&sink);
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let port = CommandPortAgent::new(FakePort::new(Arc::clone(&state)));
+    let runner_task = tokio::spawn(async move {
+        let mut runner = AgentRunner::new(options, port);
+        runner
+            .run(
+                async {
+                    let _ = cancel_rx.await;
+                },
+                move |pass| sink_task.lock().unwrap().push(pass),
+            )
+            .await
+    });
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if sink.lock().unwrap().len() >= 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "两次驱动失败应在数秒内处理完");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let passes = std::mem::take(&mut *sink.lock().unwrap());
+    cancel_tx.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), runner_task)
+        .await
+        .expect("应能及时退出")
+        .unwrap();
+    result.unwrap();
+    assert_eq!(passes.len(), 2);
+    assert!(passes
+        .iter()
+        .all(|pass| pass.outcome == AgentOutcome::Failed
+            && pass.error_code.as_deref() == Some("DriverFailed")));
+    let probes = fs::read_to_string(&counter).unwrap().lines().count();
+    assert!(
+        probes >= 2,
+        "驱动运行失败后应清缓存并重探测，探测次数实际 {probes}"
+    );
+}
+
+#[tokio::test]
+async fn http_transcription_second_wave_is_truncated_by_remaining_lease_deadline() {
+    let dir = TestDir::new("audio-second-wave-deadline");
+    let helper = helper_exe(&dir);
+    let run_id = test_run_id("run-audio-second-wave");
+    let token = "claim-token-audio-second-wave";
+    let profile_id = test_profile(9583);
+    let answers_path = write_dump_source(&dir);
+    let dump_path = dir.path().join("driver-dump.txt");
+    let key_file = dir.path().join("asr.key");
+    fs::write(&key_file, "asr-second-wave-secret\n").unwrap();
+    let (url, _max_active, handle) = serve_http_concurrent(
+        Duration::from_millis(800),
+        vec![
+            b"T1".to_vec(),
+            b"T2".to_vec(),
+            b"T3".to_vec(),
+            b"T4".to_vec(),
+            b"T5".to_vec(),
+        ],
+    )
+    .await;
+    let set = audio_question_set();
+    // server_time=1000, lease_until=1031 -> 执行窗口 31 - 30 = 1 s。
+    let claim = make_claim(run_id, token, &set, 1_000, 1_031);
+    let mut assets = Vec::new();
+    for index in 0..5u8 {
+        let bytes = vec![b'A' + index; 8 + index as usize];
+        assets.push(local_audio_asset(
+            profile_id,
+            &format!("a{index}"),
+            Some("q-choice"),
+            &bytes,
+            &format!("a{index}.mp3"),
+        ));
+    }
+    let state = make_state(
+        pending_with(run_id, &set, true),
+        Some(claim),
+        manifest_of(assets),
+    );
+    let mut options = command_options(
+        profile_id,
+        solve_driver_argv(&helper, &answers_path, &dump_path, None),
+    );
+    options.transcribe = http_transcribe_config(&url, Some(&key_file), 5_000, 1024);
+
+    let started = Instant::now();
+    let pass = run_once(Arc::clone(&state), options)
+        .await
+        .unwrap()
+        .expect("claimed one task");
+    let elapsed = started.elapsed();
+    assert_eq!(pass.outcome, AgentOutcome::Failed);
+    assert_eq!(pass.error_code.as_deref(), Some("TranscriptionFailed"));
+    assert!(
+        elapsed < Duration::from_millis(1_500),
+        "第二波应按剩余租约 deadline 截断，实际 {elapsed:?}"
+    );
+    assert!(!dump_path.exists(), "转写失败不得调用 driver");
+    {
+        let st = state.lock().unwrap();
+        assert!(st.submitted.is_none());
+        assert_eq!(st.released, vec![(run_id.to_string(), token.to_string())]);
+    }
+    assert_cleaned(profile_id, run_id);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn command_transcription_timeout_kills_grandchild_tree_and_cleans_workspace() {
+    let dir = TestDir::new("audio-command-tree");
+    let helper = helper_exe(&dir);
+    let run_id = test_run_id("run-audio-command-tree");
+    let token = "claim-token-audio-command-tree";
+    let profile_id = test_profile(9584);
+    let answers_path = write_dump_source(&dir);
+    let dump_path = dir.path().join("driver-dump.txt");
+    let started_marker = dir.path().join("transcribe-started.txt");
+    let alive_marker = dir.path().join("grandchild-alive.txt");
+    let audio_bytes = b"ID3-TREE-AUDIO";
+    let set = audio_question_set();
+    let claim = make_claim(run_id, token, &set, 1_000, 1_600);
+    let manifest = manifest_of(vec![local_audio_asset(
+        profile_id,
+        "a1",
+        Some("q-choice"),
+        audio_bytes,
+        "a.mp3",
+    )]);
+    let state = make_state(pending_with(run_id, &set, true), Some(claim), manifest);
+    let mut options = command_options(
+        profile_id,
+        solve_driver_argv(&helper, &answers_path, &dump_path, None),
+    );
+    options.transcribe = TranscribeConfig {
+        provider: TranscribeProvider::Command,
+        url: String::new(),
+        model: String::new(),
+        language: None,
+        timeout_ms: 500,
+        max_output_bytes: 1024,
+        api_key_env: None,
+        api_key_file: None,
+        argv: vec![
+            helper.to_string_lossy().to_string(),
+            "transcribe-tree".to_string(),
+            "{workspace}".to_string(),
+            "{audio}".to_string(),
+            started_marker.to_string_lossy().to_string(),
+            alive_marker.to_string_lossy().to_string(),
+        ],
+    };
+
+    let pass = run_once(Arc::clone(&state), options)
+        .await
+        .unwrap()
+        .expect("claimed one task");
+    assert_eq!(pass.outcome, AgentOutcome::Failed);
+    assert_eq!(pass.error_code.as_deref(), Some("TranscriptionFailed"));
+    assert!(started_marker.exists(), "转写命令应已启动");
+    assert!(!dump_path.exists(), "转写失败不得调用 driver");
+    {
+        let st = state.lock().unwrap();
+        assert!(st.submitted.is_none());
+        assert_eq!(st.released, vec![(run_id.to_string(), token.to_string())]);
+    }
+    assert_cleaned(profile_id, run_id);
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert!(
+        !alive_marker.exists(),
+        "转写命令超时必须终止孙进程，不允许其继续写标记"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn cancel_during_driver_probe_kills_grandchild_tree() {
+    let _env_lock = ENV_LOCK.lock().unwrap();
+    let dir = TestDir::new("probe-tree");
+    let helper = helper_exe(&dir);
+    let started = dir.path().join("probe-started.txt");
+    let marker = dir.path().join("probe-grandchild-alive.txt");
+    std::env::set_var("AGENT_TEST_PROBE_TREE_MARKER", &marker);
+    std::env::set_var("AGENT_TEST_PROBE_TREE_STARTED", &started);
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            std::env::remove_var("AGENT_TEST_PROBE_TREE_MARKER");
+            std::env::remove_var("AGENT_TEST_PROBE_TREE_STARTED");
+        }
+    }
+    let _guard = Guard;
+    let profile_id = test_profile(9165);
+    let mut options = AgentOptions::new(AgentDriver::Pi, format!("test-{profile_id}"), profile_id);
+    options.once = false;
+    options.driver_path = Some(helper);
+    options.pass_env = vec![
+        "AGENT_TEST_PROBE_TREE_MARKER".to_string(),
+        "AGENT_TEST_PROBE_TREE_STARTED".to_string(),
+    ];
+    let state = make_state(empty_pending(), None, empty_manifest());
+    let port = CommandPortAgent::new(FakePort::new(Arc::clone(&state)));
+    let mut runner = AgentRunner::new(options, port);
+    let cancel = async {
+        loop {
+            if started.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), runner.run(cancel, |_| {}))
+        .await
+        .expect("取消探测应尽快退出")
+        .unwrap();
+    assert!(started.exists(), "探测进程应已启动");
+    assert!(state.lock().unwrap().calls.is_empty(), "探测取消前不得认领");
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert!(
+        !marker.exists(),
+        "探测取消必须终止子进程树，孙进程不得继续运行"
+    );
 }

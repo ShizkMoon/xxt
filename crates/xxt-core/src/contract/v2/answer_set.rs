@@ -16,8 +16,8 @@ use sha2::{Digest as _, Sha256};
 
 use super::question_set::{
     composite_children_supported, is_enabled_raw_answer_type, response_kind_for_raw_answer_type,
-    unsupported_summary, BlankSlot, Question, QuestionOption, QuestionResponse, QuestionSet,
-    TextMode, UnsupportedSummary,
+    response_matches_raw_answer_type, unsupported_summary, BlankSlot, Question, QuestionOption,
+    QuestionResponse, QuestionSet, UnsupportedSummary,
 };
 use super::{AnswerSetVersion, ErrorCode};
 
@@ -769,8 +769,8 @@ pub fn validate_answers(
 
 fn validate_one(question: &Question, answer: &Answer) -> Result<ValidatedAnswer, AnswerError> {
     let qid = question.qid.as_str();
-    if let Some(expected) = response_kind_for_raw_answer_type(question.raw_answer_type) {
-        if question.response.kind() != expected {
+    if response_kind_for_raw_answer_type(question.raw_answer_type).is_some() {
+        if !response_matches_raw_answer_type(question.raw_answer_type, &question.response) {
             return Err(AnswerError::InvalidQuestion {
                 qid: qid.to_owned(),
                 reason: "response does not match raw_answer_type",
@@ -811,12 +811,7 @@ fn validate_one(question: &Question, answer: &Answer) -> Result<ValidatedAnswer,
                 value: payload.value,
             })
         }
-        (
-            QuestionResponse::Text {
-                mode: TextMode::Short,
-            },
-            AnswerResponse::Text(payload),
-        ) => {
+        (QuestionResponse::Text { .. }, AnswerResponse::Text(payload)) => {
             validate_plain_text(&payload.text).map_err(|err| AnswerError::InvalidAnswer {
                 qid: qid.to_owned(),
                 field: "text.text",
@@ -1120,9 +1115,7 @@ fn question_item_schema(question: &Question) -> Value {
             ("fill_blank", payload)
         }
         QuestionResponse::Judge {} => ("judge", payload_schema::<JudgeAnswer>()),
-        QuestionResponse::Text {
-            mode: TextMode::Short,
-        } => {
+        QuestionResponse::Text { .. } => {
             let mut payload = payload_schema::<TextAnswer>();
             override_property(&mut payload, "text", plain_text_schema());
             ("text", payload)
@@ -1211,8 +1204,7 @@ pub fn answer_schema(question_set: &QuestionSet) -> Value {
         ));
     }
     for question in &question_set.questions {
-        let expected = response_kind_for_raw_answer_type(question.raw_answer_type);
-        if expected != Some(question.response.kind()) {
+        if !response_matches_raw_answer_type(question.raw_answer_type, &question.response) {
             return blocked_answer_schema(
                 "question set contains an inconsistent question; no answers are accepted",
             );

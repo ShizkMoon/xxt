@@ -14,14 +14,15 @@ use sha2::{Digest, Sha256};
 
 use super::QuestionSetVersion;
 
-/// 缺少页面隐藏 `answertype` 时调用方使用的哨兵值；保留为未知码处理。
+/// 页面隐藏 `answertype` 键存在但值为空时调用方使用的哨兵值；保留为未知码处理。
+/// 键完全缺失时：有 `reading_answer` 子题结构推断为 19，否则按 ParseDrift 失败关闭。
 pub const RAW_ANSWER_TYPE_MISSING: i64 = -1;
 
-/// 启用的原码集合：0 单选、1 多选、2 填空、3 判断、4 简答、19 组合（听力）。
+/// 启用的原码集合：0 单选、1 多选、2 填空、3 判断、4 简答、6 论述、19 组合（听力）。
 ///
 /// 19 仅在父题结构满足 [`composite_children_supported`] 时可用；启用判据在
 /// [`Question::is_unsupported`] 里按整道题判断。
-pub const ENABLED_RAW_ANSWER_TYPES: [i64; 6] = [0, 1, 2, 3, 4, 19];
+pub const ENABLED_RAW_ANSWER_TYPES: [i64; 7] = [0, 1, 2, 3, 4, 6, 19];
 
 /// 规范正文格式；v1 只认 `plain_text_asset_refs_v1`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -76,7 +77,7 @@ impl Question {
         if !is_enabled_raw_answer_type(self.raw_answer_type) {
             return true;
         }
-        response_kind_for_raw_answer_type(self.raw_answer_type) != Some(self.response.kind())
+        !response_matches_raw_answer_type(self.raw_answer_type, &self.response)
     }
 }
 
@@ -118,8 +119,9 @@ pub struct BlankSlot {
     pub index: u32,
 }
 
-/// 可作答形态。v1 只启用 `choice` / `multi_choice` / `fill_blank` / `judge` / `text(short)`；
-/// 其它原码一律 `unsupported`，保留原码、题型名与候选形态，不降级成文本。
+/// 可作答形态。v1 启用 `choice` / `multi_choice` / `fill_blank` / `judge` /
+/// `text`（4 为 `short`、6 为 `long`）/ `composite`（19 条件启用）；其它原码一律
+/// `unsupported`，保留原码、题型名与候选形态，不降级成文本。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum QuestionResponse {
@@ -160,11 +162,12 @@ impl QuestionResponse {
     }
 }
 
-/// 简答题模式；v1 只有 `short`。
+/// 文本作答模式：4 简答为 `short`，6 论述为 `long`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TextMode {
     Short,
+    Long,
 }
 
 /// 未启用题型的候选形态，只作提示，不代表 v1 支持。
@@ -225,11 +228,31 @@ pub struct UnsupportedSummary {
 /// `question.unsupported` 事件的 qids 上限（设计 §5.8）。
 pub const MAX_UNSUPPORTED_QIDS: usize = 20;
 
-/// 原码启用判据：认 `{0,1,2,3,4}` 与条件启用的 `19`；其余已知 / 未知码都不启用。
+/// 原码启用判据：认 `{0,1,2,3,4,6}` 与条件启用的 `19`；其余已知 / 未知码都不启用。
 ///
 /// 19 的结构条件见 [`Question::is_unsupported`] 与 [`composite_children_supported`]。
 pub const fn is_enabled_raw_answer_type(raw_answer_type: i64) -> bool {
-    matches!(raw_answer_type, 0..=4 | 19)
+    matches!(raw_answer_type, 0..=4 | 6 | 19)
+}
+
+/// 响应形态是否与 raw 原码配对：4 必须 `text(short)`，6 必须 `text(long)`，
+/// 其余启用码按 [`response_kind_for_raw_answer_type`] 比对。
+pub fn response_matches_raw_answer_type(raw_answer_type: i64, response: &QuestionResponse) -> bool {
+    match raw_answer_type {
+        4 => matches!(
+            response,
+            QuestionResponse::Text {
+                mode: TextMode::Short
+            }
+        ),
+        6 => matches!(
+            response,
+            QuestionResponse::Text {
+                mode: TextMode::Long
+            }
+        ),
+        _ => response_kind_for_raw_answer_type(raw_answer_type) == Some(response.kind()),
+    }
 }
 
 /// 启用原码对应的 response kind；未启用返回 `None`。
@@ -239,7 +262,7 @@ pub const fn response_kind_for_raw_answer_type(raw_answer_type: i64) -> Option<&
         1 => Some("multi_choice"),
         2 => Some("fill_blank"),
         3 => Some("judge"),
-        4 => Some("text"),
+        4 | 6 => Some("text"),
         19 => Some("composite"),
         _ => None,
     }
@@ -248,7 +271,6 @@ pub const fn response_kind_for_raw_answer_type(raw_answer_type: i64) -> Option<&
 /// 未启用原码的候选形态；表外或缺少候选信息的码返回 `None`。
 pub const fn candidate_for_raw_answer_type(raw_answer_type: i64) -> Option<UnsupportedCandidate> {
     match raw_answer_type {
-        6 => Some(UnsupportedCandidate::TextLong),
         10 => Some(UnsupportedCandidate::FillBlank),
         11 | 20 | 24 => Some(UnsupportedCandidate::NativeJson),
         13 => Some(UnsupportedCandidate::Sorting),
@@ -288,6 +310,9 @@ pub fn normalize_response(
         3 => QuestionResponse::Judge {},
         4 => QuestionResponse::Text {
             mode: TextMode::Short,
+        },
+        6 => QuestionResponse::Text {
+            mode: TextMode::Long,
         },
         19 => QuestionResponse::Composite {},
         raw => QuestionResponse::Unsupported {

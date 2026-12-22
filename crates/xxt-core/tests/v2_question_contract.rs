@@ -118,11 +118,11 @@ fn schema_validator(schema: &Value) -> jsonschema::Validator {
 
 #[test]
 fn raw_answer_type_normalization_locks_v1_whitelist() {
-    assert_eq!(ENABLED_RAW_ANSWER_TYPES, [0, 1, 2, 3, 4, 19]);
+    assert_eq!(ENABLED_RAW_ANSWER_TYPES, [0, 1, 2, 3, 4, 6, 19]);
     for raw in -5_i64..=40 {
         assert_eq!(
             is_enabled_raw_answer_type(raw),
-            matches!(raw, 0..=4 | 19),
+            matches!(raw, 0..=4 | 6 | 19),
             "raw={raw}"
         );
     }
@@ -134,6 +134,7 @@ fn raw_answer_type_normalization_locks_v1_whitelist() {
         (2, "fill_blank"),
         (3, "judge"),
         (4, "text"),
+        (6, "text"),
         (19, "composite"),
     ];
     for (raw, expected_kind) in enabled {
@@ -143,15 +144,19 @@ fn raw_answer_type_normalization_locks_v1_whitelist() {
         let value = serde_json::to_value(&response).unwrap();
         assert_eq!(value["kind"], expected_kind);
     }
-    let text = normalize_response(4, "简答题", &[], &[]);
+    let short = normalize_response(4, "简答题", &[], &[]);
     assert_eq!(
-        serde_json::to_value(text).unwrap()["mode"],
+        serde_json::to_value(short).unwrap()["mode"],
         Value::String("short".to_owned())
+    );
+    let long = normalize_response(6, "论述题", &[], &[]);
+    assert_eq!(
+        serde_json::to_value(long).unwrap()["mode"],
+        Value::String("long".to_owned())
     );
 
     let expected_candidates: &[(i64, Option<UnsupportedCandidate>)] = &[
         (5, None),
-        (6, Some(UnsupportedCandidate::TextLong)),
         (7, None),
         (8, None),
         (9, None),
@@ -193,6 +198,38 @@ fn raw_answer_type_normalization_locks_v1_whitelist() {
             serde_json::to_value(normalize_response(raw, "合成题型名", &opts, &[1])).unwrap();
         assert_eq!(value["kind"], "unsupported");
         assert_eq!(value["raw_answer_type"], raw);
+    }
+}
+
+#[test]
+fn text_mode_must_pair_with_raw_answer_type() {
+    let short_question = make_question("q-4", 1, 4, "简答题", &[], &[]);
+    let long_question = make_question("q-6", 2, 6, "论述题", &[], &[]);
+    assert!(!short_question.is_unsupported(), "raw 4 必须配 short");
+    assert!(!long_question.is_unsupported(), "raw 6 必须配 long");
+
+    let valid_set = qset(vec![short_question.clone(), long_question.clone()]);
+    assert!(unsupported_summary(&valid_set).is_none());
+    let valid_answers = vec![text_answer("q-4", "简答"), text_answer("q-6", "论述")];
+    validate_value(&valid_set, &answer_value(valid_answers)).expect("合法配对应通过");
+    assert!(
+        answer_schema(&valid_set).get("not").is_none(),
+        "合法配对不应生成阻断 schema"
+    );
+    assert!(!question_set_digest(&valid_set).is_empty());
+
+    for (mut question, mode) in [
+        (short_question, TextMode::Long),
+        (long_question, TextMode::Short),
+    ] {
+        question.response = QuestionResponse::Text { mode };
+        assert!(question.is_unsupported(), "raw/mode 错配必须判 unsupported");
+        let set = qset(vec![question]);
+        assert!(unsupported_summary(&set).is_some());
+        let err = validate_value(&set, &answer_value(vec![text_answer("q-4", "内容")]))
+            .expect_err("错配题集必须被拒");
+        assert_eq!(err.code(), ErrorCode::Unsupported);
+        assert_eq!(answer_schema(&set)["not"], json!({}));
     }
 }
 
@@ -307,9 +344,7 @@ fn valid_leaf_answer_for(question: &Question) -> Value {
             fill_answer(&question.qid, &blanks)
         }
         QuestionResponse::Judge {} => judge_answer(&question.qid, true),
-        QuestionResponse::Text {
-            mode: TextMode::Short,
-        } => text_answer(&question.qid, "纯文本答案"),
+        QuestionResponse::Text { .. } => text_answer(&question.qid, "纯文本答案"),
         QuestionResponse::Composite {} | QuestionResponse::Unsupported { .. } => {
             panic!("not a leaf answer")
         }
@@ -548,9 +583,18 @@ fn plain_text_function_matches_validation_reasons() {
         validate_plain_text(&"a".repeat(MAX_ANSWER_TEXT_CHARS + 1)),
         Err(PlainTextError::TooLong)
     );
-    let long_mode: Result<QuestionResponse, _> =
-        serde_json::from_value(json!({ "kind": "text", "mode": "long" }));
-    assert!(long_mode.is_err(), "v1 只有 short 模式");
+    let long_mode: QuestionResponse =
+        serde_json::from_value(json!({ "kind": "text", "mode": "long" }))
+            .expect("论述题应为 long 模式");
+    assert!(matches!(
+        long_mode,
+        QuestionResponse::Text {
+            mode: TextMode::Long
+        }
+    ));
+    let unknown_mode: Result<QuestionResponse, _> =
+        serde_json::from_value(json!({ "kind": "text", "mode": "essay" }));
+    assert!(unknown_mode.is_err(), "未知文本模式应被拒绝");
 }
 
 // ---------------------------------------------------------------------------
@@ -586,14 +630,14 @@ fn qid_completeness_and_duplicates_are_explicit() {
 fn unsupported_question_blocks_validation_with_summary() {
     let supported = make_question("q-ok", 1, 4, "简答题", &[], &[]);
     let unsupported_19 = make_question("q-19", 2, 19, "组合题", &[], &[]);
-    let unsupported_6 = make_question("q-6", 3, 6, "论述题", &[], &[]);
-    let set = qset(vec![supported, unsupported_19, unsupported_6]);
+    let unsupported_10 = make_question("q-10", 3, 10, "其它题", &[], &[]);
+    let set = qset(vec![supported, unsupported_19, unsupported_10]);
 
     let summary = unsupported_summary(&set).expect("unsupported summary expected");
     assert_eq!(summary.unsupported_count, 2);
     assert_eq!(summary.raw_types.get("19"), Some(&1));
-    assert_eq!(summary.raw_types.get("6"), Some(&1));
-    assert_eq!(summary.qids, vec!["q-19".to_owned(), "q-6".to_owned()]);
+    assert_eq!(summary.raw_types.get("10"), Some(&1));
+    assert_eq!(summary.qids, vec!["q-19".to_owned(), "q-10".to_owned()]);
     assert!(!summary.truncated);
 
     // 即使答案只答了支持题，也必须被 unsupported 拦下。
@@ -608,7 +652,7 @@ fn unsupported_question_blocks_validation_with_summary() {
         UnsupportedSummary {
             unsupported_count: 2,
             raw_types: summary.raw_types.clone(),
-            qids: vec!["q-19".to_owned(), "q-6".to_owned()],
+            qids: vec!["q-19".to_owned(), "q-10".to_owned()],
             truncated: false,
         }
     );
@@ -620,7 +664,7 @@ fn unsupported_question_blocks_validation_with_summary() {
 fn unsupported_summary_truncates_qids_at_20_and_dedupes_raw_types() {
     let questions: Vec<Question> = (1..=25)
         .map(|index| {
-            let raw = if index % 2 == 0 { 6 } else { 19 };
+            let raw = if index % 2 == 0 { 10 } else { 19 };
             make_question(&format!("q-{index}"), index, raw, "合成题型", &[], &[])
         })
         .collect();
@@ -628,7 +672,7 @@ fn unsupported_summary_truncates_qids_at_20_and_dedupes_raw_types() {
     let summary = unsupported_summary(&set).unwrap();
     assert_eq!(summary.unsupported_count, 25);
     assert_eq!(summary.raw_types.get("19"), Some(&13));
-    assert_eq!(summary.raw_types.get("6"), Some(&12));
+    assert_eq!(summary.raw_types.get("10"), Some(&12));
     assert_eq!(summary.qids.len(), MAX_UNSUPPORTED_QIDS);
     assert_eq!(summary.qids[0], "q-1");
     assert_eq!(summary.qids[19], "q-20");

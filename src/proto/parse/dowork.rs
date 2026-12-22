@@ -148,16 +148,16 @@ fn question(
         .next()
         .ok_or_else(|| ProtoError::drift(endpoints::DOWORK.id, format!("题目 {qid} 没有题干")))?;
     // 属性名在 HTML 解析后统一小写，所以查 `typename`。
-    // 隐藏 answer_type 缺失时，只有题块里明确带 `div.reading_answer` 子题结构才判为 raw 19；
-    // 其余缺码题仍按原逻辑报 drift，不靠题型名猜。
+    // 隐藏 answer_type 键存在但值为空（仅空白同）一律走空码，即使带 `div.reading_answer` 子题结构；
+    // 只有键完全缺失且题块里明确带子题结构才判为 raw 19；其余缺码题报 drift，不靠题型名猜。
     let declared = answer_types
         .get(&qid)
         .map(|value| value.trim())
         .filter(|value| !value.is_empty());
     let answer_type = match declared {
         Some(value) => value.to_owned(),
-        None if has_reading_answer_children(node) => "19".to_owned(),
         None if answer_types.contains_key(&qid) => String::new(),
+        None if has_reading_answer_children(node) => "19".to_owned(),
         None => {
             return Err(ProtoError::drift(
                 endpoints::DOWORK.id,
@@ -186,6 +186,7 @@ fn question(
     let plan = plan_media(node, &rows, composite, owner, media);
 
     let (mut stem, blanks) = normalized(h3, &plan, owner, Scope::Stem, media);
+    let blanks = blanks.max(editor_blank_count(node, &qid));
     let options: Vec<OptionItem> = rows
         .iter()
         .map(|row| row_option(row, &plan, owner, media))
@@ -506,17 +507,34 @@ fn kind_label(node: ElementRef<'_>, answer_type: &str) -> String {
         .unwrap_or_default()
 }
 
+/// 填空题的空位也可能只由题干外的 `input` / `textarea`（`name="answerEditor{qid}{n}"`）承载；
+/// 取最大编号补齐空位数，题干内已计数的空位保持不变。
+fn editor_blank_count(node: ElementRef<'_>, qid: &str) -> u32 {
+    let prefix = format!("answerEditor{qid}");
+    node.select(&selector("input[name], textarea[name]"))
+        .filter(|control| !inside_child(*control, node))
+        .filter(|control| {
+            control
+                .value()
+                .attr("type")
+                .is_none_or(|kind| !kind.eq_ignore_ascii_case("hidden"))
+        })
+        .filter_map(|control| control.value().attr("name"))
+        .filter_map(|name| name.strip_prefix(prefix.as_str()))
+        .filter_map(|tail| tail.parse::<u32>().ok())
+        .filter(|index| *index > 0)
+        .max()
+        .unwrap_or(0)
+}
+
 /// 选择题一个选项都没解析到，说明模板变了。宁可报 drift，也不给调用方
-/// 一道 `response=choice` 但 `options=[]` 的题。
+/// 一道 `response=choice` 但 `options=[]` 的题。判断题不依赖页面选项。
 fn require_options(
     response: &Response,
     options: &[OptionItem],
     qid: &str,
 ) -> Result<(), ProtoError> {
-    let needs_options = matches!(
-        response,
-        Response::Choice | Response::MultiChoice | Response::Judge
-    );
+    let needs_options = matches!(response, Response::Choice | Response::MultiChoice);
     if needs_options && options.is_empty() {
         return Err(ProtoError::drift(
             endpoints::DOWORK.id,

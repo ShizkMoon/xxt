@@ -18,7 +18,7 @@ pub mod work_form;
 
 pub use asset::{AssetRef, AssetRole, AssetSource};
 pub use card::{CardAttachment, JobOutcome};
-pub use chapter::{ChapterNode, ChapterTree};
+pub use chapter::{ChapterCompletion, ChapterEntry, ChapterNode, ChapterTree};
 pub use checkin::{CheckinActivity, CheckinKind, PreSignState, SignInfoState, SignOutcome};
 pub use civil::{Date, DateTime};
 pub use course::{Course, CoursePageKeys};

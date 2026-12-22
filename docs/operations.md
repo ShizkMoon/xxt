@@ -62,7 +62,7 @@ journalctl -u xxt -n 200 --no-pager
 ```
 
 - `/healthz`：进程存活，恒返回 `{"ok":true,"status":"ok"}`。
-- `/readyz`：后台角色全部正常且 SQLite 健康探测通过时 200，否则 503。
+- `/readyz`：后台角色全部正常且轻量只读连接执行 `SELECT 1` 并核对 `PRAGMA user_version` 通过时 200，否则 503。
 - `/metrics`：回环访问或 Bearer `admin` key；关闭方式不变（`--metrics off` 或配置）。既有指标保持兼容：`xxt_uptime_seconds`、`xxt_ready`、`xxt_requests_total`、`xxt_errors_total`、`xxt_rate_limited_total`、`xxt_commands_total`、`xxt_active_connections`。反代连接来自回环，须在反代屏蔽 `/metrics` 或用 `--metrics off`。
 - `/metrics` 新增指标（Prometheus 文本格式，标签只含固定类别，不含 profile / run_id）：
   - `xxt_http_request_duration_seconds{method,route,status_class}` 直方图与 `xxt_http_requests_total{method,route,status_class}`；`route` 为 `healthz` / `readyz` / `metrics` / `manifest` / `events` / `schema` / `command` / `run` / `blob` / `other`，`status_class` 为 `1xx` 至 `5xx`。
@@ -101,7 +101,7 @@ sudo systemctl start xxt
 
 ## 4 Webhook 投递与死信
 
-事件与 outbox 行在同一个事务写入。dispatcher 每 200 ms 轮询，单次认领一条：
+事件与 outbox 行在同一个事务写入。dispatcher 事件写入提交后立即被唤醒，另有 200 ms 兜底轮询，单次认领一条：
 
 - 成功（2xx）记 `delivered`。
 - 失败按退避重试：约 1 秒起指数放大，上限 1 小时，带抖动；次数上限 `notify.max_attempts`（默认 8，范围 1–100）。
@@ -190,6 +190,7 @@ XXT_HOME=/var/lib/xxt xxt --config /etc/xxt/xxt.toml serve
 - `serve` 单实例（`serve.lock`），默认监听 `127.0.0.1:7777`；非回环监听必须显式 `--allow-insecure`，且进程不内置 TLS，由本机反代终止 TLS。生产只暴露 443 反代，不直接暴露 7777。
 - 管理命令 `serve`、`key create/list/revoke`、`notify test`、`agent run`、`mcp` 不在 manifest；HTTP `/v1/commands/{id}` 不提供这些命令。`/v1/manifest` 按 key scope 过滤。
 - 请求体上限 1 MiB，读取总超时 15 s，blob 上传 300 s，最多 64 并发连接（超出 503），每 key 默认 120 req/min；停机排空连接 2 s，整体停机等待上限 8 s。
+- `POST /v1/commands/{id}` 在读请求体前用短生命周期只读连接完成 profile 解析与校验；profile 错误立即返回，后台排空请求体；读完请求体后才打开可写连接。
 - 启动自检失败或后台角色异常退出时 `/readyz` 返回 503 并触发优雅停机；日志写 stderr，请求 body 不写日志。
 - 内嵌 Agent 仅在 `[agent] enabled = true` 时启动；`listening_auto = true` 且 `provider = "none"`、`audio_mode = "native"` 或 driver 不可用时，serve 在建监听前预检失败。
 
@@ -217,6 +218,7 @@ xxt --config /etc/xxt/xxt.toml checkin answer <course_id> <class_id> <active_id>
 - `command`：无 shell argv，必须包含 `{audio}`，可选 `{workspace}`；stdout 为转写文本。
 - `[study] listening_auto = true` 时自动认领带音频题；`provider = "none"` 时 `xxt agent run` 启动预检失败，内嵌 Agent 启用时 `xxt serve` 启动预检失败。
 - 转写文本只写当前 attempt 工作区 `transcripts/<sha256>.txt`（`0600`，随工作区清理），不进 CAS、DB、事件或 `agent-pass`；密钥不写工作区、日志或错误。
+- 多题整批转写最多 3 路并发，按音频 `sha256` 去重；整批受绝对 deadline 约束；`command` 超时 / 取消时杀整个进程树。
 
 ### 8.4 MCP stdio
 
@@ -230,6 +232,28 @@ xxt --server https://xxt.example.invalid --key-file ~/.config/xxt/api.key --prof
 - 工具来自 manifest（`xxt_<命令 id 中 . 换 _>`，共 30 个），管理命令不暴露；协议版本 2025-11-25 / 2025-06-18 / 2025-03-26 / 2024-11-05。
 - 在途 `tools/call` 上限 16，待调度顶层调用上限 256（超出返回 `-32603`「服务繁忙：待处理的 tools/call 已达上限」）；stdin EOF 后宽限 200 ms 再取消剩余任务；未知工具返回 `-32602`；命令错误以 `isError: true` + `xxt.error/v1` JSON 文本返回，不回显密码、手机号等敏感参数。
 - 不要把 `xxt mcp` 直接暴露到网络；远程访问走 HTTPS `xxt serve` + `--server`。
+
+### 8.5 视频快进与恢复
+
+`[study.video]` 默认配置（见 [deploy/xxt.toml.example](../deploy/xxt.toml.example)）：`mode = "fast"`、`speed_min = 1.6`、`speed_max = 2.0`、`hop_min_secs = 30`、`hop_max_secs = 90`、`jitter_ms = 2000`、`auto_solve = true`、`instant_probe = false`。取值范围：速度 `1.0..=64.0`、hop `1..=90`、jitter `0..=3000`，且 `speed_min <= speed_max`。
+
+- `mode = "instant"` 且 `instant_probe = true` 才做一次瞬时探测；探测标记在发送前持久化，探测失败回退 `fast`；`instant_probe = false` 直接走 `fast`。
+- 媒体上报遇 `403` / `status=9010` 走严格恢复：最多 `MAX_TASK_RECOVERIES = 2` 次；记录被拒观察摘要（`dtoken|duration|status|本地 playing`）并暂停在 `captcha`（需处理 challenge）。`auto_solve = true` 且 solver 链可自动解题时自动解；解完重新读取 `media_status` 拿新 `dtoken` 并比较摘要，摘要变化才继续且不重放旧上报，摘要未变则恢复计数加一、`RateLimited` 等待 60 s。
+- 媒体上报 `401` / 登录失效归属 `Auth`；`429` / 5xx 暂停 `RateLimited` 60 s；其他非 200 归 `Transport`；200 但响应形状不符走 `ParseDrift`；只有严格确认 `isPassed` 才记为通过。
+- 真实验证：2901 s 视频用旧默认 `instant` + 8–16x 共 30 次上报（`instant` 1 次 + `fast` 29 次），约 390 秒 worker 时间达到 `playing_secs = 2901/2901` 后平台仍未 `isPassed`，最终 `Conflict`；91 s 视频 `standard` 1x 四次上报通过；默认 `fast` 1.6–2.0x + 30–90 s hop 已在真实账号 99 秒、339 秒、552 秒视频验证通过：99s 为 3 次上报、约 81–103 秒、进度 1/27→2/27；339s 为 `playing_secs=309/339`、`reports=5`（恢复前 1 次 + 续跑新增 4 次）、`card_page=2`、续跑观察约 86–148s；552s 为 `playing_secs=520/552`、`reports=6`、约 ≤4 分 47 秒；后两者所在课程进度 11/20→13/20（剩余 7 video pending），>552s 长视频与完整 20 点课程未跑完；执行期间无 `waiting(answer)` / `Captcha` / `Risk` / `Auth` / `ParseDrift` / `Unsupported` 错误；403/9010 恢复链仍仅离线验证。参考实现 2x 稳定、3/4x 会被播放器重置。
+
+### 8.6 `--detach` 与后台 worker
+
+```bash
+xxt --config /etc/xxt/xxt.toml study start <course> --detach --profile <profile>
+xxt --config /etc/xxt/xxt.toml run status <run> --profile <profile>
+xxt --config /etc/xxt/xxt.toml study pause <run> --reason manual --profile <profile>
+```
+
+- 本机 CLI 与本地 MCP 共用入口：`study.start` / `course.download` / `homework.files` 且 `detach=true` 成功返回非终态 `xxt.job-status/v1` 后，仅 `state=running` 或 `waiting(captcha|rate|window)` 才以同 bin 拉起隐藏 `__worker <run-id>`；`waiting(answer|manual|auth)` 与终态不拉起，避免误恢复人工等待。
+- 显式 `--data-dir` / `--config` 作为全局参数传给子进程，位于 `__worker` 前；子进程 stdin / stdout / stderr 为 null，父进程后台线程回收；spawn 失败返回 `Internal`，非法 run id 拒绝。
+- 需要人工时按 `run status` 输出执行 `captcha answer` / `study answer`，由 `run resume` 或下一次 worker 推进。`study pause` 的 run 是位置参数（`study pause <run> --reason manual`），不接受 `--run`。
+- 真实账号 `study start --detach` 已验证：命令返回 `xxt.job-status/v1` `state=running`，无需手动 `__worker`；`tasklist` 出现新 `xxt.exe` 子进程、租约 `worker:*` 写入；自动通过 11 个 document 任务点（进度 0/20→11/20）；暂停后 worker ≤5 秒退出、无遗留进程。手动暂停后前台 `run resume` 可能以 `Conflict(lease_heartbeat: lost)` 退出（暂停回收租约的预期结果），最终 run `waiting(manual)`、租约清空。
 
 ## 9 安全清单
 
@@ -287,3 +311,7 @@ xxt --server https://xxt.example.invalid --key-file ~/.config/xxt/api.key --prof
 - **`homework result` 返回 `Conflict`**：作业未提交，或待批阅 / 旧版只读查看页不提供评分标记；先用 `homework show` 查看状态，待教师批阅后再试。
 - **`xxt mcp` 返回 JSON-RPC 错误**：未知工具为 `-32602`；待调度 `tools/call` 超过 256 返回 `-32603`「服务繁忙：待处理的 tools/call 已达上限」，在途上限 16；stdout 只输出协议响应，诊断看 stderr。
 - **`xxt serve` 内嵌 Agent 启动预检失败**：`[agent] enabled = true` 且 `listening_auto = true` 但转写 `provider = "none"`、`audio_mode = "native"` 或 driver 不可用；修正转写 / driver 配置，或关闭 `listening_auto` / `enabled`。
+- **视频任务点长时间 `Conflict` / 未通过**：先看该视频任务点是否 `isPassed`；旧默认 `instant` + 8–16x 在真实长视频（2901 s）反复上报 30 次仍不通过。当前默认 `fast` 1.6–2.0x + 30–90 s hop 已在 99 秒、339 秒、552 秒视频通过，>552s 长视频与完整 20 点课程未跑完（当前 13/20，剩余 7 video pending）；勿反复用 `instant` 重试。
+- **`--detach` 没启动后台 worker 或返回 `Internal`**：只有 `study.start` / `course.download` / `homework.files` 成功返回 `state=running` 或 `waiting(captcha|rate|window)` 才会拉起 `__worker`；`waiting(answer|manual|auth)`、终态、非法 run id 不拉起；spawn 失败直接报 `Internal`。先 `run status <run>` 核对状态与等待原因。真实账号已验证自动拉起、11 个 document 任务点自动通过、暂停后 worker ≤5 秒退出无遗留进程。
+- **视频上报遇 `403` / `9010`**：保持 `auto_solve = true` 并在 `captcha pending` 查看 challenge；恢复最多 2 次，摘要不变会 `RateLimited` 60 s，不会重放旧上报；若 challenge 无法自动解，人工 `captcha answer` 解答后再继续。
+- **`study` 章节任务点显示 `Unknown` 或没有跳过**：只有明确 `Completed` 且无未完成子任务点的章节才跳过；`catalog_points_yi` 冲突或未开放按 fail-closed 不跳过，避免漏做。
