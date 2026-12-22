@@ -1,142 +1,25 @@
 //! `xxt.error/v1`（v2 命令面）：稳定错误码、类别、HTTP 状态与退出码映射（设计 §5.6）。
 //!
-//! 错误对象带 `code`、`message`、`retryable`、`next`（`command` / `retry` / `fix`），可选
-//! `details`。`code` 是稳定字符串，一旦发布不改名、不复用；类别与退出码保持旧表（12 个非零码），
-//! HTTP 状态按设计 §5.6 的映射逐码给出。敏感信息（密码、令牌、cookie、密钥）不进
-//! `message` / `details`。
+//! `code` 是稳定字符串，发布后不改名、不复用；类别与退出码保持旧表（12 个非零码），HTTP 状态按
+//! §5.6 逐码映射。敏感信息（密码、令牌、cookie、密钥）不进 `message` / `details`。
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::ErrorVersion;
+use super::{wire_enum, ErrorVersion};
 
-/// 旧表的十三个错误类别（architecture.md §11）：退出码经 [`exit_code`] 映射。
-/// `Ok` 不是错误，列在这里是为了与旧表逐行对应。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ErrorType {
-    Ok,
-    Transport,
-    Usage,
-    InputInvalid,
-    Auth,
-    ParseDrift,
-    WriteUncertain,
-    AmbiguousTarget,
-    PartialResult,
-    Captcha,
-    WaitingExternalAnswer,
-    RiskControl,
-    Interrupted,
-}
-
-impl ErrorType {
-    pub const ALL: [ErrorType; 13] = [
-        ErrorType::Ok,
-        ErrorType::Transport,
-        ErrorType::Usage,
-        ErrorType::InputInvalid,
-        ErrorType::Auth,
-        ErrorType::ParseDrift,
-        ErrorType::WriteUncertain,
-        ErrorType::AmbiguousTarget,
-        ErrorType::PartialResult,
-        ErrorType::Captcha,
-        ErrorType::WaitingExternalAnswer,
-        ErrorType::RiskControl,
-        ErrorType::Interrupted,
-    ];
-
-    /// 与 serde 的线上名字同值，给人读消息用；serde 那份是权威，这里只省一次 `json!`。
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            ErrorType::Ok => "Ok",
-            ErrorType::Transport => "Transport",
-            ErrorType::Usage => "Usage",
-            ErrorType::InputInvalid => "InputInvalid",
-            ErrorType::Auth => "Auth",
-            ErrorType::ParseDrift => "ParseDrift",
-            ErrorType::WriteUncertain => "WriteUncertain",
-            ErrorType::AmbiguousTarget => "AmbiguousTarget",
-            ErrorType::PartialResult => "PartialResult",
-            ErrorType::Captcha => "Captcha",
-            ErrorType::WaitingExternalAnswer => "WaitingExternalAnswer",
-            ErrorType::RiskControl => "RiskControl",
-            ErrorType::Interrupted => "Interrupted",
-        }
+wire_enum!(all
+    /// 旧表的十三个错误类别（architecture.md §11）：退出码经 [`exit_code`] 映射。
+    /// `Ok` 不是错误，列在这里是为了与旧表逐行对应。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum ErrorType {
+        Ok => "Ok", Transport => "Transport", Usage => "Usage", InputInvalid => "InputInvalid", Auth => "Auth",
+        ParseDrift => "ParseDrift", WriteUncertain => "WriteUncertain", AmbiguousTarget => "AmbiguousTarget",
+        PartialResult => "PartialResult", Captcha => "Captcha", WaitingExternalAnswer => "WaitingExternalAnswer",
+        RiskControl => "RiskControl", Interrupted => "Interrupted",
     }
-}
-
-/// 稳定错误码。序列化为 PascalCase 字符串（如 `"UnknownCommand"`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-pub enum ErrorCode {
-    /// CLI / HTTP 用法错误：未知参数、缺必填旗标、互斥项同时给。
-    Usage,
-    /// 参数 JSON 不符合命令的输入 schema（未知字段、缺必填、类型或范围不符）。
-    InvalidArgs,
-    /// 未知命令 id（`schema <id>` 的未知 id 同归这里）。
-    UnknownCommand,
-    /// 命令需要 profile，但请求没有给出（§5.6）。
-    ProfileRequired,
-    /// `config.toml` 语法或校验失败。
-    ConfigInvalid,
-    /// 平台 / API 鉴权失败（401）。
-    Auth,
-    /// 作用域或 profile 绑定不符（403）。
-    Forbidden,
-    /// 资源（run / blob / profile）不存在或跨 profile。
-    NotFound,
-    /// 状态冲突。
-    Conflict,
-    /// 目标不唯一。
-    AmbiguousTarget,
-    /// 语义校验失败（answer-set、challenge 答案、artifact 等）。
-    ValidationFailed,
-    /// 引用的 blob 不在 CAS 且无来源可重建。
-    InputMissing,
-    /// 题型或能力不受支持（如 `unsupported{raw_answer_type}`）。
-    Unsupported,
-    /// 该签到只能由手机端完成（人脸、拍照、二维码、手势、密码或无法确认类型）。
-    PhoneOnly,
-    /// 当前 profile 尚未保存定位签到所需的坐标与地址。
-    LocationRequired,
-    /// 单文件超过 200 MiB 上限。
-    BlobTooLarge,
-    /// 上传字节的 sha256 与声明的值不一致。
-    BlobDigestMismatch,
-    /// 超出每 profile 的 2 GiB 配额。
-    QuotaExceeded,
-    /// `study answer` 的 claim token 已过期。
-    ClaimExpired,
-    /// 目标 run 已被其他调用有效认领。
-    ClaimHeld,
-    /// run 正在被 worker 处理（租约有效）。
-    RunBusy,
-    /// 事件游标早于保留窗口。
-    EventsTruncated,
-    /// 令牌桶限流（429 + Retry-After）。
-    RateLimited,
-    /// 平台风控 / 退避（429）。
-    RiskControl,
-    /// 平台挑战页，等待人工或 Agent 提交答案。
-    Captcha,
-    /// 刷课 quiz 等待外部答案。
-    WaitingExternalAnswer,
-    /// 端点响应形状变化。
-    ParseDrift,
-    /// 写结果不确定，不自动重放。
-    WriteUnknown,
-    /// 多项部分失败。
-    PartialResult,
-    /// 网络、5xx、超时。
-    Transport,
-    /// 内部错误（IO、库、序列化）。
-    Internal,
-    /// SIGINT / 关闭中断。
-    Interrupted,
-    /// 已存 blob 复算 sha256 不符（CAS 损坏）。
-    BlobCorrupt,
-}
+);
 
 /// 旧表的全部非零退出码（architecture.md §11）：类别到退出码只有这一张表。
 pub const fn exit_code(category: ErrorType) -> u8 {
@@ -157,86 +40,47 @@ pub const fn exit_code(category: ErrorType) -> u8 {
     }
 }
 
+wire_enum!(slice_parse
+    /// 稳定错误码。序列化为 PascalCase 字符串（如 `"UnknownCommand"`）。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    pub enum ErrorCode {
+        #[doc = "CLI / HTTP 用法错误：未知参数、缺必填旗标、互斥项同时给。"] Usage => "Usage",
+        #[doc = "参数 JSON 不符合命令的输入 schema（未知字段、缺必填、类型或范围不符）。"] InvalidArgs => "InvalidArgs",
+        #[doc = "未知命令 id（`schema <id>` 的未知 id 同归这里）。"] UnknownCommand => "UnknownCommand",
+        #[doc = "命令需要 profile，但请求没有给出（§5.6）。"] ProfileRequired => "ProfileRequired",
+        #[doc = "`config.toml` 语法或校验失败。"] ConfigInvalid => "ConfigInvalid",
+        #[doc = "平台 / API 鉴权失败（401）。"] Auth => "Auth",
+        #[doc = "作用域或 profile 绑定不符（403）。"] Forbidden => "Forbidden",
+        #[doc = "资源（run / blob / profile）不存在或跨 profile。"] NotFound => "NotFound",
+        #[doc = "状态冲突。"] Conflict => "Conflict",
+        #[doc = "目标不唯一。"] AmbiguousTarget => "AmbiguousTarget",
+        #[doc = "语义校验失败（answer-set、challenge 答案、artifact 等）。"] ValidationFailed => "ValidationFailed",
+        #[doc = "引用的 blob 不在 CAS 且无来源可重建。"] InputMissing => "InputMissing",
+        #[doc = "题型或能力不受支持（如 `unsupported{raw_answer_type}`）。"] Unsupported => "Unsupported",
+        #[doc = "该签到只能由手机端完成（人脸、拍照、二维码、手势、密码或无法确认类型）。"] PhoneOnly => "PhoneOnly",
+        #[doc = "当前 profile 尚未保存定位签到所需的坐标与地址。"] LocationRequired => "LocationRequired",
+        #[doc = "单文件超过 200 MiB 上限。"] BlobTooLarge => "BlobTooLarge",
+        #[doc = "上传字节的 sha256 与声明的值不一致。"] BlobDigestMismatch => "BlobDigestMismatch",
+        #[doc = "超出每 profile 的 2 GiB 配额。"] QuotaExceeded => "QuotaExceeded",
+        #[doc = "`study answer` 的 claim token 已过期。"] ClaimExpired => "ClaimExpired",
+        #[doc = "目标 run 已被其他调用有效认领。"] ClaimHeld => "ClaimHeld",
+        #[doc = "run 正在被 worker 处理（租约有效）。"] RunBusy => "RunBusy",
+        #[doc = "事件游标早于保留窗口。"] EventsTruncated => "EventsTruncated",
+        #[doc = "令牌桶限流（429 + Retry-After）。"] RateLimited => "RateLimited",
+        #[doc = "平台风控 / 退避（429）。"] RiskControl => "RiskControl",
+        #[doc = "平台挑战页，等待人工或 Agent 提交答案。"] Captcha => "Captcha",
+        #[doc = "刷课 quiz 等待外部答案。"] WaitingExternalAnswer => "WaitingExternalAnswer",
+        #[doc = "端点响应形状变化。"] ParseDrift => "ParseDrift",
+        #[doc = "写结果不确定，不自动重放。"] WriteUnknown => "WriteUnknown",
+        #[doc = "多项部分失败。"] PartialResult => "PartialResult",
+        #[doc = "网络、5xx、超时。"] Transport => "Transport",
+        #[doc = "内部错误（IO、库、序列化）。"] Internal => "Internal",
+        #[doc = "SIGINT / 关闭中断。"] Interrupted => "Interrupted",
+        #[doc = "已存 blob 复算 sha256 不符（CAS 损坏）。"] BlobCorrupt => "BlobCorrupt",
+    }
+);
+
 impl ErrorCode {
-    pub const ALL: &'static [ErrorCode] = &[
-        ErrorCode::Usage,
-        ErrorCode::InvalidArgs,
-        ErrorCode::UnknownCommand,
-        ErrorCode::ProfileRequired,
-        ErrorCode::ConfigInvalid,
-        ErrorCode::Auth,
-        ErrorCode::Forbidden,
-        ErrorCode::NotFound,
-        ErrorCode::Conflict,
-        ErrorCode::AmbiguousTarget,
-        ErrorCode::ValidationFailed,
-        ErrorCode::InputMissing,
-        ErrorCode::Unsupported,
-        ErrorCode::PhoneOnly,
-        ErrorCode::LocationRequired,
-        ErrorCode::BlobTooLarge,
-        ErrorCode::BlobDigestMismatch,
-        ErrorCode::QuotaExceeded,
-        ErrorCode::ClaimExpired,
-        ErrorCode::ClaimHeld,
-        ErrorCode::RunBusy,
-        ErrorCode::EventsTruncated,
-        ErrorCode::RateLimited,
-        ErrorCode::RiskControl,
-        ErrorCode::Captcha,
-        ErrorCode::WaitingExternalAnswer,
-        ErrorCode::ParseDrift,
-        ErrorCode::WriteUnknown,
-        ErrorCode::PartialResult,
-        ErrorCode::Transport,
-        ErrorCode::Internal,
-        ErrorCode::Interrupted,
-        ErrorCode::BlobCorrupt,
-    ];
-
-    /// 与 serde 的线上名字同值。
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            ErrorCode::Usage => "Usage",
-            ErrorCode::InvalidArgs => "InvalidArgs",
-            ErrorCode::UnknownCommand => "UnknownCommand",
-            ErrorCode::ProfileRequired => "ProfileRequired",
-            ErrorCode::ConfigInvalid => "ConfigInvalid",
-            ErrorCode::Auth => "Auth",
-            ErrorCode::Forbidden => "Forbidden",
-            ErrorCode::NotFound => "NotFound",
-            ErrorCode::Conflict => "Conflict",
-            ErrorCode::AmbiguousTarget => "AmbiguousTarget",
-            ErrorCode::ValidationFailed => "ValidationFailed",
-            ErrorCode::InputMissing => "InputMissing",
-            ErrorCode::Unsupported => "Unsupported",
-            ErrorCode::PhoneOnly => "PhoneOnly",
-            ErrorCode::LocationRequired => "LocationRequired",
-            ErrorCode::BlobTooLarge => "BlobTooLarge",
-            ErrorCode::BlobDigestMismatch => "BlobDigestMismatch",
-            ErrorCode::QuotaExceeded => "QuotaExceeded",
-            ErrorCode::ClaimExpired => "ClaimExpired",
-            ErrorCode::ClaimHeld => "ClaimHeld",
-            ErrorCode::RunBusy => "RunBusy",
-            ErrorCode::EventsTruncated => "EventsTruncated",
-            ErrorCode::RateLimited => "RateLimited",
-            ErrorCode::RiskControl => "RiskControl",
-            ErrorCode::Captcha => "Captcha",
-            ErrorCode::WaitingExternalAnswer => "WaitingExternalAnswer",
-            ErrorCode::ParseDrift => "ParseDrift",
-            ErrorCode::WriteUnknown => "WriteUnknown",
-            ErrorCode::PartialResult => "PartialResult",
-            ErrorCode::Transport => "Transport",
-            ErrorCode::Internal => "Internal",
-            ErrorCode::Interrupted => "Interrupted",
-            ErrorCode::BlobCorrupt => "BlobCorrupt",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|code| code.as_str() == raw)
-    }
-
     /// 归入旧表的类别；退出码从 [`exit_code`] 取。
     pub const fn category(self) -> ErrorType {
         match self {

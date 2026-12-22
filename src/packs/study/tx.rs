@@ -31,6 +31,57 @@ pub(crate) fn db_err(err: rusqlite::Error) -> KernelError {
     KernelError::internal(format!("数据库错误：{err}"))
 }
 
+pub(crate) fn load_run(conn: &Connection, run_id: &str) -> Result<Run, KernelError> {
+    run_in(conn, run_id)?.ok_or_else(|| KernelError::internal("找不到 run"))
+}
+
+pub(crate) fn lease_lost(run_id: &str) -> KernelError {
+    KernelError::new(
+        ErrorCode::Conflict,
+        format!("run {run_id} 租约已失效或持有者不匹配"),
+    )
+    .with_details(serde_json::json!({
+        "run_id": run_id,
+        "lease_heartbeat": "lost",
+    }))
+}
+
+pub(crate) fn require_leased(
+    run: &Run,
+    run_id: &str,
+    owner: &str,
+    now: i64,
+) -> Result<(), KernelError> {
+    if run.state != RunState::Running || !has_valid_lease(run, owner, now) {
+        return Err(lease_lost(run_id));
+    }
+    Ok(())
+}
+
+pub(crate) fn update_leased(
+    conn: &Connection,
+    run_id: &str,
+    owner: &str,
+    values: &RunUpdate<'_>,
+    now: i64,
+) -> Result<(), KernelError> {
+    if update_run_if_leased_in(conn, run_id, RunState::Running, owner, values, now)? {
+        Ok(())
+    } else {
+        Err(lease_lost(run_id))
+    }
+}
+
+pub(crate) fn commit(tx: Transaction<'_>) -> Result<(), KernelError> {
+    tx.commit().map_err(db_err)
+}
+
+pub(crate) fn commit_notify(tx: Transaction<'_>) -> Result<(), KernelError> {
+    commit(tx)?;
+    crate::kernel::events::notify_event_written();
+    Ok(())
+}
+
 pub(crate) fn reason_to_store(reason: PauseKind) -> WaitingReason {
     match reason {
         PauseKind::Answer => WaitingReason::Answer,
@@ -63,7 +114,7 @@ pub(crate) fn wait_run(
 ) -> Result<Run, KernelError> {
     crate::kernel::runs::validate_checkpoint(checkpoint)?;
     let tx = store.begin_immediate()?;
-    let run = run_in(&tx, run_id)?.ok_or_else(|| KernelError::internal("找不到 run"))?;
+    let run = load_run(&tx, run_id)?;
     if run.state != RunState::Running {
         return Err(KernelError::new(
             crate::kernel::error::ErrorCode::Conflict,
@@ -114,9 +165,8 @@ pub(crate) fn wait_run(
         let event = challenge_pending_event(&challenge);
         append_in_tx(&tx, run.profile_id, Some(run_id), &event, notify, now)?;
     }
-    let updated = run_in(&tx, run_id)?.ok_or_else(|| KernelError::internal("找不到 run"))?;
-    tx.commit().map_err(db_err)?;
-    crate::kernel::events::notify_event_written();
+    let updated = load_run(&tx, run_id)?;
+    commit_notify(tx)?;
     Ok(updated)
 }
 
@@ -129,7 +179,7 @@ pub(crate) fn wait_captcha_quiet(
     now: i64,
 ) -> Result<Run, KernelError> {
     let tx = store.begin_immediate()?;
-    let run = run_in(&tx, run_id)?.ok_or_else(|| KernelError::internal("找不到 run"))?;
+    let run = load_run(&tx, run_id)?;
     if run.state != RunState::Running {
         return Err(KernelError::new(
             ErrorCode::Conflict,
@@ -158,8 +208,8 @@ pub(crate) fn wait_captcha_quiet(
             format!("run {run_id} 的租约已失效"),
         ));
     }
-    let updated = run_in(&tx, run_id)?.ok_or_else(|| KernelError::internal("找不到 run"))?;
-    tx.commit().map_err(db_err)?;
+    let updated = load_run(&tx, run_id)?;
+    commit(tx)?;
     Ok(updated)
 }
 
@@ -296,7 +346,7 @@ pub(crate) fn challenge_pending_event(challenge: &Challenge) -> EventPayload {
     })
 }
 
-fn temp_error(err: crate::kernel::temp::TempError) -> KernelError {
+pub(crate) fn temp_error(err: crate::kernel::temp::TempError) -> KernelError {
     use crate::kernel::temp::TempError;
     match err {
         TempError::InvalidArgument(message) => KernelError::new(ErrorCode::InvalidArgs, message),

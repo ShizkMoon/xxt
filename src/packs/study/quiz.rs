@@ -10,10 +10,10 @@ use std::sync::Arc;
 use serde_json::json;
 use xxt_core::contract::v2::events::{RunEventData, RunWaitingData, WaitingCause};
 use xxt_core::contract::v2::{
-    question_set_digest, validate_answers, AnswerSet, ErrorCode, JobStatus, NextStep, PauseKind,
-    ValidatedAnswer,
+    question_set_digest, AnswerSet, ErrorCode, JobStatus, NextStep, PauseKind, ValidatedAnswer,
 };
 
+use super::tx as study_tx;
 use crate::chaoxing::Platform;
 use crate::kernel::cas::Cas;
 use crate::kernel::dispatcher::Context;
@@ -27,14 +27,18 @@ use crate::kernel::store::{
     NewWriteIntent, RunKind, RunState as StoreRunState, WaitingReason,
     WriteIntentState as StoreIntentState,
 };
-use crate::packs::answer::{answer_error, fill_form};
+use crate::packs::answer::{
+    answer_error, fill_form, fill_form_with_embeds, pending_artifacts, resolve_or_upload_artifact,
+    ArtifactAccess, UploadedArtifactRecord,
+};
 use crate::packs::library::build_question_set;
 use crate::proto::endpoints;
 use crate::proto::model::{SubmitOutcome, ValidationStatus};
 
+use super::captcha::{auto_solve_bound, solver_can_auto_solve, AutoSolveOutcome};
 use super::state::{
-    business_key, business_key_prefix, has_valid_claim, request_digest, StudyPhase, StudyState,
-    TaskKind, TaskStatus,
+    business_key, business_key_prefix, has_valid_claim, request_digest, QuizUploadedArtifact,
+    StudyPhase, StudyState, TaskKind, TaskStatus,
 };
 use super::worker::{
     await_with_lease, bound_challenge_pending, card_matches, cards_for_task_point, is_lease_lost,
@@ -46,9 +50,19 @@ struct PreparedAnswer {
     profile_id: i64,
     owner: String,
     business_key: String,
+    request_digest: String,
+    step_key: String,
     state: StudyState,
     question_set: xxt_core::contract::v2::QuestionSet,
     validated: Vec<ValidatedAnswer>,
+}
+
+/// 单次提交内自动过验证并重做预提交校验的次数上限；POST 提交后绝不自动重放。
+const QUIZ_MAX_AUTO_SOLVE_ROUNDS: u32 = 1;
+
+enum QuizFlow {
+    Retry,
+    Status(JobStatus),
 }
 
 /// `study.answer` 与 `study.start --input` 共用的提交入口；返回 job-status。
@@ -60,6 +74,7 @@ pub(crate) async fn submit_study_answer(
     claim_token: Option<&str>,
 ) -> Result<JobStatus, KernelError> {
     let prepared = prepare_answer(ctx, profile_id, run_id, answers, claim_token)?;
+    let mut prepared = prepared;
     let services = match ctx.require_services() {
         Ok(services) => services,
         Err(err) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
@@ -73,158 +88,366 @@ pub(crate) async fn submit_study_answer(
     let point = prepared.state.task_points[index].clone();
     let course = prepared.state.course_model();
     let url = quiz_dowork_url(&course, &point);
+    let mut auto_solve_rounds = 0u32;
 
-    if let Err(err) = lease.heartbeat() {
-        return fail_prepared(ctx, profile_id, run_id, &prepared, err);
-    }
-    let page_result = match await_with_lease(
-        &lease,
-        platform.homework_work_page(&mut ctx.store, profile_id, url),
-    )
-    .await
-    {
-        Err(err) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
-        Ok(result) => result,
-    };
-    let page = match page_result {
-        Ok(Some(page)) => page,
-        Ok(None) => {
+    'submit: loop {
+        if let Err(err) = lease.heartbeat() {
+            return fail_prepared(ctx, profile_id, run_id, &prepared, err);
+        }
+        let page_result = match await_with_lease(
+            &lease,
+            platform.homework_work_page(&mut ctx.store, profile_id, url.clone()),
+        )
+        .await
+        {
+            Err(err) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
+            Ok(result) => result,
+        };
+        let page = match page_result {
+            Ok(Some(page)) => page,
+            Ok(None) => {
+                let err = KernelError::new(
+                    ErrorCode::Conflict,
+                    "测验作答页不可作答（只读、已截止或已批阅）",
+                );
+                return fail_prepared(ctx, profile_id, run_id, &prepared, err);
+            }
+            Err(err) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
+        };
+        let fresh = match build_question_set(Some(&page.page)) {
+            Ok(set) => set,
+            Err(err) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
+        };
+        if fresh.questions != prepared.question_set.questions {
             let err = KernelError::new(
-                ErrorCode::Conflict,
-                "测验作答页不可作答（只读、已截止或已批阅）",
+                ErrorCode::ParseDrift,
+                "测验作答页的题目集与已物化题集不一致",
             );
             return fail_prepared(ctx, profile_id, run_id, &prepared, err);
         }
-        Err(err) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
-    };
-    let fresh = match build_question_set(Some(&page.page)) {
-        Ok(set) => set,
-        Err(err) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
-    };
-    if fresh.questions != prepared.question_set.questions {
-        let err = KernelError::new(
-            ErrorCode::ParseDrift,
-            "测验作答页的题目集与已物化题集不一致",
-        );
-        return fail_prepared(ctx, profile_id, run_id, &prepared, err);
-    }
-    let form = match fill_form(&page.form, &prepared.validated, &prepared.question_set) {
-        Ok((form, _)) => form,
-        Err(err) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
-    };
+        let form = match fill_form(&page.form, &prepared.validated, &prepared.question_set) {
+            Ok((form, _)) => form,
+            Err(err) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
+        };
 
-    if let Err(err) = lease.heartbeat() {
-        return fail_prepared(ctx, profile_id, run_id, &prepared, err);
-    }
-    let validate_result = match await_with_lease(
-        &lease,
-        platform.homework_validate(&mut ctx.store, profile_id, form.clone()),
-    )
-    .await
-    {
-        Err(err) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
-        Ok(result) => result,
-    };
-    match validate_result {
-        Ok(ValidationStatus::Ok | ValidationStatus::Warning | ValidationStatus::Skipped) => {}
-        Ok(ValidationStatus::NeedCaptcha) => {
-            let point_key = prepared
-                .state
-                .current_task()
-                .map(|point| point.key.clone())
-                .unwrap_or_default();
-            return match plan_captcha_challenge(
-                ctx, &platform, profile_id, run_id, &point_key, &lease,
+        if let Err(err) = lease.heartbeat() {
+            return fail_prepared(ctx, profile_id, run_id, &prepared, err);
+        }
+        let validate_result = match await_with_lease(
+            &lease,
+            platform.homework_validate(&mut ctx.store, profile_id, form.clone()),
+        )
+        .await
+        {
+            Err(err) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
+            Ok(result) => result,
+        };
+        match validate_result {
+            Ok(ValidationStatus::Ok | ValidationStatus::Warning | ValidationStatus::Skipped) => {}
+            Ok(ValidationStatus::NeedCaptcha) => {
+                match await_quiz_captcha(
+                    ctx,
+                    &platform,
+                    profile_id,
+                    run_id,
+                    &prepared,
+                    &lease,
+                    &mut auto_solve_rounds,
+                )
+                .await?
+                {
+                    QuizFlow::Retry => continue 'submit,
+                    QuizFlow::Status(status) => return Ok(status),
+                }
+            }
+            Ok(ValidationStatus::AccountAbnormal) => {
+                let err = KernelError::new(ErrorCode::Auth, "平台校验提示账号异常，未提交");
+                return fail_prepared_status(ctx, profile_id, run_id, &prepared, err);
+            }
+            Err(err) => {
+                let flow = if err.code() == ErrorCode::Captcha {
+                    await_quiz_captcha(
+                        ctx,
+                        &platform,
+                        profile_id,
+                        run_id,
+                        &prepared,
+                        &lease,
+                        &mut auto_solve_rounds,
+                    )
+                    .await?
+                } else {
+                    handle_pre_submit_error(ctx, profile_id, run_id, &prepared, err).await?
+                };
+                match flow {
+                    QuizFlow::Retry => continue 'submit,
+                    QuizFlow::Status(status) => return Ok(status),
+                }
+            }
+        }
+
+        let access = ArtifactAccess::new(ctx, profile_id);
+        let pending = match pending_artifacts(&prepared.validated, &access) {
+            Ok(pending) => pending,
+            Err(err) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
+        };
+        let form = if pending.is_empty() {
+            form
+        } else {
+            // 校验通过后重新拉作答页，取当前 UploadContext 上传附件并重建带嵌入的表单。
+            let upload_page = match await_with_lease(
+                &lease,
+                platform.homework_work_page(&mut ctx.store, profile_id, url.clone()),
             )
             .await
             {
-                Ok(plan) => wait_prepared(
-                    ctx,
-                    profile_id,
-                    run_id,
-                    &prepared,
-                    PauseKind::Captcha,
-                    None,
-                    None,
-                    StudyPhase::QuizCaptcha,
-                    Some((StoreIntentState::Failed, Some("validate:captcha"))),
-                    Some(&plan),
-                ),
-                Err(err) => wait_captcha_plan_error(ctx, profile_id, run_id, &prepared, err),
+                Ok(Ok(Some(page))) => page,
+                Ok(Ok(None)) => {
+                    let err = KernelError::new(
+                        ErrorCode::Conflict,
+                        "测验作答页不可作答（只读、已截止或已批阅）",
+                    );
+                    return fail_prepared(ctx, profile_id, run_id, &prepared, err);
+                }
+                Ok(Err(err)) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
+                Err(err) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
             };
-        }
-        Ok(ValidationStatus::AccountAbnormal) => {
-            let err = KernelError::new(ErrorCode::Auth, "平台校验提示账号异常，未提交");
-            return fail_prepared_status(ctx, profile_id, run_id, &prepared, err);
-        }
-        Err(err) => {
-            return handle_pre_submit_error(
-                ctx, &platform, profile_id, run_id, &prepared, &lease, err,
-            )
-            .await;
-        }
-    }
-
-    if let Err(err) = lease.heartbeat() {
-        return fail_prepared(ctx, profile_id, run_id, &prepared, err);
-    }
-    let submit_result = match await_with_lease(
-        &lease,
-        platform.homework_submit(&mut ctx.store, profile_id, form),
-    )
-    .await
-    {
-        Err(err) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
-        Ok(result) => result,
-    };
-    match submit_result {
-        Ok(SubmitOutcome::Accepted) | Ok(SubmitOutcome::BackToTask { .. }) => {
-            finish_after_submit(ctx, &platform, profile_id, run_id, &prepared, &lease).await
-        }
-        Ok(SubmitOutcome::Rejected { msg }) => {
-            let message = head_text(&msg, 160);
-            if looks_already_submitted(&msg) {
-                finish_after_submit(ctx, &platform, profile_id, run_id, &prepared, &lease).await
-            } else if terminal_rejection(&msg) {
+            let fresh = match build_question_set(Some(&upload_page.page)) {
+                Ok(set) => set,
+                Err(err) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
+            };
+            if fresh.questions != prepared.question_set.questions {
                 let err = KernelError::new(
-                    ErrorCode::Conflict,
-                    format!("平台拒绝且不可再交：{message}"),
-                )
-                .with_next(NextStep::Fix {
-                    hint: "该测验已不能再次提交；在平台查看状态后处理".to_string(),
-                });
-                fail_prepared_status(ctx, profile_id, run_id, &prepared, err)
-            } else {
-                // 确认答错可重试：intent=failed，gen+1 留给下一次换答案，回 waiting(answer)。
-                wait_prepared(
-                    ctx,
-                    profile_id,
-                    run_id,
-                    &prepared,
-                    PauseKind::Answer,
-                    None,
-                    Some(WaitingCause::Rejected),
-                    StudyPhase::QuizWait,
-                    Some((StoreIntentState::Failed, Some("platform:submit_rejected"))),
-                    None,
-                )
+                    ErrorCode::ParseDrift,
+                    "测验作答页的题目集与已物化题集不一致",
+                );
+                return fail_prepared(ctx, profile_id, run_id, &prepared, err);
             }
+            let mut records: Vec<UploadedArtifactRecord> = prepared
+                .state
+                .quiz
+                .as_ref()
+                .map(|quiz| {
+                    quiz.uploaded_artifacts
+                        .iter()
+                        .map(upload_record_from_state)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut embeds = std::collections::BTreeMap::new();
+            for item in &pending {
+                if let Err(err) = lease.heartbeat() {
+                    return fail_prepared(ctx, profile_id, run_id, &prepared, err);
+                }
+                let uploaded = await_with_lease(
+                    &lease,
+                    resolve_or_upload_artifact(
+                        platform.as_ref(),
+                        &mut ctx.store,
+                        profile_id,
+                        &upload_page.upload,
+                        &upload_page.url,
+                        item,
+                        &mut records,
+                        &access,
+                    ),
+                )
+                .await;
+                match uploaded {
+                    Ok(Ok(embed)) => {
+                        embeds.insert((item.owner.clone(), item.slot), embed);
+                        sync_upload_records(&mut prepared.state, &records);
+                        if let Err(err) =
+                            persist_quiz_uploads(ctx, run_id, &prepared.owner, &prepared.state)
+                        {
+                            return fail_prepared(ctx, profile_id, run_id, &prepared, err);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        return wait_after_upload_failure(ctx, run_id, &prepared, err);
+                    }
+                    Err(err) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
+                }
+            }
+            match fill_form_with_embeds(
+                &upload_page.form,
+                &prepared.validated,
+                &prepared.question_set,
+                &embeds,
+            ) {
+                Ok((form, _)) => form,
+                Err(err) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
+            }
+        };
+
+        if let Err(err) = lease.heartbeat() {
+            return fail_prepared(ctx, profile_id, run_id, &prepared, err);
         }
-        Ok(SubmitOutcome::Uncertain { reason }) => {
-            let err = KernelError::new(
-                ErrorCode::WriteUnknown,
-                format!(
-                    "提交响应不确定（{}）；不重放写请求，需只读回查",
-                    head_text(&reason, 120)
-                ),
-            )
-            .with_next(NextStep::Command {
-                command: vec!["run".to_string(), "resume".to_string(), run_id.to_string()],
-            });
-            fail_unknown_status(ctx, profile_id, run_id, &prepared, err)
+        if let Err(err) = insert_quiz_intent(ctx, run_id, &prepared) {
+            return fail_prepared(ctx, profile_id, run_id, &prepared, err);
         }
-        Err(err) => handle_submit_error(ctx, profile_id, run_id, &prepared, err),
+        let submit_result = match await_with_lease(
+            &lease,
+            platform.homework_submit(&mut ctx.store, profile_id, form),
+        )
+        .await
+        {
+            Err(err) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
+            Ok(result) => result,
+        };
+        return match submit_result {
+            Ok(SubmitOutcome::Accepted) | Ok(SubmitOutcome::BackToTask { .. }) => {
+                finish_after_submit(ctx, &platform, profile_id, run_id, &prepared, &lease).await
+            }
+            Ok(SubmitOutcome::Rejected { msg }) => {
+                let message = head_text(&msg, 160);
+                if looks_already_submitted(&msg) {
+                    finish_after_submit(ctx, &platform, profile_id, run_id, &prepared, &lease).await
+                } else if terminal_rejection(&msg) {
+                    let err = KernelError::new(
+                        ErrorCode::Conflict,
+                        format!("平台拒绝且不可再交：{message}"),
+                    )
+                    .with_next(NextStep::Fix {
+                        hint: "该测验已不能再次提交；在平台查看状态后处理".to_string(),
+                    });
+                    fail_prepared_status(ctx, profile_id, run_id, &prepared, err)
+                } else {
+                    // 确认答错可重试：intent=failed，gen+1 留给下一次换答案，回 waiting(answer)。
+                    wait_rejected(ctx, run_id, &prepared, "platform:submit_rejected")
+                }
+            }
+            Ok(SubmitOutcome::Uncertain { reason }) => {
+                let err = KernelError::new(
+                    ErrorCode::WriteUnknown,
+                    format!(
+                        "提交响应不确定（{}）；不重放写请求，需只读回查",
+                        head_text(&reason, 120)
+                    ),
+                )
+                .with_next(NextStep::Command {
+                    command: vec!["run".to_string(), "resume".to_string(), run_id.to_string()],
+                });
+                fail_unknown_status(ctx, profile_id, run_id, &prepared, err)
+            }
+            Err(err) => handle_submit_error(ctx, profile_id, run_id, &prepared, err),
+        };
     }
+}
+
+fn upload_record_from_state(record: &QuizUploadedArtifact) -> UploadedArtifactRecord {
+    UploadedArtifactRecord {
+        owner: record.owner.clone(),
+        slot: record.slot,
+        kind: record.kind,
+        sha256: record.sha256.clone(),
+        objectid: record.objectid.clone(),
+        embed_digest: record.embed_digest.clone(),
+    }
+}
+
+fn sync_upload_records(state: &mut StudyState, records: &[UploadedArtifactRecord]) {
+    if let Some(quiz) = state.quiz.as_mut() {
+        quiz.uploaded_artifacts = records
+            .iter()
+            .map(|record| QuizUploadedArtifact {
+                owner: record.owner.clone(),
+                slot: record.slot,
+                kind: record.kind,
+                sha256: record.sha256.clone(),
+                objectid: record.objectid.clone(),
+                embed_digest: record.embed_digest.clone(),
+            })
+            .collect();
+    }
+}
+
+/// 每成功上传一项就落 checkpoint；记录不含本地路径、文件名或答案。
+fn persist_quiz_uploads(
+    ctx: &mut Context,
+    run_id: &str,
+    owner: &str,
+    state: &StudyState,
+) -> Result<(), KernelError> {
+    let text = state.encode()?;
+    let now = ctx.now();
+    let tx = ctx.store.begin_immediate()?;
+    let run = run_in(&tx, run_id)?
+        .ok_or_else(|| KernelError::new(ErrorCode::NotFound, format!("找不到 run：{run_id}")))?;
+    if run.state != StoreRunState::Running {
+        return Err(KernelError::new(
+            ErrorCode::Conflict,
+            "study run 当前状态不允许写入附件上传记录",
+        ));
+    }
+    let mut values = RunUpdate::from_run(&run);
+    values.checkpoint = &text;
+    let changed =
+        update_run_if_leased_in(&tx, run_id, StoreRunState::Running, owner, &values, now)?;
+    if !changed {
+        return Err(KernelError::new(
+            ErrorCode::WriteUnknown,
+            "测验附件上传记录落库时租约已失效；请用 run resume 只读对账",
+        ));
+    }
+    study_tx::commit(tx)?;
+    Ok(())
+}
+
+/// 附件上传失败（尚未登记写意图）：回到 waiting(answer) 保留已上传记录，返回原错误。
+fn wait_after_upload_failure(
+    ctx: &mut Context,
+    run_id: &str,
+    prepared: &PreparedAnswer,
+    err: KernelError,
+) -> Result<JobStatus, KernelError> {
+    if is_lease_lost(&err) {
+        return Err(err);
+    }
+    if is_lease_storage_unavailable(&err) {
+        return lease_storage_wait(ctx, run_id, prepared);
+    }
+    let _ = wait_quiz(
+        ctx,
+        run_id,
+        prepared,
+        PauseKind::Answer,
+        StudyPhase::QuizWait,
+    )?;
+    Err(err)
+}
+
+/// 附件上传完成后、POST 前才登记写意图，避免上传失败留下不可重试的 failed 意图。
+fn insert_quiz_intent(
+    ctx: &mut Context,
+    run_id: &str,
+    prepared: &PreparedAnswer,
+) -> Result<(), KernelError> {
+    let now = ctx.now();
+    let tx = ctx.store.begin_immediate()?;
+    let run = run_in(&tx, run_id)?
+        .ok_or_else(|| KernelError::new(ErrorCode::NotFound, format!("找不到 run：{run_id}")))?;
+    study_tx::require_leased(&run, run_id, &prepared.owner, now)?;
+    let outcome = crate::kernel::store::write_intents::insert_in(
+        &tx,
+        &NewWriteIntent {
+            profile_id: prepared.profile_id,
+            business_key: prepared.business_key.clone(),
+            run_id: run_id.to_string(),
+            step_key: prepared.step_key.clone(),
+            request_digest: prepared.request_digest.clone(),
+        },
+        now,
+    )?;
+    if !outcome.created {
+        tx.rollback().map_err(study_tx::db_err)?;
+        return Err(KernelError::new(
+            ErrorCode::Conflict,
+            format!("同业务键写意图已存在（{}）", prepared.business_key),
+        ));
+    }
+    study_tx::commit(tx)?;
+    Ok(())
 }
 
 fn prepare_answer(
@@ -245,6 +468,7 @@ fn prepare_answer(
     }
     let mut state = StudyState::decode(&run.checkpoint)?;
     let cas = Cas::new(ctx.temp.clone());
+    let access = ArtifactAccess::new(ctx, profile_id);
     state.migrate_legacy_quiz(&cas, profile_id)?;
     let index = state.current;
     let point = state
@@ -327,30 +551,15 @@ fn prepare_answer(
     }
 
     let question_set = quiz.question_set(&cas, profile_id)?;
-    let validated = validate_answers(&question_set, answers).map_err(answer_error)?;
+    let validated = access
+        .validate(&question_set, answers)
+        .map_err(answer_error)?;
     let set_digest = question_set_digest(&question_set);
     let prefix = business_key_prefix(&state.course.course_id, &quiz.task_point_key);
-    let existing = crate::packs::study::tx::prefix_intents_in_tx(&tx, profile_id, &prefix)?;
+    let existing = study_tx::prefix_intents_in_tx(&tx, profile_id, &prefix)?;
     let gen = allocate_generation(&existing, run_id)?;
     let key = business_key(&state.course.course_id, &quiz.task_point_key, gen);
     let digest = request_digest(&set_digest, gen);
-    let outcome = crate::kernel::store::write_intents::insert_in(
-        &tx,
-        &NewWriteIntent {
-            profile_id,
-            business_key: key.clone(),
-            run_id: run_id.to_string(),
-            step_key: format!("quiz:{}", quiz.task_point_key),
-            request_digest: digest,
-        },
-        now,
-    )?;
-    if !outcome.created {
-        return Err(KernelError::new(
-            ErrorCode::Conflict,
-            format!("同业务键写意图已存在（{}）", key),
-        ));
-    }
     let owner = format!("study-answer:{}", super::state::random_token_hex());
     let lease_until = now.saturating_add(WORKER_LEASE_SECS);
     state.phase = StudyPhase::QuizSubmit;
@@ -376,11 +585,13 @@ fn prepare_answer(
             format!("run {run_id} 状态已变化，重试"),
         ));
     }
-    tx.commit().map_err(crate::packs::study::tx::db_err)?;
+    study_tx::commit(tx)?;
     Ok(PreparedAnswer {
         profile_id,
         owner,
         business_key: key,
+        request_digest: digest,
+        step_key: format!("quiz:{}", quiz.task_point_key),
         state,
         question_set,
         validated,
@@ -465,18 +676,7 @@ async fn finish_after_submit(
             }
             job_status(ctx, profile_id, run_id)
         }
-        Some(false) => wait_prepared(
-            ctx,
-            profile_id,
-            run_id,
-            prepared,
-            PauseKind::Answer,
-            None,
-            Some(WaitingCause::Rejected),
-            StudyPhase::QuizWait,
-            Some((StoreIntentState::Failed, Some("recheck:cards_not_passed"))),
-            None,
-        ),
+        Some(false) => wait_rejected(ctx, run_id, prepared, "recheck:cards_not_passed"),
         None => {
             let err = KernelError::new(
                 ErrorCode::WriteUnknown,
@@ -503,19 +703,15 @@ fn commit_pass(
     let text = state.encode()?;
     let all_passed = state.all_passed();
     let result_text = if all_passed {
-        Some(crate::packs::study::tx::result_json(&state.result_value())?)
+        Some(study_tx::result_json(&state.result_value())?)
     } else {
         None
     };
     let now = ctx.now();
     let tx = ctx.store.begin_immediate()?;
-    let run = run_in(&tx, run_id)?.ok_or_else(|| KernelError::internal("找不到 run"))?;
-    if run.state != StoreRunState::Running || !has_valid_lease(&run, &prepared.owner, now) {
-        return Err(map_run_error(RunError::LeaseLost {
-            run_id: run_id.to_string(),
-        }));
-    }
-    crate::packs::study::tx::resolve_intent_in_tx(
+    let run = study_tx::load_run(&tx, run_id)?;
+    study_tx::require_leased(&run, run_id, &prepared.owner, now)?;
+    study_tx::resolve_intent_in_tx(
         &tx,
         prepared.profile_id,
         &prepared.business_key,
@@ -535,19 +731,7 @@ fn commit_pass(
     } else {
         values.state = StoreRunState::Running;
     }
-    let changed = update_run_if_leased_in(
-        &tx,
-        run_id,
-        StoreRunState::Running,
-        &prepared.owner,
-        &values,
-        now,
-    )?;
-    if !changed {
-        return Err(map_run_error(RunError::LeaseLost {
-            run_id: run_id.to_string(),
-        }));
-    }
+    study_tx::update_leased(&tx, run_id, &prepared.owner, &values, now)?;
     if all_passed {
         let event = EventPayload::RunDone(RunEventData { next: None });
         append_in_tx(
@@ -559,7 +743,7 @@ fn commit_pass(
             now,
         )?;
     }
-    tx.commit().map_err(crate::packs::study::tx::db_err)?;
+    study_tx::commit(tx)?;
     if all_passed {
         crate::kernel::events::notify_event_written();
     }
@@ -588,13 +772,9 @@ fn recover_commit_pass_unknown(
     let now = ctx.now();
     let recovered = (|| -> Result<(), KernelError> {
         let tx = ctx.store.begin_immediate()?;
-        let run = run_in(&tx, run_id)?.ok_or_else(|| KernelError::internal("找不到 run"))?;
-        if run.state != StoreRunState::Running || !has_valid_lease(&run, &prepared.owner, now) {
-            return Err(map_run_error(RunError::LeaseLost {
-                run_id: run_id.to_string(),
-            }));
-        }
-        crate::packs::study::tx::resolve_intent_in_tx(
+        let run = study_tx::load_run(&tx, run_id)?;
+        study_tx::require_leased(&run, run_id, &prepared.owner, now)?;
+        study_tx::resolve_intent_in_tx(
             &tx,
             prepared.profile_id,
             &prepared.business_key,
@@ -610,20 +790,8 @@ fn recover_commit_pass_unknown(
         values.result = None;
         values.lease_owner = None;
         values.lease_until = None;
-        let changed = update_run_if_leased_in(
-            &tx,
-            run_id,
-            StoreRunState::Running,
-            &prepared.owner,
-            &values,
-            now,
-        )?;
-        if !changed {
-            return Err(map_run_error(RunError::LeaseLost {
-                run_id: run_id.to_string(),
-            }));
-        }
-        tx.commit().map_err(crate::packs::study::tx::db_err)?;
+        study_tx::update_leased(&tx, run_id, &prepared.owner, &values, now)?;
+        study_tx::commit(tx)?;
         Ok(())
     })();
     if let Err(recovery_err) = recovered {
@@ -638,7 +806,6 @@ fn recover_commit_pass_unknown(
 #[allow(clippy::too_many_arguments)]
 fn wait_prepared(
     ctx: &mut Context,
-    profile_id: i64,
     run_id: &str,
     prepared: &PreparedAnswer,
     reason: PauseKind,
@@ -648,6 +815,7 @@ fn wait_prepared(
     intent: Option<(StoreIntentState, Option<&str>)>,
     challenge: Option<&super::tx::AntispiderPlan>,
 ) -> Result<JobStatus, KernelError> {
+    let profile_id = prepared.profile_id;
     let mut state = prepared.state.clone();
     state.phase = phase;
     let text = state.encode()?;
@@ -655,14 +823,10 @@ fn wait_prepared(
     let secrets = Arc::clone(&services.secrets);
     let now = ctx.now();
     let tx = ctx.store.begin_immediate()?;
-    let run = run_in(&tx, run_id)?.ok_or_else(|| KernelError::internal("找不到 run"))?;
-    if run.state != StoreRunState::Running || !has_valid_lease(&run, &prepared.owner, now) {
-        return Err(map_run_error(RunError::LeaseLost {
-            run_id: run_id.to_string(),
-        }));
-    }
+    let run = study_tx::load_run(&tx, run_id)?;
+    study_tx::require_leased(&run, run_id, &prepared.owner, now)?;
     if let Some((target, response_ref)) = intent {
-        crate::packs::study::tx::resolve_intent_in_tx(
+        study_tx::resolve_intent_in_tx(
             &tx,
             profile_id,
             &prepared.business_key,
@@ -688,25 +852,13 @@ fn wait_prepared(
     }
     let mut values = RunUpdate::from_run(&run);
     values.state = StoreRunState::Waiting;
-    values.waiting_reason = Some(crate::packs::study::tx::reason_to_store(reason));
+    values.waiting_reason = Some(study_tx::reason_to_store(reason));
     values.not_before = not_before;
     values.checkpoint = &text;
     values.result = None;
     values.lease_owner = None;
     values.lease_until = None;
-    let changed = update_run_if_leased_in(
-        &tx,
-        run_id,
-        StoreRunState::Running,
-        &prepared.owner,
-        &values,
-        now,
-    )?;
-    if !changed {
-        return Err(map_run_error(RunError::LeaseLost {
-            run_id: run_id.to_string(),
-        }));
-    }
+    study_tx::update_leased(&tx, run_id, &prepared.owner, &values, now)?;
     let waiting = EventPayload::RunWaiting(RunWaitingData { reason, cause });
     append_in_tx(
         &tx,
@@ -727,9 +879,110 @@ fn wait_prepared(
             now,
         )?;
     }
-    tx.commit().map_err(crate::packs::study::tx::db_err)?;
-    crate::kernel::events::notify_event_written();
+    study_tx::commit_notify(tx)?;
     job_status(ctx, profile_id, run_id)
+}
+
+fn wait_quiz(
+    ctx: &mut Context,
+    run_id: &str,
+    p: &PreparedAnswer,
+    reason: PauseKind,
+    phase: StudyPhase,
+) -> Result<JobStatus, KernelError> {
+    wait_prepared(ctx, run_id, p, reason, None, None, phase, None, None)
+}
+
+fn wait_rate(
+    ctx: &mut Context,
+    run_id: &str,
+    p: &PreparedAnswer,
+    not_before: i64,
+    phase: StudyPhase,
+) -> Result<JobStatus, KernelError> {
+    wait_prepared(
+        ctx,
+        run_id,
+        p,
+        PauseKind::Rate,
+        Some(not_before),
+        None,
+        phase,
+        None,
+        None,
+    )
+}
+
+fn wait_intent(
+    ctx: &mut Context,
+    run_id: &str,
+    p: &PreparedAnswer,
+    reason: PauseKind,
+    not_before: Option<i64>,
+    phase: StudyPhase,
+    intent: Option<(StoreIntentState, Option<&str>)>,
+) -> Result<JobStatus, KernelError> {
+    wait_prepared(
+        ctx, run_id, p, reason, not_before, None, phase, intent, None,
+    )
+}
+
+fn wait_submit_unknown(
+    ctx: &mut Context,
+    run_id: &str,
+    p: &PreparedAnswer,
+    reason: PauseKind,
+    not_before: Option<i64>,
+    phase: StudyPhase,
+    response_ref: &str,
+) -> Result<JobStatus, KernelError> {
+    wait_intent(
+        ctx,
+        run_id,
+        p,
+        reason,
+        not_before,
+        phase,
+        Some((StoreIntentState::Unknown, Some(response_ref))),
+    )
+}
+
+fn wait_rejected(
+    ctx: &mut Context,
+    run_id: &str,
+    p: &PreparedAnswer,
+    response_ref: &str,
+) -> Result<JobStatus, KernelError> {
+    wait_prepared(
+        ctx,
+        run_id,
+        p,
+        PauseKind::Answer,
+        None,
+        Some(WaitingCause::Rejected),
+        StudyPhase::QuizWait,
+        Some((StoreIntentState::Failed, Some(response_ref))),
+        None,
+    )
+}
+
+fn wait_challenge(
+    ctx: &mut Context,
+    run_id: &str,
+    p: &PreparedAnswer,
+    plan: &super::tx::AntispiderPlan,
+) -> Result<JobStatus, KernelError> {
+    wait_prepared(
+        ctx,
+        run_id,
+        p,
+        PauseKind::Captcha,
+        None,
+        None,
+        StudyPhase::QuizCaptcha,
+        None,
+        Some(plan),
+    )
 }
 
 /// 取图入 CAS 并规划 challenge；错误由调用方按分类路由，不在这里吞掉。
@@ -761,35 +1014,13 @@ fn wait_captcha_plan_error(
         return Err(err);
     }
     if is_lease_storage_unavailable(&err) {
-        return lease_storage_wait(ctx, profile_id, run_id, prepared);
+        return lease_storage_wait(ctx, run_id, prepared);
     }
     match err.code() {
-        ErrorCode::Auth => wait_prepared(
-            ctx,
-            profile_id,
-            run_id,
-            prepared,
-            PauseKind::Auth,
-            None,
-            None,
-            StudyPhase::QuizWait,
-            Some((StoreIntentState::Failed, Some("validate:auth"))),
-            None,
-        ),
+        ErrorCode::Auth => wait_quiz(ctx, run_id, prepared, PauseKind::Auth, StudyPhase::QuizWait),
         ErrorCode::RiskControl | ErrorCode::RateLimited => {
             let not_before = risk_not_before(&err, ctx.now());
-            wait_prepared(
-                ctx,
-                profile_id,
-                run_id,
-                prepared,
-                PauseKind::Rate,
-                Some(not_before),
-                None,
-                StudyPhase::QuizWait,
-                Some((StoreIntentState::Failed, Some("validate:risk"))),
-                None,
-            )
+            wait_rate(ctx, run_id, prepared, not_before, StudyPhase::QuizWait)
         }
         _ => {
             let code = err.code().as_str();
@@ -809,68 +1040,72 @@ fn wait_captcha_plan_error(
     }
 }
 
-async fn handle_pre_submit_error(
+/// 预提交阶段的验证码：先建/复用绑定 challenge 并 waiting(captcha)；若首个 solver 策略
+/// 不是 agent 且配置允许，自动作答一次，成功后交由外层重做只读校验与提交流程。
+async fn await_quiz_captcha(
     ctx: &mut Context,
     platform: &Platform,
     profile_id: i64,
     run_id: &str,
     prepared: &PreparedAnswer,
     lease: &LeaseHeartbeat,
-    err: KernelError,
-) -> Result<JobStatus, KernelError> {
-    match err.code() {
-        ErrorCode::Captcha => {
-            let point_key = prepared
-                .state
-                .current_task()
-                .map(|point| point.key.clone())
-                .unwrap_or_default();
-            match plan_captcha_challenge(ctx, platform, profile_id, run_id, &point_key, lease).await
-            {
-                Ok(plan) => wait_prepared(
-                    ctx,
-                    profile_id,
-                    run_id,
-                    prepared,
-                    PauseKind::Captcha,
-                    None,
-                    None,
-                    StudyPhase::QuizCaptcha,
-                    Some((StoreIntentState::Failed, Some("validate:captcha"))),
-                    Some(&plan),
-                ),
-                Err(err) => wait_captcha_plan_error(ctx, profile_id, run_id, prepared, err),
+    auto_rounds: &mut u32,
+) -> Result<QuizFlow, KernelError> {
+    let point_key = prepared
+        .state
+        .current_task()
+        .map(|point| point.key.clone())
+        .unwrap_or_default();
+    let status =
+        match plan_captcha_challenge(ctx, platform, profile_id, run_id, &point_key, lease).await {
+            Ok(plan) => wait_challenge(ctx, run_id, prepared, &plan)?,
+            Err(err) => wait_captcha_plan_error(ctx, profile_id, run_id, prepared, err)?,
+        };
+    if status.state != xxt_core::contract::v2::RunState::Waiting
+        || status.waiting_reason != Some(PauseKind::Captcha)
+    {
+        return Ok(QuizFlow::Status(status));
+    }
+    if *auto_rounds >= QUIZ_MAX_AUTO_SOLVE_ROUNDS {
+        return Ok(QuizFlow::Status(status));
+    }
+    let options = StudyOptions::from_config(&ctx.config.study.video);
+    if !options.auto_solve || !solver_can_auto_solve(ctx)? {
+        return Ok(QuizFlow::Status(status));
+    }
+    match auto_solve_bound(ctx, profile_id, run_id, &prepared.owner, &options).await {
+        Ok(AutoSolveOutcome::Solved) => {
+            *auto_rounds = auto_rounds.saturating_add(1);
+            if let Err(err) = lease.heartbeat() {
+                return fail_prepared(ctx, profile_id, run_id, prepared, err).map(QuizFlow::Status);
             }
+            Ok(QuizFlow::Retry)
         }
+        Ok(AutoSolveOutcome::Waiting(status)) => Ok(QuizFlow::Status(status)),
+        Ok(AutoSolveOutcome::Exhausted) => {
+            let err = KernelError::new(ErrorCode::Conflict, "自动验证码尝试次数耗尽，未提交");
+            fail_prepared(ctx, profile_id, run_id, prepared, err).map(QuizFlow::Status)
+        }
+        Err(err) => fail_prepared(ctx, profile_id, run_id, prepared, err).map(QuizFlow::Status),
+    }
+}
+
+async fn handle_pre_submit_error(
+    ctx: &mut Context,
+    profile_id: i64,
+    run_id: &str,
+    prepared: &PreparedAnswer,
+    err: KernelError,
+) -> Result<QuizFlow, KernelError> {
+    match err.code() {
         ErrorCode::RiskControl | ErrorCode::RateLimited => {
             let now = ctx.now();
             let not_before = risk_not_before(&err, now);
-            wait_prepared(
-                ctx,
-                profile_id,
-                run_id,
-                prepared,
-                PauseKind::Rate,
-                Some(not_before),
-                None,
-                StudyPhase::QuizWait,
-                Some((StoreIntentState::Failed, Some("validate:risk"))),
-                None,
-            )
+            wait_rate(ctx, run_id, prepared, not_before, StudyPhase::QuizWait).map(QuizFlow::Status)
         }
-        ErrorCode::Auth => wait_prepared(
-            ctx,
-            profile_id,
-            run_id,
-            prepared,
-            PauseKind::Auth,
-            None,
-            None,
-            StudyPhase::QuizWait,
-            Some((StoreIntentState::Failed, Some("validate:auth"))),
-            None,
-        ),
-        _ => fail_prepared_status(ctx, profile_id, run_id, prepared, err),
+        ErrorCode::Auth => wait_quiz(ctx, run_id, prepared, PauseKind::Auth, StudyPhase::QuizWait)
+            .map(QuizFlow::Status),
+        _ => fail_prepared_status(ctx, profile_id, run_id, prepared, err).map(QuizFlow::Status),
     }
 }
 
@@ -884,45 +1119,38 @@ fn handle_submit_error(
     match err.code() {
         // 提交 POST 已发出：结果不确定，不重放也不建新 challenge，维持 unknown 意图与
         // waiting(captcha)；后续只能走只读回查。
-        ErrorCode::Captcha => wait_prepared(
+        ErrorCode::Captcha => wait_submit_unknown(
             ctx,
-            profile_id,
             run_id,
             prepared,
             PauseKind::Captcha,
             None,
-            None,
             StudyPhase::QuizCaptcha,
-            Some((StoreIntentState::Unknown, Some("submit:captcha"))),
-            None,
+            "submit:captcha",
         ),
         ErrorCode::RiskControl | ErrorCode::RateLimited => {
             let now = ctx.now();
             let not_before = risk_not_before(&err, now);
-            wait_prepared(
+            wait_submit_unknown(
                 ctx,
-                profile_id,
                 run_id,
                 prepared,
                 PauseKind::Rate,
                 Some(not_before),
-                None,
-                StudyPhase::QuizWait,
-                Some((StoreIntentState::Unknown, Some("submit:risk"))),
-                None,
+                StudyPhase::QuizSubmit,
+                "submit:risk",
             )
         }
-        ErrorCode::Auth => wait_prepared(
+        // 提交跳登录页 / 401 发生在业务写入之前：确定未写入，写意图置 failed 并回到
+        // waiting(answer)，登录后可重试同一测验（换新生成号），不留在未知意图里。
+        ErrorCode::Auth => wait_intent(
             ctx,
-            profile_id,
             run_id,
             prepared,
-            PauseKind::Auth,
-            None,
+            PauseKind::Answer,
             None,
             StudyPhase::QuizWait,
-            Some((StoreIntentState::Unknown, Some("submit:auth"))),
-            None,
+            Some((StoreIntentState::Failed, Some("submit:auth"))),
         ),
         ErrorCode::Unsupported => fail_prepared_status(ctx, profile_id, run_id, prepared, err),
         _ => {
@@ -953,7 +1181,7 @@ fn fail_prepared(
         return Err(err);
     }
     if is_lease_storage_unavailable(&err) {
-        return lease_storage_wait(ctx, profile_id, run_id, prepared);
+        return lease_storage_wait(ctx, run_id, prepared);
     }
     let _ = fail_prepared_status(ctx, profile_id, run_id, prepared, err.clone());
     Err(err)
@@ -962,24 +1190,12 @@ fn fail_prepared(
 /// 心跳存储瞬时故障重试耗尽：保持既有写意图与进度，转 waiting(rate) 等后续恢复。
 fn lease_storage_wait(
     ctx: &mut Context,
-    profile_id: i64,
     run_id: &str,
     prepared: &PreparedAnswer,
 ) -> Result<JobStatus, KernelError> {
     let not_before = ctx.now().saturating_add(60);
     let phase = prepared.state.phase;
-    wait_prepared(
-        ctx,
-        profile_id,
-        run_id,
-        prepared,
-        PauseKind::Rate,
-        Some(not_before),
-        None,
-        phase,
-        None,
-        None,
-    )
+    wait_rate(ctx, run_id, prepared, not_before, phase)
 }
 
 /// 提交阶段的终态失败：返回 job-status（state=failed），不重发旧写。
@@ -994,7 +1210,7 @@ fn fail_prepared_status(
         return Err(err);
     }
     if is_lease_storage_unavailable(&err) {
-        return lease_storage_wait(ctx, profile_id, run_id, prepared);
+        return lease_storage_wait(ctx, run_id, prepared);
     }
     ensure_lease(ctx, run_id, &prepared.owner)?;
     let now = ctx.now();
@@ -1025,21 +1241,50 @@ fn fail_unknown_status(
 ) -> Result<JobStatus, KernelError> {
     ensure_lease(ctx, run_id, &prepared.owner)?;
     let now = ctx.now();
-    let _ = ctx.store.resolve_write_intent(
+    let mut state = prepared.state.clone();
+    state.phase = StudyPhase::Failed;
+    let text = state.encode()?;
+    crate::kernel::runs::validate_checkpoint(&text)?;
+    let tx = ctx.store.begin_immediate()?;
+    let run = study_tx::load_run(&tx, run_id)?;
+    if !has_valid_lease(&run, &prepared.owner, now) {
+        return Err(map_run_error(RunError::LeaseLost {
+            run_id: run_id.to_string(),
+        }));
+    }
+    let attempts = run
+        .attempts
+        .checked_add(1)
+        .ok_or_else(|| KernelError::internal("run attempts 溢出"))?;
+    study_tx::resolve_intent_in_tx(
+        &tx,
         profile_id,
         &prepared.business_key,
         StoreIntentState::Unknown,
         Some("submit:unknown"),
         now,
-    );
-    let mut state = prepared.state.clone();
-    state.phase = StudyPhase::Failed;
-    if let Ok(text) = state.encode() {
-        let mut runs = Runs::new(&mut ctx.store, &ctx.config.notify);
-        let _ = runs.update_checkpoint(run_id, &prepared.owner, &text, now);
-    }
-    let mut runs = Runs::new(&mut ctx.store, &ctx.config.notify);
-    let _ = runs.fail(run_id, Some(&prepared.owner), err.next().cloned(), now);
+    )?;
+    let mut values = RunUpdate::from_run(&run);
+    values.state = StoreRunState::Failed;
+    values.waiting_reason = None;
+    values.not_before = None;
+    values.attempts = attempts;
+    values.checkpoint = &text;
+    values.lease_owner = None;
+    values.lease_until = None;
+    study_tx::update_leased(&tx, run_id, &prepared.owner, &values, now)?;
+    let event = EventPayload::RunFailed(RunEventData {
+        next: err.next().cloned(),
+    });
+    append_in_tx(
+        &tx,
+        profile_id,
+        Some(run_id),
+        &event,
+        &ctx.config.notify,
+        now,
+    )?;
+    study_tx::commit_notify(tx)?;
     job_status(ctx, profile_id, run_id)
 }
 
@@ -1109,14 +1354,14 @@ pub(super) fn quiz_submit_unknown(
     };
     let prefix = business_key_prefix(&state.course.course_id, &quiz.task_point_key);
     let tx = ctx.store.begin_immediate()?;
-    let intents = crate::packs::study::tx::prefix_intents_in_tx(&tx, profile_id, &prefix)?;
+    let intents = study_tx::prefix_intents_in_tx(&tx, profile_id, &prefix)?;
     Ok(intents.last().is_some_and(|(_, _, last, _)| {
         matches!(*last, StoreIntentState::Unknown | StoreIntentState::Intent)
     }))
 }
 
-/// 无开放 challenge 且写意图未知的 `waiting(captcha)`：resume 只做只读卡片对账，
-/// 不直接改成 `waiting(answer)`。返回 `None` 表示不属于该状态，交回原有等待恢复逻辑。
+/// 无开放 challenge 且写意图未知的 `waiting(captcha)` 或 `waiting(answer)`：resume/worker
+/// 只做只读卡片对账，不重放旧写。返回 `None` 表示不属于该状态，交回原有等待恢复逻辑。
 pub(super) async fn reconcile_waiting_unknown_quiz(
     ctx: &mut Context,
     profile_id: i64,
@@ -1127,9 +1372,14 @@ pub(super) async fn reconcile_waiting_unknown_quiz(
         runs.get_for_profile(profile_id, run_id)
             .map_err(map_run_error)?
     };
+    let reason = run.waiting_reason;
     if run.state != StoreRunState::Waiting
-        || run.waiting_reason != Some(WaitingReason::Captcha)
-        || bound_challenge_pending(ctx, profile_id, run_id, ctx.now())?
+        || !matches!(reason, Some(WaitingReason::Captcha | WaitingReason::Answer))
+    {
+        return Ok(None);
+    }
+    if reason == Some(WaitingReason::Captcha)
+        && bound_challenge_pending(ctx, profile_id, run_id, ctx.now())?
     {
         return Ok(None);
     }
@@ -1143,9 +1393,9 @@ pub(super) async fn reconcile_waiting_unknown_quiz(
 }
 
 /// 控制面 `run resume` 会先把 waiting 抢占为 running 再进 worker；此处对已持有租约的
-/// “提交 POST 后结果未知或 commit_pass 事务失败且停在 QuizSubmit/QuizCaptcha”做只读
+/// “提交 POST 后结果未知或 commit_pass 事务失败（含旧版本遗留 phase=failed）”做只读
 /// 卡片对账：确认通过才完成，明确未通过才回落 waiting(answer,cause=reconciled)，
-/// 无法判读则静默放回 waiting(captcha)，绝不重放旧写。
+/// 无法判读则放回等待，绝不重放旧写。
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn reconcile_running_unknown_quiz(
     ctx: &mut Context,
@@ -1156,11 +1406,7 @@ pub(super) async fn reconcile_running_unknown_quiz(
     lease: &LeaseHeartbeat,
     state: &mut StudyState,
 ) -> Result<JobStatus, KernelError> {
-    if !matches!(
-        state.phase,
-        StudyPhase::QuizSubmit | StudyPhase::QuizCaptcha
-    ) || !quiz_submit_unknown(ctx, profile_id, state)?
-    {
+    if !quiz_submit_unknown(ctx, profile_id, state)? {
         return job_status(ctx, profile_id, run_id);
     }
     let Some(quiz) = state.quiz.clone() else {
@@ -1178,7 +1424,7 @@ pub(super) async fn reconcile_running_unknown_quiz(
     let prefix = business_key_prefix(&state.course.course_id, &quiz.task_point_key);
     let intents = {
         let tx = ctx.store.begin_immediate()?;
-        crate::packs::study::tx::prefix_intents_in_tx(&tx, profile_id, &prefix)?
+        study_tx::prefix_intents_in_tx(&tx, profile_id, &prefix)?
     };
     let Some((_gen, key, last_state, _digest)) = intents.last().cloned() else {
         return job_status(ctx, profile_id, run_id);
@@ -1205,14 +1451,13 @@ pub(super) async fn reconcile_running_unknown_quiz(
             let now = ctx.now();
             let all_passed = {
                 let tx = ctx.store.begin_immediate()?;
-                let current =
-                    run_in(&tx, run_id)?.ok_or_else(|| KernelError::internal("找不到 run"))?;
+                let current = study_tx::load_run(&tx, run_id)?;
                 if !has_valid_lease(&current, owner, now) {
                     return Err(map_run_error(RunError::LeaseLost {
                         run_id: run_id.to_string(),
                     }));
                 }
-                crate::packs::study::tx::resolve_intent_in_tx(
+                study_tx::resolve_intent_in_tx(
                     &tx,
                     profile_id,
                     &key,
@@ -1222,20 +1467,8 @@ pub(super) async fn reconcile_running_unknown_quiz(
                 )?;
                 let mut values = RunUpdate::from_run(&current);
                 values.checkpoint = &text;
-                let changed = update_run_if_leased_in(
-                    &tx,
-                    run_id,
-                    StoreRunState::Running,
-                    owner,
-                    &values,
-                    now,
-                )?;
-                if !changed {
-                    return Err(map_run_error(RunError::LeaseLost {
-                        run_id: run_id.to_string(),
-                    }));
-                }
-                tx.commit().map_err(crate::packs::study::tx::db_err)?;
+                study_tx::update_leased(&tx, run_id, owner, &values, now)?;
+                study_tx::commit(tx)?;
                 let mut runs = Runs::new(&mut ctx.store, &ctx.config.notify);
                 if state.all_passed() {
                     runs.complete(run_id, owner, Some(state.result_value()), None, now)
@@ -1265,14 +1498,13 @@ pub(super) async fn reconcile_running_unknown_quiz(
             let text = state.encode()?;
             let now = ctx.now();
             let tx = ctx.store.begin_immediate()?;
-            let current =
-                run_in(&tx, run_id)?.ok_or_else(|| KernelError::internal("找不到 run"))?;
+            let current = study_tx::load_run(&tx, run_id)?;
             if !has_valid_lease(&current, owner, now) {
                 return Err(map_run_error(RunError::LeaseLost {
                     run_id: run_id.to_string(),
                 }));
             }
-            crate::packs::study::tx::resolve_intent_in_tx(
+            study_tx::resolve_intent_in_tx(
                 &tx,
                 profile_id,
                 &key,
@@ -1282,8 +1514,7 @@ pub(super) async fn reconcile_running_unknown_quiz(
             )?;
             let mut values = RunUpdate::from_run(&current);
             values.state = StoreRunState::Waiting;
-            values.waiting_reason =
-                Some(crate::packs::study::tx::reason_to_store(PauseKind::Answer));
+            values.waiting_reason = Some(study_tx::reason_to_store(PauseKind::Answer));
             values.not_before = None;
             values.checkpoint = &text;
             values.result = None;
@@ -1308,8 +1539,7 @@ pub(super) async fn reconcile_running_unknown_quiz(
                 &ctx.config.notify,
                 now,
             )?;
-            tx.commit().map_err(crate::packs::study::tx::db_err)?;
-            crate::kernel::events::notify_event_written();
+            study_tx::commit_notify(tx)?;
             job_status(ctx, profile_id, run_id)
         }
         None => {
@@ -1339,9 +1569,6 @@ pub async fn resume_study_run(
     }
     match run.state {
         StoreRunState::Failed => reconcile_failed_study(ctx, profile_id, run_id).await,
-        StoreRunState::Waiting if run.waiting_reason == Some(WaitingReason::Answer) => {
-            job_status(ctx, profile_id, run_id)
-        }
         StoreRunState::Waiting => {
             if let Some(status) = reconcile_waiting_unknown_quiz(ctx, profile_id, run_id).await? {
                 // 对账确认通过且还有后续任务点：run 已置回 running 并清租约，直接继续执行，
@@ -1350,6 +1577,9 @@ pub async fn resume_study_run(
                     return run_study_with_resume(ctx, profile_id, run_id).await;
                 }
                 return Ok(status);
+            }
+            if run.waiting_reason == Some(WaitingReason::Answer) {
+                return job_status(ctx, profile_id, run_id);
             }
             let reason = run.waiting_reason;
             if matches!(reason, Some(WaitingReason::Manual | WaitingReason::Auth)) {
@@ -1398,7 +1628,7 @@ fn persist_migrated_checkpoint(
     if !changed {
         return Ok(());
     }
-    tx.commit().map_err(crate::packs::study::tx::db_err)?;
+    study_tx::commit(tx)?;
     Ok(())
 }
 
@@ -1410,21 +1640,26 @@ async fn reconcile_failed_study(
     reconcile_quiz_unknown(ctx, profile_id, run_id, false).await
 }
 
-/// 只读对账的统一实现：`from_waiting_captcha=false` 对账 `failed(WriteUnknown)`；
-/// `true` 对账无开放 challenge 且写意图未知的 `waiting(captcha)`（只读卡片，不重放旧写）。
+/// 只读对账的统一实现：`from_waiting=false` 对账 `failed(WriteUnknown)`；
+/// `from_waiting=true` 对账无开放 challenge 且写意图未知的 `waiting(captcha)` /
+/// `waiting(answer)`（只读卡片，不重放旧写）。
 async fn reconcile_quiz_unknown(
     ctx: &mut Context,
     profile_id: i64,
     run_id: &str,
-    from_waiting_captcha: bool,
+    from_waiting: bool,
 ) -> Result<JobStatus, KernelError> {
     let run = {
         let runs = Runs::new(&mut ctx.store, &ctx.config.notify);
         runs.get_for_profile(profile_id, run_id)
             .map_err(map_run_error)?
     };
-    let expected = if from_waiting_captcha {
-        if run.state != StoreRunState::Waiting || run.waiting_reason != Some(WaitingReason::Captcha)
+    let expected = if from_waiting {
+        if run.state != StoreRunState::Waiting
+            || !matches!(
+                run.waiting_reason,
+                Some(WaitingReason::Captcha | WaitingReason::Answer)
+            )
         {
             return job_status(ctx, profile_id, run_id);
         }
@@ -1455,7 +1690,7 @@ async fn reconcile_quiz_unknown(
     let prefix = business_key_prefix(&state.course.course_id, &quiz.task_point_key);
     let intents = {
         let tx = ctx.store.begin_immediate()?;
-        crate::packs::study::tx::prefix_intents_in_tx(&tx, profile_id, &prefix)?
+        study_tx::prefix_intents_in_tx(&tx, profile_id, &prefix)?
     };
     let Some((_gen, key, last_state, _digest)) = intents.last().cloned() else {
         return job_status(ctx, profile_id, run_id);
@@ -1516,13 +1751,12 @@ async fn reconcile_quiz_unknown(
             let text = state.encode()?;
             let now = ctx.now();
             let tx = ctx.store.begin_immediate()?;
-            let current =
-                run_in(&tx, run_id)?.ok_or_else(|| KernelError::internal("找不到 run"))?;
+            let current = study_tx::load_run(&tx, run_id)?;
             if current.state != expected {
                 drop(tx);
                 return job_status(ctx, profile_id, run_id);
             }
-            crate::packs::study::tx::resolve_intent_in_tx(
+            study_tx::resolve_intent_in_tx(
                 &tx,
                 profile_id,
                 &key,
@@ -1539,7 +1773,7 @@ async fn reconcile_quiz_unknown(
             let mut wrote_event = false;
             if state.all_passed() {
                 values.state = StoreRunState::Done;
-                let result_text = crate::packs::study::tx::result_json(&state.result_value())?;
+                let result_text = study_tx::result_json(&state.result_value())?;
                 values.result = Some(&result_text);
                 let changed = crate::kernel::store::runs::update_run_if_state_in(
                     &tx, run_id, expected, &values, now,
@@ -1566,7 +1800,7 @@ async fn reconcile_quiz_unknown(
                     return Err(KernelError::new(ErrorCode::Conflict, "run 状态已变化"));
                 }
             }
-            tx.commit().map_err(crate::packs::study::tx::db_err)?;
+            study_tx::commit(tx)?;
             if wrote_event {
                 crate::kernel::events::notify_event_written();
             }
@@ -1579,13 +1813,12 @@ async fn reconcile_quiz_unknown(
             let text = state.encode()?;
             let now = ctx.now();
             let tx = ctx.store.begin_immediate()?;
-            let current =
-                run_in(&tx, run_id)?.ok_or_else(|| KernelError::internal("找不到 run"))?;
+            let current = study_tx::load_run(&tx, run_id)?;
             if current.state != expected {
                 drop(tx);
                 return job_status(ctx, profile_id, run_id);
             }
-            crate::packs::study::tx::resolve_intent_in_tx(
+            study_tx::resolve_intent_in_tx(
                 &tx,
                 profile_id,
                 &key,
@@ -1618,8 +1851,7 @@ async fn reconcile_quiz_unknown(
                 &ctx.config.notify,
                 now,
             )?;
-            tx.commit().map_err(crate::packs::study::tx::db_err)?;
-            crate::kernel::events::notify_event_written();
+            study_tx::commit_notify(tx)?;
             job_status(ctx, profile_id, run_id)
         }
         None => {

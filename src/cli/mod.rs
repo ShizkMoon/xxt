@@ -1,34 +1,33 @@
 //! v2 CLI：只输出 JSON（或 NDJSON），稳定退出码；命令树按设计 §6。
 
-pub mod output;
-
+macro_rules! ojson {
+    ($($tt:tt)*) => { serde_json::json!({ $($tt)* }) };
+}
+macro_rules! fail {
+    ($e:expr $(,)?) => {
+        return Err($e)
+    };
+}
 mod admin;
 mod agent_run;
+mod cookie_import;
 mod execute;
 mod input;
 pub(crate) mod local;
+pub mod output;
 pub(crate) mod remote;
-
-use std::path::PathBuf;
-
-use clap::{Parser, Subcommand, ValueEnum};
-
 use crate::kernel::error::KernelError;
-
-/// 退出码与错误信封边界：`main` 只处理这两种结果。
+use clap::{Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
 pub enum CliError {
-    /// 新内核错误：stdout 写 `xxt.error/v1`，退出码由 `KernelError::exit_code` 给出。
     Kernel(KernelError),
-    /// 已自行输出结果（或 `agent run` 只允许 stderr 诊断）的退出码。
     Silent(u8),
 }
-
 impl From<KernelError> for CliError {
     fn from(error: KernelError) -> Self {
         Self::Kernel(error)
     }
 }
-
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "xxt",
@@ -37,144 +36,99 @@ impl From<KernelError> for CliError {
     disable_help_subcommand = true
 )]
 pub struct Cli {
-    /// 目标 profile：数字 id，或 profiles.name / phone 的唯一匹配。
     #[arg(long, global = true)]
     pub profile: Option<String>,
-
-    /// 数据目录（默认 XXT_HOME 或平台数据目录）。
     #[arg(long = "data-dir", global = true)]
     pub data_dir: Option<PathBuf>,
-
-    /// 配置文件路径（TOML）。
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
-
-    /// 远程服务基址；给出后走 HTTP API。
     #[arg(long, global = true)]
     pub server: Option<String>,
-
-    /// 远程 API key 文件（或环境变量 XXT_API_KEY）。
     #[arg(long = "key-file", global = true)]
     pub key_file: Option<PathBuf>,
-
-    /// 允许对非回环地址使用明文 HTTP（serve / 远程客户端）。
     #[arg(long = "allow-insecure", global = true)]
     pub allow_insecure: bool,
-
-    /// 兼容旧脚本的隐藏空操作；v2 默认始终输出 JSON。
     #[arg(long, global = true, hide = true)]
     pub json: bool,
-
     #[command(subcommand)]
     pub command: Command,
 }
-
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
-    /// 登录并保存加密会话。
     Login {
+        #[arg(long, required_unless_present = "cookie_file")]
+        phone: Option<String>,
+        #[arg(long = "cookie-file", value_name = "PATH")]
+        cookie_file: Option<PathBuf>,
         #[arg(long)]
-        phone: String,
+        replace: bool,
     },
-
-    /// 账号状态。
     Account {
         #[command(subcommand)]
         command: AccountCommand,
     },
-
-    /// 本机 / 服务自检。
     Doctor {
         #[arg(long)]
         probe: bool,
     },
-
-    /// 课程、资料与资产物化。
     Course {
         #[command(subcommand)]
         command: CourseCommand,
     },
-
-    /// 作业列表、详情、结果、题目、文件与提交。
     Homework {
         #[command(subcommand)]
         command: HomeworkCommand,
     },
-
-    /// 学习 run 与 quiz 认领/作答。
     Study {
         #[command(subcommand)]
         command: StudyCommand,
     },
-
-    /// run 状态与续跑。
     Run {
         #[command(subcommand)]
         command: RunCommand,
     },
-
-    /// 事件长轮询。
     Events {
         #[command(subcommand)]
         command: EventsCommand,
     },
-
-    /// challenge 待解列表与答案提交。
     Captcha {
         #[command(subcommand)]
         command: CaptchaCommand,
     },
-
-    /// 签到列表、服务端允许的签到与 profile 位置。
     Checkin {
         #[command(subcommand)]
         command: CheckinCommand,
     },
-
-    /// 输出命令清单。
     Manifest,
-
-    /// 输出指定命令的输入/输出 JSON Schema。
-    Schema { id: String },
-
-    /// 临时目录清理。
+    Schema {
+        id: String,
+    },
     Temp {
         #[command(subcommand)]
         command: TempCommand,
     },
-
-    /// 启动本机 HTTP 服务。
     Serve {
         #[arg(long, value_enum, default_value_t = MetricsMode::On)]
         metrics: MetricsMode,
     },
-
-    /// 本机 API key 管理。
     Key {
         #[command(subcommand)]
         command: KeyCommand,
     },
-
-    /// 通知测试。
     Notify {
         #[command(subcommand)]
         command: NotifyCommand,
     },
-
-    /// 本机 Agent runner。
     Agent {
         #[command(subcommand)]
         command: AgentCommand,
     },
-
-    /// 启动 MCP stdio 服务端（JSON-RPC 2.0）。
     Mcp,
-
-    /// 隐藏 worker 入口（不进 manifest / help）。
     #[command(name = "__worker", hide = true)]
-    Worker { run_id: String },
+    Worker {
+        run_id: String,
+    },
 }
-
 #[derive(Debug, Clone, Subcommand)]
 pub enum AccountCommand {
     Status {
@@ -182,7 +136,6 @@ pub enum AccountCommand {
         probe: bool,
     },
 }
-
 #[derive(Debug, Clone, Subcommand)]
 pub enum CourseCommand {
     List {
@@ -221,7 +174,6 @@ pub enum CourseCommand {
         detach: bool,
     },
 }
-
 #[derive(Debug, Clone, Subcommand)]
 pub enum HomeworkCommand {
     List {
@@ -274,7 +226,6 @@ pub enum HomeworkCommand {
         yes: bool,
     },
 }
-
 #[derive(Debug, Clone, Subcommand)]
 pub enum StudyCommand {
     Start {
@@ -313,7 +264,6 @@ pub enum StudyCommand {
         reason: Option<String>,
     },
 }
-
 #[derive(Debug, Clone, Subcommand)]
 pub enum RunCommand {
     Status {
@@ -327,7 +277,6 @@ pub enum RunCommand {
         run: String,
     },
 }
-
 #[derive(Debug, Clone, Subcommand)]
 pub enum EventsCommand {
     Wait {
@@ -339,7 +288,6 @@ pub enum EventsCommand {
         timeout: Option<u32>,
     },
 }
-
 #[derive(Debug, Clone, Subcommand)]
 pub enum CaptchaCommand {
     Pending {
@@ -352,7 +300,6 @@ pub enum CaptchaCommand {
         input: String,
     },
 }
-
 #[derive(Debug, Clone, Subcommand)]
 pub enum CheckinCommand {
     List {
@@ -373,7 +320,6 @@ pub enum CheckinCommand {
         address: Option<String>,
     },
 }
-
 #[derive(Debug, Clone, Subcommand)]
 pub enum TempCommand {
     Clean {
@@ -383,7 +329,6 @@ pub enum TempCommand {
         dry_run: bool,
     },
 }
-
 #[derive(Debug, Clone, Subcommand)]
 pub enum KeyCommand {
     Create {
@@ -397,12 +342,10 @@ pub enum KeyCommand {
         id: String,
     },
 }
-
 #[derive(Debug, Clone, Subcommand)]
 pub enum NotifyCommand {
     Test { channel: Option<String> },
 }
-
 #[derive(Debug, Clone, Subcommand)]
 pub enum AgentCommand {
     Run {
@@ -416,13 +359,11 @@ pub enum AgentCommand {
         driver_args: Vec<String>,
     },
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ListViewArg {
     Brief,
     Full,
 }
-
 impl ListViewArg {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -431,21 +372,17 @@ impl ListViewArg {
         }
     }
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum AgentDriverArg {
     Pi,
     Codex,
     Command,
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum MetricsMode {
     On,
     Off,
 }
-
-/// 解析并执行一次 CLI 调用。
 pub async fn run(cli: &Cli) -> Result<(), CliError> {
     execute::run(cli).await
 }

@@ -386,8 +386,31 @@ fn map_temp_error(err: TempError) -> KernelError {
             ErrorCode::ValidationFailed,
             format!("不安全的路径组件：{message}"),
         ),
-        TempError::Io { path, source } => {
-            KernelError::internal(format!("清理临时目录失败（{path}）：{source}"))
+        TempError::Io { source, .. } => {
+            KernelError::internal(format!("清理临时目录失败（io:{}）", source.kind()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn map_temp_error_redacts_io_path() {
+        let secret = "C:\\secret\\temp\\xxt\\assets\\7";
+        let err = TempError::Io {
+            path: secret.to_string(),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        };
+        let mapped = map_temp_error(err);
+        assert_eq!(mapped.code(), ErrorCode::Internal);
+        assert!(
+            mapped
+                .message()
+                .contains("清理临时目录失败（io:permission denied）"),
+            "{}",
+            mapped.message()
+        );
+        assert!(!mapped.message().contains(secret));
     }
 }

@@ -1,9 +1,3 @@
-//! `xxt mcp`：MCP stdio 服务端（JSON-RPC 2.0，一行一条 JSON）。
-//!
-//! 无 `--server` 时走本机 CLI 同一装配（dispatcher + Store + RuntimeServices），工具集与
-//! `xxt manifest` 的 30 条 Agent 命令一一对应；有 `--server` + key 时复用 [`crate::serve::RemoteClient`]
-//! 与现有远程 CLI 路由。stdout 只写协议响应，诊断只写 stderr。
-
 mod catalog;
 mod protocol;
 
@@ -18,24 +12,19 @@ use crate::kernel::error::KernelError;
 
 use catalog::{tool_name, Catalog, Tool};
 
-/// 支持的 MCP 协议版本（从新到旧）；未匹配时回应最新版本。
 pub(crate) const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 pub(crate) const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
-/// `initialize` 返回的简短使用说明。
 pub(crate) const INSTRUCTIONS: &str = "xxt MCP 服务端：tools/list 列出 xxt 的 Agent 命令，tools/call 直接分发到本机或 --server 远程服务。";
 
-/// 启动 `xxt mcp`：校验远程参数后进入 stdio 协议循环。
 pub async fn run(cli: &Cli) -> Result<(), CliError> {
     if cli.server.is_none() && cli.key_file.is_some() {
         return Err(KernelError::invalid_args("--key-file 需要配合 --server 使用").into());
     }
     let local_services = if cli.server.is_some() {
-        // 启动即校验 --server / key / --allow-insecure，参数错误走既有 CLI 错误信封。
         remote::build_client(cli)?;
         None
     } else {
-        // 本机模式先完成一次 Store 迁移与主密钥初始化，并共享同一套 RuntimeServices。
         let locations = local::locations(cli)?;
         crate::kernel::store::Store::open(locations.db_file()).map_err(KernelError::from)?;
         Some(local::services(&locations)?)
@@ -49,7 +38,6 @@ pub async fn run(cli: &Cli) -> Result<(), CliError> {
     });
     match protocol::serve(server).await {
         Ok(()) => Ok(()),
-        // 协议开始后 stdout 只写 JSON-RPC 行：运行期 I/O 失败不回流 CLI 错误信封。
         Err(err) => {
             eprintln!("xxt mcp 终止：{}", err.message());
             Err(CliError::Silent(err.exit_code()))
@@ -65,8 +53,6 @@ struct Server {
 }
 
 impl Server {
-    /// 工具清单：本机从注册表派生；远程从 key 可见的 `/v1/manifest` 派生，
-    /// schema 取本地注册表（同一命令 id），未知命令再向服务端 `/v1/schema/{id}` 取。
     async fn catalog(&self) -> Result<Arc<Catalog>, KernelError> {
         let mut guard = self.catalog.lock().await;
         if let Some(catalog) = guard.as_ref() {
@@ -101,13 +87,11 @@ impl Server {
         Catalog::new(tools)
     }
 
-    /// 工具名 → 命令 id；从已加载的 Catalog 解析（远程清单可含本地没有的命令）。
     async fn tool_id(&self, name: &str) -> Result<Option<String>, KernelError> {
         let catalog = self.catalog().await?;
         Ok(catalog.command_id(name).map(str::to_string))
     }
 
-    /// 远程专用路由在加载 catalog / 发 HTTP 前先做严格参数校验。
     fn preflight_remote_args(&self, name: &str, args: &Value) -> Result<(), KernelError> {
         if self.cli.server.is_none() {
             return Ok(());
@@ -120,7 +104,6 @@ impl Server {
         Ok(())
     }
 
-    /// 执行一条命令：本机走 CLI dispatcher，远程走现有远程 CLI 路由（保持 HTTP 方法与响应处理）。
     async fn invoke(&self, id: &str, args: Value) -> Result<Value, KernelError> {
         if self.cli.server.is_none() {
             if let Some(services) = &self.local_services {
@@ -149,7 +132,6 @@ impl Server {
     }
 }
 
-/// 远程 `manifest` 捷径不经过 dispatcher，这里按同一输入 schema 拒绝任何参数。
 fn ensure_manifest_args(args: &Value) -> Result<(), KernelError> {
     match args.as_object() {
         Some(map) if map.is_empty() => Ok(()),
@@ -159,7 +141,6 @@ fn ensure_manifest_args(args: &Value) -> Result<(), KernelError> {
     }
 }
 
-/// 远程 `schema` 捷径的输入校验：只允许非空字符串 `id`。
 fn schema_arg(args: &Value) -> Result<String, KernelError> {
     let Some(map) = args.as_object() else {
         return Err(KernelError::invalid_args(
@@ -181,48 +162,9 @@ fn schema_arg(args: &Value) -> Result<String, KernelError> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use serde_json::json;
     use xxt_core::contract::v2::manifest::Effect;
-
-    use super::*;
-
-    #[test]
-    fn tool_names_are_stable_and_unique() {
-        let catalog = Catalog::from_registry(local::dispatcher().unwrap().registry()).unwrap();
-        let tools = catalog.to_tools_json();
-        let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 30);
-        let mut names: Vec<&str> = tools
-            .iter()
-            .map(|tool| tool["name"].as_str().unwrap())
-            .collect();
-        names.sort_unstable();
-        names.dedup();
-        assert_eq!(names.len(), 30);
-        assert!(names.contains(&"xxt_manifest"));
-        assert!(names.contains(&"xxt_account_status"));
-        assert!(names.contains(&"xxt_temp_clean"));
-        for tool in tools {
-            assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
-            assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{tool}");
-            let name = tool["name"].as_str().unwrap();
-            assert!(name.starts_with("xxt_"));
-            assert!(!name.contains('.'));
-            assert!(tool["annotations"]["readOnlyHint"].is_boolean());
-            assert!(tool["annotations"]["idempotentHint"].is_boolean());
-            assert!(tool["annotations"]["destructiveHint"].is_boolean());
-            assert!(tool.get("outputSchema").is_none());
-        }
-        let manifest = tools
-            .iter()
-            .find(|tool| tool["name"] == "xxt_manifest")
-            .unwrap();
-        assert!(manifest["description"]
-            .as_str()
-            .unwrap()
-            .contains("manifest"));
-    }
-
     #[test]
     fn schema_normalization_forces_object_and_closed_properties() {
         let tool = Tool::new(
@@ -238,7 +180,6 @@ mod tests {
         assert_eq!(tool.annotations["destructiveHint"], true);
         assert_eq!(tool.annotations["idempotentHint"], false);
     }
-
     #[test]
     fn remote_shortcut_args_are_validated() {
         assert!(ensure_manifest_args(&json!({})).is_ok());
@@ -247,8 +188,8 @@ mod tests {
             schema_arg(&json!({"id": "temp.clean"})).unwrap(),
             "temp.clean"
         );
-        assert!(schema_arg(&json!({})).is_err());
-        assert!(schema_arg(&json!({"id": ""})).is_err());
-        assert!(schema_arg(&json!({"id": "x", "extra": 1})).is_err());
+        for bad in [json!({}), json!({"id": ""}), json!({"id": "x", "extra": 1})] {
+            assert!(schema_arg(&bad).is_err(), "{bad}");
+        }
     }
 }

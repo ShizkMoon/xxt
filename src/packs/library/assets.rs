@@ -5,21 +5,10 @@
 //! 配额 / 幂等复用）以及 `xxt.asset-manifest/v1` 组装。manifest 不含 objectid、签名 URL
 //! 或服务器路径；`path` 只在 `InvocationSource::Local` 时输出。
 
-use std::collections::{HashSet, VecDeque};
-use std::fs::File;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use serde::{Deserialize, Serialize};
-use serde_json::json;
-use xxt_core::contract::v2::manifest::PauseKind;
-use xxt_core::contract::v2::{
-    AssetManifest, AssetManifestVersion, AssetRole, AssetStats, AssetStatus, ErrorCode, JobStatus,
-    ManifestAsset, ManifestSource, RunKind,
-};
-
+use super::common::{resolve_course, resolve_work_item};
 use crate::chaoxing::{MediaFetchError, Platform};
 use crate::kernel::cas::{Cas, CasError};
+use crate::kernel::challenge::Challenges;
 use crate::kernel::dispatcher::{Context, InvocationSource};
 use crate::kernel::error::KernelError;
 use crate::kernel::runs::{
@@ -31,15 +20,19 @@ use crate::kernel::store::{
 use crate::kernel::temp::{TempError, TempRoot};
 use crate::proto::model::{AssetRef, AssetRole as ProtoRole, AssetSource, Course, Material};
 use crate::proto::session::download::{filename_from_disposition, sanitize_filename};
-
-use super::common::{resolve_course, resolve_work_item};
-
+use serde::{Deserialize, Serialize};
+use std::collections::{HashSet, VecDeque};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use xxt_core::contract::v2::manifest::PauseKind;
+use xxt_core::contract::v2::{
+    AssetManifest, AssetManifestVersion, AssetRole, AssetStats, AssetStatus, ChallengeAsset,
+    ErrorCode, JobStatus, ManifestAsset, ManifestSource, RunKind,
+};
 const MATERIAL_DOWNLOAD_DEPTH: u32 = 4;
 const RISK_WAIT_FALLBACK_SECS: i64 = 60;
-
 static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// 一次物化的业务输入（也是 checkpoint 的状态）。只存定位信息，不存页面、答案或令牌。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MaterializeTask {
@@ -57,14 +50,12 @@ pub enum MaterializeTask {
         index: u32,
     },
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MaterializeCheckpoint {
     version: u8,
     task: MaterializeTask,
 }
-
 fn checkpoint_json(task: &MaterializeTask) -> Result<String, KernelError> {
     let checkpoint = MaterializeCheckpoint {
         version: 1,
@@ -73,26 +64,20 @@ fn checkpoint_json(task: &MaterializeTask) -> Result<String, KernelError> {
     serde_json::to_string(&checkpoint)
         .map_err(|err| KernelError::internal(format!("materialize checkpoint 序列化失败：{err}")))
 }
-
 fn parse_checkpoint(value: serde_json::Value) -> Result<MaterializeTask, KernelError> {
     let checkpoint: MaterializeCheckpoint = serde_json::from_value(value).map_err(|_| {
         KernelError::new(ErrorCode::ValidationFailed, "materialize checkpoint 无效")
     })?;
     if checkpoint.version != 1 {
-        return Err(KernelError::new(
-            ErrorCode::ValidationFailed,
-            "materialize checkpoint 版本不受支持",
-        ));
+        fail! { KernelError::new(ErrorCode::ValidationFailed, "materialize checkpoint 版本不受支持",) };
     }
     Ok(checkpoint.task)
 }
-
 fn task_input_digest(task: &MaterializeTask) -> Result<String, KernelError> {
     let value = serde_json::to_value(task)
         .map_err(|err| KernelError::internal(format!("materialize 输入序列化失败：{err}")))?;
     input_digest(&value).map_err(KernelError::from)
 }
-
 /// `--detach` 路径：幂等创建或复用活跃 materialize run，立即返回 `job-status`。
 pub async fn create_materialize_run(
     ctx: &mut Context,
@@ -118,14 +103,6 @@ pub async fn create_materialize_run(
     let runs = Runs::new(&mut ctx.store, &ctx.config.notify);
     Ok(runs.job_status(profile_id, &run_id)?)
 }
-
-/// 可被未来 `__worker` / serve supervisor 调用的 executor：从 checkpoint 继续物化。
-///
-/// - `done`：直接返回 `job-status`（带 `result=asset-manifest`）；
-/// - `waiting(rate|window)` 且到点：恢复租约继续；未到点直接返回等待状态；
-/// - `waiting(captcha|auth|manual|answer)`：返回等待状态，等待外部推进；
-/// - `running`：获取 worker 租约（被占用返回 `RunBusy`）；完成写 result，限流/挑战
-///   落 `waiting`，其余错误标 `failed` 并返回原错误。
 pub async fn run_materialize(
     ctx: &mut Context,
     profile_id: i64,
@@ -189,8 +166,13 @@ pub async fn run_materialize(
         };
         (task, checkpoint_text)
     };
-
     let result = materialize_task(ctx, profile_id, &task, local).await;
+    if let Err(err) = &result {
+        if err.code() == ErrorCode::Captcha {
+            return pause_materialize_captcha(ctx, profile_id, run_id, owner, &checkpoint_text)
+                .await;
+        }
+    }
     let finished_at = ctx.now();
     let mut runs = Runs::new(&mut ctx.store, &ctx.config.notify);
     match result {
@@ -199,9 +181,7 @@ pub async fn run_materialize(
                 Ok(value) => value,
                 Err(err) => {
                     let _ = runs.fail(run_id, Some(owner), None, finished_at);
-                    return Err(KernelError::internal(format!(
-                        "asset-manifest 序列化失败：{err}"
-                    )));
+                    fail! { KernelError::internal(format! ("asset-manifest 序列化失败：{err}"),) };
                 }
             };
             runs.complete(run_id, owner, Some(value), None, finished_at)
@@ -213,12 +193,6 @@ pub async fn run_materialize(
                 let not_before = risk_not_before(&err, finished_at);
                 let req = WaitRequest::new(run_id, owner, PauseKind::Rate)
                     .with_not_before(not_before)
-                    .with_checkpoint(checkpoint_text);
-                runs.wait(req, finished_at).map_err(map_run_error)?;
-                Ok(runs.job_status(profile_id, run_id)?)
-            }
-            ErrorCode::Captcha => {
-                let req = WaitRequest::new(run_id, owner, PauseKind::Captcha)
                     .with_checkpoint(checkpoint_text);
                 runs.wait(req, finished_at).map_err(map_run_error)?;
                 Ok(runs.job_status(profile_id, run_id)?)
@@ -236,8 +210,105 @@ pub async fn run_materialize(
         },
     }
 }
-
-/// 同步物化：直接执行一次，不创建 durable run。
+async fn pause_materialize_captcha(
+    ctx: &mut Context,
+    profile_id: i64,
+    run_id: &str,
+    owner: &str,
+    checkpoint: &str,
+) -> Result<JobStatus, KernelError> {
+    let plan = match plan_materialize_challenge(ctx, profile_id, run_id).await {
+        Ok(plan) => plan,
+        Err(err) => {
+            let now = ctx.now();
+            let mut runs = Runs::new(&mut ctx.store, &ctx.config.notify);
+            match err.code() {
+                ErrorCode::Auth => {
+                    let req = WaitRequest::new(run_id, owner, PauseKind::Auth)
+                        .with_checkpoint(checkpoint);
+                    runs.wait(req, now).map_err(map_run_error)?;
+                    return Ok(runs.job_status(profile_id, run_id)?);
+                }
+                ErrorCode::RiskControl | ErrorCode::RateLimited => {
+                    let not_before = risk_not_before(&err, now);
+                    let req = WaitRequest::new(run_id, owner, PauseKind::Rate)
+                        .with_not_before(not_before)
+                        .with_checkpoint(checkpoint);
+                    runs.wait(req, now).map_err(map_run_error)?;
+                    return Ok(runs.job_status(profile_id, run_id)?);
+                }
+                _ => {
+                    let _ = runs.fail(run_id, Some(owner), err.next().cloned(), now);
+                    return Err(err);
+                }
+            }
+        }
+    };
+    let now = ctx.now();
+    let services = ctx.require_services()?;
+    let secrets = std::sync::Arc::clone(&services.secrets);
+    crate::packs::study::tx::wait_run(
+        &mut ctx.store,
+        &ctx.config.notify,
+        &secrets,
+        run_id,
+        owner,
+        checkpoint,
+        PauseKind::Captcha,
+        None,
+        None,
+        None,
+        &[],
+        Some(&plan),
+        true,
+        now,
+    )?;
+    let runs = Runs::new(&mut ctx.store, &ctx.config.notify);
+    Ok(runs.job_status(profile_id, run_id)?)
+}
+async fn plan_materialize_challenge(
+    ctx: &mut Context,
+    profile_id: i64,
+    run_id: &str,
+) -> Result<crate::packs::study::tx::AntispiderPlan, KernelError> {
+    let scope = format!("materialize.antispider:{run_id}");
+    let services = ctx.require_services()?;
+    let platform = std::sync::Arc::clone(&services.platform);
+    let secrets = std::sync::Arc::clone(&services.secrets);
+    let now = ctx.now();
+    let existing = {
+        let mut challenges = Challenges::new(&mut ctx.store, &secrets);
+        challenges.reap(now)?;
+        challenges.list_open(Some(profile_id), Some(run_id), now)?
+    };
+    if !existing.is_empty() {
+        return Ok(crate::packs::study::tx::AntispiderPlan { scope, asset: None });
+    }
+    let name = format!("antispider-{}.png", crate::kernel::random_hex(8));
+    ctx.temp.staging_scope_dir(profile_id).map_err(temp_error)?;
+    let path = ctx
+        .temp
+        .staging_path(profile_id, &name)
+        .map_err(temp_error)?;
+    let bytes = platform
+        .antispider_captcha_image(&mut ctx.store, profile_id, &path)
+        .await?;
+    let outcome = Cas::new(ctx.temp.clone())
+        .put_bytes(Some(profile_id), &bytes, None)
+        .map_err(cas_error)?;
+    if outcome.blob.mime != "image/png" {
+        fail! { KernelError::new(ErrorCode::Captcha, format!("平台安全校验图片类型异常：{}", outcome.blob.mime),) .with_details(ojson! ("antispider": "captcha_image", "mime": outcome.blob.mime,)) };
+    }
+    Ok(crate::packs::study::tx::AntispiderPlan {
+        scope,
+        asset: Some(ChallengeAsset {
+            sha256: outcome.blob.sha256,
+            mime: outcome.blob.mime,
+            bytes: outcome.blob.bytes,
+            role: Some("image".to_string()),
+        }),
+    })
+}
 pub async fn materialize_sync(
     ctx: &mut Context,
     profile_id: i64,
@@ -246,7 +317,6 @@ pub async fn materialize_sync(
     let local = ctx.source() == InvocationSource::Local;
     materialize_task(ctx, profile_id, &task, local).await
 }
-
 async fn materialize_task(
     ctx: &mut Context,
     profile_id: i64,
@@ -317,7 +387,6 @@ async fn materialize_task(
         }
     }
 }
-
 async fn locate_material(
     platform: &Platform,
     store: &mut Store,
@@ -335,7 +404,6 @@ async fn locate_material(
     }
     Err(material_not_found(course, target))
 }
-
 async fn collect_all_materials(
     platform: &Platform,
     store: &mut Store,
@@ -344,7 +412,6 @@ async fn collect_all_materials(
 ) -> Result<Vec<Material>, KernelError> {
     collect_materials(platform, store, profile_id, course, None).await
 }
-
 async fn collect_materials(
     platform: &Platform,
     store: &mut Store,
@@ -390,9 +457,7 @@ async fn collect_materials(
             if let Some(target) = target {
                 if item.data_id == target {
                     if item.kind == "afolder" {
-                        return Err(KernelError::invalid_args(format!(
-                            "资料 {target} 是文件夹，不能直接下载"
-                        )));
+                        fail! { KernelError::invalid_args(format! ("资料 {target} 是文件夹，不能直接下载"),) };
                     }
                     let mut found = item;
                     found.path = Some(path);
@@ -425,7 +490,6 @@ async fn collect_materials(
         None => Ok(out),
     }
 }
-
 fn material_not_found(course: &Course, target: i64) -> KernelError {
     KernelError::new(
         ErrorCode::NotFound,
@@ -435,7 +499,6 @@ fn material_not_found(course: &Course, target: i64) -> KernelError {
         hint: "运行 xxt course materials 查看资料编号".to_string(),
     })
 }
-
 async fn materialize_material(
     ctx: &mut Context,
     platform: &Platform,
@@ -444,9 +507,16 @@ async fn materialize_material(
     material: &Material,
     local: bool,
 ) -> Result<ManifestAsset, KernelError> {
-    let source = ManifestSource::Material;
-    let role = material_role(&material.kind, &material.name);
-    let filename = clean_filename(&material.name);
+    let seed = AssetSeed {
+        id: material.data_id.to_string(),
+        qid: None,
+        child_id: None,
+        material_id: Some(material.data_id),
+        role: material_role(&material.kind, &material.name),
+        option_key: None,
+        source: ManifestSource::Material,
+        filename: clean_filename(&material.name),
+    };
     let staging = stage_file(&ctx.temp, profile_id, "material")?;
     let _guard = StagingGuard::new(&staging);
     let fetched = match platform
@@ -460,47 +530,11 @@ async fn materialize_material(
         .await
     {
         Ok(fetched) => fetched,
-        Err(MediaFetchError::Item(message)) => {
-            return Ok(failed_asset(AssetSeed {
-                id: material.data_id.to_string(),
-                qid: None,
-                child_id: None,
-                material_id: Some(material.data_id),
-                role,
-                option_key: None,
-                source,
-                filename,
-                error: message,
-            }));
-        }
+        Err(MediaFetchError::Item(message)) => return Ok(seed.failed(message)),
         Err(MediaFetchError::Fatal(err)) => return Err(err),
     };
-    let filename = filename.or_else(|| {
-        fetched
-            .content_disposition
-            .as_deref()
-            .and_then(filename_from_disposition)
-            .and_then(|name| clean_filename(&name))
-    });
-    let blob = cas_put_blob(profile_id, &ctx.temp, &staging, local)?;
-    Ok(ManifestAsset {
-        id: material.data_id.to_string(),
-        qid: None,
-        child_id: None,
-        material_id: Some(material.data_id),
-        role,
-        option_key: None,
-        source,
-        status: AssetStatus::Materialized,
-        filename,
-        mime: Some(blob.mime),
-        bytes: Some(blob.bytes),
-        sha256: Some(blob.sha256),
-        path: blob.path,
-        error: None,
-    })
+    seed.finish(&ctx.temp, profile_id, local, &staging, fetched)
 }
-
 pub(crate) async fn materialize_asset(
     ctx: &mut Context,
     platform: &Platform,
@@ -508,12 +542,19 @@ pub(crate) async fn materialize_asset(
     asset: &AssetRef,
     local: bool,
 ) -> Result<ManifestAsset, KernelError> {
-    let source = match &asset.source {
-        AssetSource::ObjectId { .. } => ManifestSource::ObjectId,
-        AssetSource::DirectUrl { .. } => ManifestSource::DirectUrl,
+    let seed = AssetSeed {
+        id: asset.id.clone(),
+        qid: Some(asset.qid.clone()),
+        child_id: asset.child_id.clone(),
+        material_id: None,
+        role: role_of(asset.role),
+        option_key: asset.option_key.clone(),
+        source: match &asset.source {
+            AssetSource::ObjectId { .. } => ManifestSource::ObjectId,
+            AssetSource::DirectUrl { .. } => ManifestSource::DirectUrl,
+        },
+        filename: asset.filename.as_deref().and_then(clean_filename),
     };
-    let role = role_of(asset.role);
-    let filename = asset.filename.as_deref().and_then(clean_filename);
     let staging = stage_file(&ctx.temp, profile_id, "asset")?;
     let _guard = StagingGuard::new(&staging);
     let fetched = match platform
@@ -521,47 +562,11 @@ pub(crate) async fn materialize_asset(
         .await
     {
         Ok(fetched) => fetched,
-        Err(MediaFetchError::Item(message)) => {
-            return Ok(failed_asset(AssetSeed {
-                id: asset.id.clone(),
-                qid: Some(asset.qid.clone()),
-                child_id: asset.child_id.clone(),
-                material_id: None,
-                role,
-                option_key: asset.option_key.clone(),
-                source,
-                filename,
-                error: message,
-            }));
-        }
+        Err(MediaFetchError::Item(message)) => return Ok(seed.failed(message)),
         Err(MediaFetchError::Fatal(err)) => return Err(err),
     };
-    let filename = filename.or_else(|| {
-        fetched
-            .content_disposition
-            .as_deref()
-            .and_then(filename_from_disposition)
-            .and_then(|name| clean_filename(&name))
-    });
-    let blob = cas_put_blob(profile_id, &ctx.temp, &staging, local)?;
-    Ok(ManifestAsset {
-        id: asset.id.clone(),
-        qid: Some(asset.qid.clone()),
-        child_id: asset.child_id.clone(),
-        material_id: None,
-        role,
-        option_key: asset.option_key.clone(),
-        source,
-        status: AssetStatus::Materialized,
-        filename,
-        mime: Some(blob.mime),
-        bytes: Some(blob.bytes),
-        sha256: Some(blob.sha256),
-        path: blob.path,
-        error: None,
-    })
+    seed.finish(&ctx.temp, profile_id, local, &staging, fetched)
 }
-
 struct AssetSeed {
     id: String,
     qid: Option<String>,
@@ -571,28 +576,60 @@ struct AssetSeed {
     option_key: Option<String>,
     source: ManifestSource,
     filename: Option<String>,
-    error: String,
 }
-
-fn failed_asset(seed: AssetSeed) -> ManifestAsset {
-    ManifestAsset {
-        id: seed.id,
-        qid: seed.qid,
-        child_id: seed.child_id,
-        material_id: seed.material_id,
-        role: seed.role,
-        option_key: seed.option_key,
-        source: seed.source,
-        status: AssetStatus::Failed,
-        filename: seed.filename,
-        mime: None,
-        bytes: None,
-        sha256: None,
-        path: None,
-        error: Some(seed.error),
+impl AssetSeed {
+    fn base(self) -> ManifestAsset {
+        ManifestAsset {
+            id: self.id,
+            qid: self.qid,
+            child_id: self.child_id,
+            material_id: self.material_id,
+            role: self.role,
+            option_key: self.option_key,
+            source: self.source,
+            status: AssetStatus::Failed,
+            filename: self.filename,
+            mime: None,
+            bytes: None,
+            sha256: None,
+            path: None,
+            error: None,
+        }
+    }
+    fn failed(self, error: String) -> ManifestAsset {
+        ManifestAsset {
+            error: Some(error),
+            ..self.base()
+        }
+    }
+    fn finish(
+        self,
+        temp: &TempRoot,
+        profile_id: i64,
+        local: bool,
+        staging: &Path,
+        fetched: crate::chaoxing::FetchedMedia,
+    ) -> Result<ManifestAsset, KernelError> {
+        let filename = self.filename.clone().or_else(|| {
+            fetched
+                .content_disposition
+                .as_deref()
+                .and_then(filename_from_disposition)
+                .and_then(|name| clean_filename(&name))
+        });
+        let blob = cas_put_blob(profile_id, temp, staging, local)?;
+        Ok(ManifestAsset {
+            status: AssetStatus::Materialized,
+            filename,
+            mime: Some(blob.mime),
+            bytes: Some(blob.bytes),
+            sha256: Some(blob.sha256),
+            path: blob.path,
+            error: None,
+            ..self.base()
+        })
     }
 }
-
 fn manifest_from(assets: Vec<ManifestAsset>) -> AssetManifest {
     let requested = u32::try_from(assets.len()).unwrap_or(u32::MAX);
     let mut materialized = 0u32;
@@ -618,14 +655,12 @@ fn manifest_from(assets: Vec<ManifestAsset>) -> AssetManifest {
         },
     }
 }
-
 struct CasBlob {
     sha256: String,
     bytes: u64,
     mime: String,
     path: Option<String>,
 }
-
 fn cas_put_blob(
     profile_id: i64,
     temp: &TempRoot,
@@ -643,7 +678,6 @@ fn cas_put_blob(
         path: local.then(|| outcome.blob.path.display().to_string()),
     })
 }
-
 fn cas_error(err: CasError) -> KernelError {
     match err {
         CasError::Temp(TempError::Io { .. }) | CasError::Io { .. } | CasError::Read(_) => {
@@ -653,7 +687,6 @@ fn cas_error(err: CasError) -> KernelError {
         other => KernelError::from(other),
     }
 }
-
 fn stage_file(temp: &TempRoot, profile_id: i64, prefix: &str) -> Result<PathBuf, KernelError> {
     temp.staging_scope_dir(profile_id).map_err(temp_error)?;
     let name = format!(
@@ -663,7 +696,6 @@ fn stage_file(temp: &TempRoot, profile_id: i64, prefix: &str) -> Result<PathBuf,
     );
     temp.staging_path(profile_id, &name).map_err(temp_error)
 }
-
 fn temp_error(err: TempError) -> KernelError {
     match err {
         TempError::InvalidArgument(message) => KernelError::new(ErrorCode::InvalidArgs, message),
@@ -671,11 +703,9 @@ fn temp_error(err: TempError) -> KernelError {
         TempError::Io { .. } => KernelError::internal("临时目录操作失败"),
     }
 }
-
 struct StagingGuard {
     path: PathBuf,
 }
-
 impl StagingGuard {
     fn new(path: &Path) -> Self {
         Self {
@@ -683,13 +713,11 @@ impl StagingGuard {
         }
     }
 }
-
 impl Drop for StagingGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
 }
-
 fn clean_filename(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -698,7 +726,6 @@ fn clean_filename(raw: &str) -> Option<String> {
         Some(sanitize_filename(trimmed))
     }
 }
-
 fn material_role(kind: &str, name: &str) -> AssetRole {
     let kind = kind.to_ascii_lowercase();
     let extension = name
@@ -716,7 +743,6 @@ fn material_role(kind: &str, name: &str) -> AssetRole {
         AssetRole::Attachment
     }
 }
-
 fn role_of(role: ProtoRole) -> AssetRole {
     match role {
         ProtoRole::StemImage => AssetRole::StemImage,
@@ -725,7 +751,6 @@ fn role_of(role: ProtoRole) -> AssetRole {
         ProtoRole::Attachment => AssetRole::Attachment,
     }
 }
-
 fn risk_not_before(err: &KernelError, now: i64) -> i64 {
     let until_ms = err
         .details()
@@ -734,22 +759,20 @@ fn risk_not_before(err: &KernelError, now: i64) -> i64 {
         .filter(|until| *until > 0);
     let target = match until_ms {
         Some(ms) => (ms + 999).div_euclid(1_000),
-        None => now.saturating_add(RISK_WAIT_FALLBACK_SECS),
+        None => match err.retry_after_s() {
+            Some(after_s) => now.saturating_add(i64::from(after_s)),
+            None => now.saturating_add(RISK_WAIT_FALLBACK_SECS),
+        },
     };
     target.max(now.saturating_add(1))
 }
-
 fn map_run_error(err: RunError) -> KernelError {
     match err {
         RunError::LeaseHeld {
             run_id,
             lease_until,
-        } => KernelError::new(ErrorCode::RunBusy, format!("run {run_id} 正在执行")).with_details(
-            json!({
-                "run_id": run_id,
-                "lease_until": lease_until,
-            }),
-        ),
+        } => KernelError::new(ErrorCode::RunBusy, format!("run {run_id} 正在执行"))
+            .with_details(ojson! ( "run_id": run_id, "lease_until": lease_until, )),
         other => other.into(),
     }
 }

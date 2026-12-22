@@ -9,6 +9,7 @@
 //! [`Sleeper`]，生产默认 30–90 s 抖动。
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,8 +21,8 @@ use xxt_core::contract::v2::{
 
 use crate::chaoxing::platform::proto_error_to_kernel;
 use crate::chaoxing::study::{DocumentJobRequest, ReadingJobRequest};
-use crate::chaoxing::{knowledge_cards_url, MediaReportRequest, Platform};
-use crate::kernel::cas::Cas;
+use crate::chaoxing::{knowledge_cards_url, MediaFetchError, MediaReportRequest, Platform};
+use crate::kernel::cas::{Cas, MAX_BLOB_BYTES};
 use crate::kernel::command::BoxFuture;
 use crate::kernel::config::{
     NotifyConfig, VideoConfig, VideoMode, DEFAULT_VIDEO_HOP_MAX_SECS, DEFAULT_VIDEO_HOP_MIN_SECS,
@@ -31,7 +32,7 @@ use crate::kernel::dispatcher::Context;
 use crate::kernel::error::{ErrorCode, KernelError};
 use crate::kernel::events::EventPayload;
 use crate::kernel::runs::{
-    has_valid_lease, wake_due, RunError, Runs, WORKER_HEARTBEAT_SECS, WORKER_LEASE_SECS,
+    has_valid_lease, sha256_hex, wake_due, RunError, Runs, WORKER_HEARTBEAT_SECS, WORKER_LEASE_SECS,
 };
 use crate::kernel::store::{CaptchaState, Run, RunKind, RunState, Store, WaitingReason};
 use crate::kernel::Clock;
@@ -58,6 +59,17 @@ const INSTANT_DELAY_MIN_MS: u32 = 500;
 const INSTANT_DELAY_MAX_MS: u32 = 2000;
 /// instant 全时长探针的 `isdrag`。
 const INSTANT_ISDRAG: u8 = 4;
+/// 题目直链素材单次下载超时：超时按传输失败关闭，不留下半截 checkpoint。
+const DIRECT_ASSET_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 临时暂存文件清理守卫：无论下载、校验或 CAS 导入成败都删除暂存件。
+struct StagingCleanup(PathBuf);
+
+impl Drop for StagingCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 /// 可注入随机源：输出 [0,1) 均匀采样；测试用确定性序列避免全同间隔。
 pub trait RandomSource: Send + Sync {
@@ -271,12 +283,26 @@ pub async fn run_study_with(
         )));
     }
     if entry.state == RunState::Waiting && entry.waiting_reason == Some(WaitingReason::Answer) {
+        let mut reconciled_running = false;
+        if let Some(status) =
+            crate::packs::study::quiz::reconcile_waiting_unknown_quiz(ctx, profile_id, run_id)
+                .await?
+        {
+            if status.state != xxt_core::contract::v2::RunState::Running {
+                let now = ctx.now();
+                let _ =
+                    Runs::new(&mut ctx.store, &ctx.config.notify).release_lease(run_id, owner, now);
+                return Ok(status);
+            }
+            reconciled_running = true;
+            pending_answers = None;
+        }
         if let Some(answers) = pending_answers.take() {
             let status = submit_study_answer(ctx, profile_id, run_id, &answers, None).await?;
             if status.state != xxt_core::contract::v2::RunState::Running {
                 return Ok(status);
             }
-        } else {
+        } else if !reconciled_running {
             return job_status(ctx, profile_id, run_id);
         }
     }
@@ -360,12 +386,7 @@ pub async fn run_study_with(
     let mut state = StudyState::from_run(&run)?;
     state.migrate_legacy_quiz(&Cas::new(ctx.temp.clone()), profile_id)?;
     let lease = LeaseHeartbeat::new(ctx, run_id, owner)?;
-    if matches!(
-        state.phase,
-        StudyPhase::QuizSubmit | StudyPhase::QuizCaptcha
-    ) && state.quiz.is_some()
-        && quiz_submit_unknown(ctx, profile_id, &state)?
-    {
+    if state.quiz.is_some() && quiz_submit_unknown(ctx, profile_id, &state)? {
         return crate::packs::study::quiz::reconcile_running_unknown_quiz(
             ctx, &platform, profile_id, run_id, owner, &lease, &mut state,
         )
@@ -480,12 +501,18 @@ pub async fn run_study_with(
             }
             TaskKind::Document | TaskKind::Reading => {
                 match advance_task_job(
-                    ctx, &platform, profile_id, run_id, owner, &lease, &mut state,
+                    ctx, &platform, profile_id, run_id, owner, &lease, &mut state, options,
                 )
                 .await
                 {
                     Ok(JobStep::Passed) => continue,
                     Ok(JobStep::Paused(status)) => return Ok(status),
+                    Ok(JobStep::Retry) => {
+                        let run = load_run(ctx, profile_id, run_id)?;
+                        state = StudyState::from_run(&run)?;
+                        state.migrate_legacy_quiz(&Cas::new(ctx.temp.clone()), profile_id)?;
+                        continue;
+                    }
                     Err(err) => {
                         return settle_error(
                             ctx, &platform, profile_id, run_id, owner, &lease, &state, err,
@@ -522,6 +549,8 @@ enum QuizStep {
 enum JobStep {
     Passed,
     Paused(JobStatus),
+    /// 自动过验证成功消费 challenge；重新只读任务卡后再决定是否发送完成请求。
+    Retry,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -678,6 +707,227 @@ fn is_captcha_rejection(response: &Response) -> bool {
     body.contains("验证码") || body.contains("antispider")
 }
 
+/// 文档/阅读完成的只读观测摘要：只含可回查的卡片/任务点字段，不含 URL 或答案。
+fn job_observation_digest(point: &TaskPoint) -> String {
+    sha256_hex(
+        format!(
+            "job|{}|{}|{}|{}|{}|{}|{}",
+            point.kind.as_str(),
+            point.knowledge_id,
+            point.jobid.as_deref().unwrap_or(""),
+            point.object_id.as_deref().unwrap_or(""),
+            point.jtoken.as_deref().unwrap_or(""),
+            point.other_info.as_deref().unwrap_or(""),
+            point.status == TaskStatus::Passed,
+        )
+        .as_bytes(),
+    )
+}
+
+/// 把匹配卡片的可回查字段同步到任务点；空值不覆盖既有值。
+fn sync_job_point_from_card(point: &mut TaskPoint, card: &CardAttachment) {
+    let sync = |slot: &mut Option<String>, value: &Option<String>| {
+        if let Some(value) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            *slot = Some(value.to_owned());
+        }
+    };
+    sync(&mut point.jobid, &card.jobid);
+    sync(&mut point.object_id, &card.object_id);
+    sync(&mut point.other_info, &card.other_info);
+    sync(&mut point.jtoken, &card.jtoken);
+}
+
+fn direct_asset_url_error() -> KernelError {
+    KernelError::new(
+        ErrorCode::ValidationFailed,
+        "直链素材地址不是可信 https 平台域，拒绝下载",
+    )
+}
+
+/// 直链素材只允许 https 与平台可信域；不把原始 URL/query 写入错误或 checkpoint。
+fn validate_direct_asset_url(raw: &str) -> Result<String, KernelError> {
+    const TRUSTED_DOMAINS: [&str; 2] = ["chaoxing.com", "chaoxingcdn.com"];
+    let trimmed = raw.trim();
+    let candidate = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    let parsed = url::Url::parse(&candidate).map_err(|_| direct_asset_url_error())?;
+    let trusted = parsed
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|host| {
+            TRUSTED_DOMAINS
+                .iter()
+                .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+        });
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some_and(|port| port != 443)
+        || !trusted
+        || parsed.cannot_be_a_base()
+    {
+        return Err(direct_asset_url_error());
+    }
+    Ok(candidate)
+}
+
+fn direct_asset_mime_matches(role: AssetRole, mime: &str) -> bool {
+    match role {
+        AssetRole::StemImage | AssetRole::OptionImage => {
+            matches!(
+                mime,
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+            )
+        }
+        AssetRole::Audio => mime.starts_with("audio/"),
+        AssetRole::Attachment => {
+            matches!(
+                mime,
+                "application/pdf" | "application/zip" | "application/octet-stream"
+            )
+        }
+        _ => false,
+    }
+}
+
+/// 准备 quiz 时把页面直链素材下载入 CAS：限时、限大小、按角色校验 MIME，checkpoint 只记摘要。
+async fn fetch_direct_quiz_asset(
+    ctx: &mut Context,
+    platform: &Platform,
+    profile_id: i64,
+    lease: &LeaseHeartbeat,
+    raw_url: &str,
+    role: AssetRole,
+) -> Result<(String, u64, String), KernelError> {
+    let url = validate_direct_asset_url(raw_url)?;
+    ctx.temp
+        .staging_scope_dir(profile_id)
+        .map_err(tx::temp_error)?;
+    let name = format!("quiz-direct-{}.part", crate::kernel::random_hex(12));
+    let path = ctx
+        .temp
+        .staging_path(profile_id, &name)
+        .map_err(tx::temp_error)?;
+    let _cleanup = StagingCleanup(path.clone());
+    let fetched = await_with_lease(
+        lease,
+        tokio::time::timeout(
+            DIRECT_ASSET_TIMEOUT,
+            platform.fetch_asset_media(
+                &mut ctx.store,
+                profile_id,
+                crate::proto::model::AssetSource::DirectUrl { url },
+                &path,
+            ),
+        ),
+    )
+    .await?;
+    let media = match fetched {
+        Err(_) => {
+            return Err(KernelError::new(
+                ErrorCode::Transport,
+                "直链素材下载超时，未物化",
+            ));
+        }
+        Ok(Err(MediaFetchError::Item(message))) => {
+            return Err(KernelError::new(
+                ErrorCode::Transport,
+                format!("直链素材下载失败：{message}"),
+            ));
+        }
+        Ok(Err(MediaFetchError::Fatal(err))) => return Err(err),
+        Ok(Ok(media)) => media,
+    };
+    let size = std::fs::metadata(&path)
+        .map(|meta| meta.len())
+        .map_err(|_| KernelError::internal("直链素材暂存文件不可读"))?;
+    if size == 0 || size != media.bytes {
+        return Err(KernelError::new(
+            ErrorCode::Transport,
+            "直链素材下载不完整，未物化",
+        ));
+    }
+    if size > MAX_BLOB_BYTES {
+        return Err(KernelError::new(
+            ErrorCode::BlobTooLarge,
+            format!("直链素材超过单文件上限（{MAX_BLOB_BYTES} 字节），未物化"),
+        ));
+    }
+    lease.heartbeat()?;
+    let file =
+        std::fs::File::open(&path).map_err(|_| KernelError::internal("直链素材暂存文件不可读"))?;
+    let stored = Cas::new(ctx.temp.clone()).put_reader(Some(profile_id), file, None)?;
+    if !direct_asset_mime_matches(role, &stored.blob.mime) {
+        return Err(KernelError::new(
+            ErrorCode::ValidationFailed,
+            format!(
+                "直链素材类型 {} 不符合题目素材角色，拒绝物化",
+                stored.blob.mime
+            ),
+        ));
+    }
+    lease.heartbeat()?;
+    Ok((stored.blob.sha256, stored.blob.bytes, stored.blob.mime))
+}
+
+enum CaptchaRecovery {
+    Solved,
+    Waiting(JobStatus),
+}
+
+/// 9010/标记 403 的统一严格恢复：记观测摘要、取图建/复用 challenge（失败不进空 waiting），
+/// 配置了自动 solver 时尝试作答；成功只返回可重试标记，由上层重新只读观测后再决定是否新请求。
+#[allow(clippy::too_many_arguments)]
+async fn recover_from_captcha(
+    ctx: &mut Context,
+    platform: &Platform,
+    profile_id: i64,
+    run_id: &str,
+    owner: &str,
+    lease: &LeaseHeartbeat,
+    state: &mut StudyState,
+    index: usize,
+    observation: String,
+    options: &StudyOptions,
+) -> Result<CaptchaRecovery, KernelError> {
+    let point = &mut state.task_points[index];
+    if point.recoveries >= MAX_TASK_RECOVERIES {
+        return Err(KernelError::new(
+            ErrorCode::Conflict,
+            format!(
+                "任务点 {} 平台安全校验恢复次数已达上限（{}），停止重试",
+                point.key, MAX_TASK_RECOVERIES
+            ),
+        ));
+    }
+    point.recoveries = point.recoveries.saturating_add(1);
+    point.rejected_observation = Some(observation);
+    let task_key = point.key.clone();
+    let status = pause_captcha(
+        ctx, platform, profile_id, run_id, owner, lease, state, &task_key,
+    )
+    .await?;
+    if options.auto_solve
+        && status.state == xxt_core::contract::v2::RunState::Waiting
+        && status.waiting_reason == Some(PauseKind::Captcha)
+        && solver_can_auto_solve(ctx)?
+    {
+        match auto_solve_bound(ctx, profile_id, run_id, owner, options).await? {
+            AutoSolveOutcome::Solved => Ok(CaptchaRecovery::Solved),
+            AutoSolveOutcome::Waiting(status) => Ok(CaptchaRecovery::Waiting(status)),
+            AutoSolveOutcome::Exhausted => Err(KernelError::new(
+                ErrorCode::Conflict,
+                format!("任务点 {task_key} 自动验证码尝试次数耗尽，不冒充通过"),
+            )),
+        }
+    } else {
+        Ok(CaptchaRecovery::Waiting(status))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn advance_media(
     ctx: &mut Context,
@@ -831,51 +1081,30 @@ async fn advance_media(
             return Ok(MediaStep::Paused(status));
         }
         if is_captcha_rejection(&response) {
-            if point.recoveries >= MAX_TASK_RECOVERIES {
-                return Err(KernelError::new(
-                    ErrorCode::Conflict,
-                    format!(
-                        "任务点 {} 平台安全校验恢复次数已达上限（{}），停止重试",
-                        point.key, MAX_TASK_RECOVERIES
-                    ),
-                ));
-            }
-            point.recoveries = point.recoveries.saturating_add(1);
             // 9010 正文形态与带标记 403 走同一严格恢复路径：记录观测摘要，
             // resume 观察到新状态才允许新报；取图/建 challenge 失败拒绝空 waiting(captcha)。
             // 摘要用本地基线 playTime（instant 探针失败时也不把探针值写进摘要），
             // 恢复后同 dtoken/状态/基线不得重报旧 payload。
             let baseline = point.playing_secs.min(duration);
-            point.rejected_observation = Some(media_observation_digest(
-                &dtoken,
-                duration,
-                &media.status,
-                baseline,
-            ));
+            let observation = media_observation_digest(&dtoken, duration, &media.status, baseline);
             state.task_points[index] = point.clone();
-            let task_key = state.task_points[index].key.clone();
-            let status = pause_captcha_requiring_challenge(
-                ctx, platform, profile_id, run_id, owner, lease, state, &task_key,
+            return match recover_from_captcha(
+                ctx,
+                platform,
+                profile_id,
+                run_id,
+                owner,
+                lease,
+                state,
+                index,
+                observation,
+                options,
             )
-            .await?;
-            if options.auto_solve
-                && status.state == xxt_core::contract::v2::RunState::Waiting
-                && status.waiting_reason == Some(PauseKind::Captcha)
-                && solver_can_auto_solve(ctx)?
+            .await?
             {
-                match auto_solve_bound(ctx, profile_id, run_id, owner, options).await {
-                    Ok(AutoSolveOutcome::Solved) => return Ok(MediaStep::Retry),
-                    Ok(AutoSolveOutcome::Waiting(status)) => return Ok(MediaStep::Paused(status)),
-                    Ok(AutoSolveOutcome::Exhausted) => {
-                        return Err(KernelError::new(
-                            ErrorCode::Conflict,
-                            format!("任务点 {} 自动验证码尝试次数耗尽，不冒充通过", point.key),
-                        ));
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-            return Ok(MediaStep::Paused(status));
+                CaptchaRecovery::Solved => Ok(MediaStep::Retry),
+                CaptchaRecovery::Waiting(status) => Ok(MediaStep::Paused(status)),
+            };
         }
         if response.status != 200 {
             if response.status == 429 || response.status >= 500 {
@@ -955,7 +1184,8 @@ async fn advance_media(
     }
 }
 
-/// 文档/阅读任务点完成上报：单发一次，不重试；只有平台响应明确确认才置 Passed。
+/// 文档/阅读任务点完成上报：只有平台响应明确确认才置 Passed；9010/标记 403
+/// 走与媒体相同的严格恢复，resume 后先只读卡片观测，未变化不重发旧请求。
 #[allow(clippy::too_many_arguments)]
 async fn advance_task_job(
     ctx: &mut Context,
@@ -965,19 +1195,55 @@ async fn advance_task_job(
     owner: &str,
     lease: &LeaseHeartbeat,
     state: &mut StudyState,
+    options: &StudyOptions,
 ) -> Result<JobStep, KernelError> {
     let index = state.current;
     let mut point = state.task_points[index].clone();
+    if point.rejected_observation.is_some() {
+        let course = state.course_model();
+        let cards = cards_for_task_point(ctx, platform, profile_id, &course, &point, lease).await?;
+        if let Some(card) = cards.iter().find(|card| card_matches(card, &point)) {
+            sync_job_point_from_card(&mut point, card);
+            if card.is_passed == Some(true) {
+                point.status = TaskStatus::Passed;
+                point.rejected_observation = None;
+                state.task_points[index] = point;
+                state.current += 1;
+                persist_state(ctx, run_id, owner, state)?;
+                return Ok(JobStep::Passed);
+            }
+        }
+        let observed = job_observation_digest(&point);
+        if point.rejected_observation.as_deref() == Some(observed.as_str()) {
+            if point.recoveries >= MAX_TASK_RECOVERIES {
+                return Err(KernelError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "任务点 {} 平台安全校验后状态未变化且恢复次数已达上限，不重发旧完成上报",
+                        point.key
+                    ),
+                ));
+            }
+            point.recoveries = point.recoveries.saturating_add(1);
+            state.task_points[index] = point;
+            let not_before = ctx.now().saturating_add(RISK_WAIT_FALLBACK_SECS);
+            let status = pause_run(ctx, run_id, owner, state, PauseKind::Rate, Some(not_before))?;
+            return Ok(JobStep::Paused(status));
+        }
+        point.rejected_observation = None;
+        state.task_points[index] = point.clone();
+    }
     let job_id = point.jobid.clone().ok_or_else(|| {
         KernelError::new(
             ErrorCode::ValidationFailed,
             format!("任务点 {} 缺 jobid，无法完成上报", point.key),
         )
     })?;
+    let missing_key = point.key.clone();
     let missing_jtoken = || {
         KernelError::new(
             ErrorCode::ValidationFailed,
-            format!("任务点 {} 缺 jtoken，无法完成上报", point.key),
+            format!("任务点 {missing_key} 缺 jtoken，无法完成上报"),
         )
     };
     let jtoken = match point.jtoken.clone().filter(|token| !token.is_empty()) {
@@ -986,7 +1252,7 @@ async fn advance_task_job(
             let course = state.course_model();
             let cards =
                 cards_for_task_point(ctx, platform, profile_id, &course, &point, lease).await?;
-            let token = cards
+            let card = cards
                 .iter()
                 .find(|card| {
                     card_matches(card, &point)
@@ -995,14 +1261,21 @@ async fn advance_task_job(
                             .as_deref()
                             .is_some_and(|token| !token.is_empty())
                 })
-                .and_then(|card| card.jtoken.as_deref())
-                .map(str::to_owned)
-                .ok_or_else(missing_jtoken)?;
-            state.task_points[index].jtoken = Some(token.clone());
-            point.jtoken = Some(token.clone());
-            token
+                .ok_or_else(|| {
+                    KernelError::new(
+                        ErrorCode::ValidationFailed,
+                        format!("任务点 {} 缺 jtoken，无法完成上报", point.key),
+                    )
+                })?;
+            sync_job_point_from_card(&mut point, card);
+            point
+                .jtoken
+                .clone()
+                .filter(|token| !token.is_empty())
+                .ok_or_else(missing_jtoken)?
         }
     };
+    state.task_points[index] = point.clone();
     let course = state.course_model();
     let now = ctx.now();
     let now_ms = u128::try_from(now.max(0)).unwrap_or(0) * 1000;
@@ -1059,13 +1332,25 @@ async fn advance_task_job(
             ));
         }
     };
-    if is_antispider_response(&response) {
-        let task_key = point.key.clone();
-        let status = pause_captcha(
-            ctx, platform, profile_id, run_id, owner, lease, state, &task_key,
+    if is_captcha_rejection(&response) {
+        let observation = job_observation_digest(&point);
+        return match recover_from_captcha(
+            ctx,
+            platform,
+            profile_id,
+            run_id,
+            owner,
+            lease,
+            state,
+            index,
+            observation,
+            options,
         )
-        .await?;
-        return Ok(JobStep::Paused(status));
+        .await?
+        {
+            CaptchaRecovery::Solved => Ok(JobStep::Retry),
+            CaptchaRecovery::Waiting(status) => Ok(JobStep::Paused(status)),
+        };
     }
     if is_job_auth_failure(&response) {
         let status = pause_run(ctx, run_id, owner, state, PauseKind::Auth, None)?;
@@ -1089,7 +1374,8 @@ async fn advance_task_job(
         .map_err(|err| proto_error_to_kernel(err, "解析任务点完成响应", None, None))?
     {
         JobOutcome::Confirmed => {
-            state.task_points[index].status = TaskStatus::Passed;
+            point.status = TaskStatus::Passed;
+            state.task_points[index] = point;
             state.current += 1;
             persist_state(ctx, run_id, owner, state)?;
             Ok(JobStep::Passed)
@@ -1150,11 +1436,8 @@ async fn advance_quiz(
         .is_some_and(|quiz| quiz.task_point_key == point.key)
     {
         // 提交 POST 后结果未知或 commit_pass 事务失败：不直接改 waiting(answer)，交回只读卡片对账。
-        if matches!(
-            state.phase,
-            StudyPhase::QuizSubmit | StudyPhase::QuizCaptcha
-        ) && quiz_submit_unknown(ctx, profile_id, state)?
-        {
+        // 不按阶段过滤，兼容旧版本遗留的 phase=failed + unknown 组合。
+        if quiz_submit_unknown(ctx, profile_id, state)? {
             return Err(KernelError::new(
                 ErrorCode::WriteUnknown,
                 "提交结果未知，需只读回查任务卡；不改为 waiting(answer)",
@@ -1188,24 +1471,44 @@ async fn advance_quiz(
     question_set.run_id = Some(run_id.to_string());
     question_set.task_point_key = Some(point.key.clone());
     let unsupported = unsupported_summary(&question_set);
-    let assets: Vec<QuizAssetSource> = page
-        .page
-        .assets
-        .iter()
-        .filter_map(|asset| match &asset.source {
-            crate::proto::model::AssetSource::ObjectId { objectid } => Some(QuizAssetSource {
-                id: asset.id.clone(),
-                qid: asset.qid.clone(),
-                child_id: asset.child_id.clone(),
-                option_key: asset.option_key.clone(),
-                role: contract_role(asset.role),
-                objectid: objectid.clone(),
-                filename: asset.filename.clone(),
-            }),
-            // 直链不入 checkpoint（checkpoint 不含 URL）；study.files 只物化 objectid 素材。
-            crate::proto::model::AssetSource::DirectUrl { .. } => None,
-        })
-        .collect();
+    let mut assets: Vec<QuizAssetSource> = Vec::with_capacity(page.page.assets.len());
+    for asset in &page.page.assets {
+        let role = contract_role(asset.role);
+        match &asset.source {
+            crate::proto::model::AssetSource::ObjectId { objectid } => {
+                assets.push(QuizAssetSource {
+                    id: asset.id.clone(),
+                    qid: asset.qid.clone(),
+                    child_id: asset.child_id.clone(),
+                    option_key: asset.option_key.clone(),
+                    role,
+                    objectid: Some(objectid.clone()),
+                    sha256: None,
+                    bytes: None,
+                    mime: None,
+                    filename: asset.filename.clone(),
+                });
+            }
+            crate::proto::model::AssetSource::DirectUrl { url } => {
+                lease.heartbeat()?;
+                let (sha256, bytes, mime) =
+                    fetch_direct_quiz_asset(ctx, platform, profile_id, lease, url, role).await?;
+                // 直链 URL 不入 checkpoint；只保存 CAS 摘要与角色/文件信息供 study.files 物化。
+                assets.push(QuizAssetSource {
+                    id: asset.id.clone(),
+                    qid: asset.qid.clone(),
+                    child_id: asset.child_id.clone(),
+                    option_key: asset.option_key.clone(),
+                    role,
+                    objectid: None,
+                    sha256: Some(sha256),
+                    bytes: Some(bytes),
+                    mime: Some(mime),
+                    filename: asset.filename.clone(),
+                });
+            }
+        }
+    }
     let question_set_text = serde_json::to_string(&question_set)
         .map_err(|err| KernelError::internal(format!("题目集序列化失败：{err}")))?;
     let cas = Cas::new(ctx.temp.clone());
@@ -1220,6 +1523,7 @@ async fn advance_quiz(
         auto_attempts_limit: None,
         unsupported_notified: false,
         exhausted_notified: false,
+        uploaded_artifacts: Vec::new(),
     };
     let mut extra_events = Vec::new();
     if let Some(summary) = unsupported {
@@ -1314,9 +1618,9 @@ fn pause_run(
     job_status(ctx, run.profile_id, run_id)
 }
 
-/// 遇到 9010/antispider（文档/阅读等既有路径）：取图入 CAS，失败时保留既有状态，
-/// 并在同一事务里建/复用绑定该 run 的 challenge、写 `challenge.pending`、
-/// 置 run `waiting(captcha)`。
+/// 遇到 9010/antispider：取图入 CAS 并建/复用绑定该 run 的 challenge。取图/建
+/// challenge 失败或事务内无开放 challenge 时拒绝进入空 `waiting(captcha)`，把错误交给
+/// 上层失败关闭。
 #[allow(clippy::too_many_arguments)]
 async fn pause_captcha(
     ctx: &mut Context,
@@ -1328,59 +1632,6 @@ async fn pause_captcha(
     state: &StudyState,
     task_point_key: &str,
 ) -> Result<JobStatus, KernelError> {
-    pause_captcha_with(
-        ctx,
-        platform,
-        profile_id,
-        run_id,
-        owner,
-        lease,
-        state,
-        task_point_key,
-        false,
-    )
-    .await
-}
-
-/// 明确风控拒绝（带标记 403 / 9010 正文形态）恢复专用：取图/建 challenge 失败或
-/// 事务内无开放 challenge 时拒绝进入空 `waiting(captcha)`，把错误交给上层失败关闭。
-#[allow(clippy::too_many_arguments)]
-async fn pause_captcha_requiring_challenge(
-    ctx: &mut Context,
-    platform: &Platform,
-    profile_id: i64,
-    run_id: &str,
-    owner: &str,
-    lease: &LeaseHeartbeat,
-    state: &StudyState,
-    task_point_key: &str,
-) -> Result<JobStatus, KernelError> {
-    pause_captcha_with(
-        ctx,
-        platform,
-        profile_id,
-        run_id,
-        owner,
-        lease,
-        state,
-        task_point_key,
-        true,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn pause_captcha_with(
-    ctx: &mut Context,
-    platform: &Platform,
-    profile_id: i64,
-    run_id: &str,
-    owner: &str,
-    lease: &LeaseHeartbeat,
-    state: &StudyState,
-    task_point_key: &str,
-    require_challenge: bool,
-) -> Result<JobStatus, KernelError> {
     let plan = match await_with_lease(
         lease,
         tx::plan_antispider_challenge(ctx, platform, profile_id, run_id, task_point_key),
@@ -1390,41 +1641,33 @@ async fn pause_captcha_with(
         Err(err) => return Err(err),
         Ok(Ok(plan)) => Some(plan),
         Ok(Err(err)) if is_lease_lost(&err) => return Err(err),
-        Ok(Err(err)) => match err.code() {
-            ErrorCode::Auth => {
-                return pause_run(ctx, run_id, owner, state, PauseKind::Auth, None);
-            }
-            ErrorCode::RiskControl | ErrorCode::RateLimited => {
-                let not_before = risk_not_before(&err, ctx.now());
-                return pause_run(ctx, run_id, owner, state, PauseKind::Rate, Some(not_before));
-            }
-            _ if require_challenge => {
-                tracing::warn!(
-                    run_id = %run_id,
-                    code = err.code().as_str(),
-                    "403 恢复时平台安全校验图片获取失败，拒绝进入空 waiting(captcha)"
-                );
-                return Err(KernelError::new(
+        Ok(Err(err)) => {
+            match err.code() {
+                ErrorCode::Auth => {
+                    return pause_run(ctx, run_id, owner, state, PauseKind::Auth, None);
+                }
+                ErrorCode::RiskControl | ErrorCode::RateLimited => {
+                    let not_before = risk_not_before(&err, ctx.now());
+                    return pause_run(ctx, run_id, owner, state, PauseKind::Rate, Some(not_before));
+                }
+                _ => {
+                    tracing::warn!(
+                        run_id = %run_id,
+                        code = err.code().as_str(),
+                        error = %err,
+                        "平台安全校验图片获取失败，拒绝进入空 waiting(captcha)"
+                    );
+                    return Err(KernelError::new(
                     ErrorCode::Conflict,
-                    format!(
-                        "任务点 {task_point_key} 平台安全校验图片获取失败，未进入 waiting(captcha)"
-                    ),
+                    format!("任务点 {task_point_key} 平台安全校验图片获取失败，未进入 waiting(captcha)"),
                 )
                 .with_details(json!({
                     "stage": "captcha_image",
                     "cause": err.code().as_str(),
                 })));
+                }
             }
-            _ => {
-                tracing::warn!(
-                    run_id = %run_id,
-                    code = err.code().as_str(),
-                    error = %err,
-                    "平台安全校验图片获取失败，保持 waiting(captcha) 且保留已开放 challenge"
-                );
-                None
-            }
-        },
+        }
     };
     let checkpoint = state.encode()?;
     let services = ctx.require_services()?;
@@ -1443,7 +1686,7 @@ async fn pause_captcha_with(
         None,
         &[],
         plan.as_ref(),
-        require_challenge,
+        true,
         now,
     )?;
     job_status(ctx, run.profile_id, run_id)
@@ -1834,14 +2077,12 @@ pub(crate) fn map_run_error(err: RunError) -> KernelError {
 mod tests {
     use super::*;
     use crate::kernel::store::StoreError;
-
     fn sqlite_busy() -> RunError {
         RunError::Store(StoreError::Sqlite(rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(5),
             Some("database is locked".to_string()),
         )))
     }
-
     #[test]
     fn heartbeat_retry_recovers_from_transient_sqlite_busy() {
         let mut attempts = 0u32;
@@ -1856,7 +2097,6 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(attempts, 3);
     }
-
     #[test]
     fn heartbeat_retry_exhaustion_is_tagged_storage_unavailable() {
         let mut attempts = 0u32;
@@ -1873,7 +2113,6 @@ mod tests {
             Some(&json!("storage_exhausted"))
         );
     }
-
     #[test]
     fn heartbeat_retry_aborts_immediately_on_lease_lost() {
         let mut attempts = 0u32;

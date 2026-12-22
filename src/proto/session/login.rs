@@ -4,19 +4,14 @@
 
 use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
 use base64::Engine;
-
 const AES_KEY: &[u8; 16] = b"u2oh6Vu^HWe4_AES";
 const AES_IV: &[u8; 16] = b"u2oh6Vu^HWe4_AES";
-
 type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
-
 pub fn aes_encrypt(plain: &str) -> String {
     let cipher = Aes128CbcEnc::new(AES_KEY.into(), AES_IV.into());
     let ciphertext = cipher.encrypt_padded_vec_mut::<Pkcs7>(plain.as_bytes());
     base64::engine::general_purpose::STANDARD.encode(ciphertext)
 }
-
-/// `POST passport2.chaoxing.com/fanyalogin` 的表单体。
 /// `refer` 是 URL 编码后的 `https://i.chaoxing.com`，服务端按字面量比对，不能解码后再传。
 pub fn form_params(phone: &str, password: &str) -> Vec<(String, String)> {
     [

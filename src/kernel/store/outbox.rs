@@ -1,9 +1,3 @@
-//! `outbox`：每个事件 × 匹配通道一行，事务性出队。
-//!
-//! 认领在 `IMMEDIATE` 事务里按到期顺序批量取行并递增 `attempts`、写租约；`attempts` 是
-//! 这次认领的栅栏令牌，`finish_outbox` 必须带上认领时的 `attempts`，租约过期被别的 worker
-//! 重新认领后旧 worker 的完成会被拒绝（`LeaseLost`）。`Delivered` 的重复提交是幂等的。
-
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 
 use super::{
@@ -12,6 +6,17 @@ use super::{
 
 const COLUMNS: &str = "id, profile_id, event_seq, channel, state, attempts, next_at, lease_until, \
                        last_error, created_at, delivered_at";
+
+fn invalid(message: &str) -> StoreError {
+    StoreError::InvalidInput(message.to_string())
+}
+
+fn not_found(id: i64) -> StoreError {
+    StoreError::NotFound {
+        entity: "outbox",
+        id: id.to_string(),
+    }
+}
 
 fn outbox_row(row: &Row<'_>) -> rusqlite::Result<OutboxEntry> {
     Ok(OutboxEntry {
@@ -39,12 +44,9 @@ fn load(conn: &Connection, id: i64) -> rusqlite::Result<Option<OutboxEntry>> {
 }
 
 impl Store {
-    /// 入队一行 `pending`；`(event_seq, channel)` 已存在时返回 `Conflict`。
     pub fn enqueue_outbox(&mut self, new: NewOutbox, now: i64) -> Result<OutboxEntry, StoreError> {
         if new.channel.is_empty() {
-            return Err(StoreError::InvalidInput(
-                "outbox.channel 不能为空".to_string(),
-            ));
+            return Err(invalid("outbox.channel 不能为空"));
         }
         self.conn()
             .execute(
@@ -55,33 +57,21 @@ impl Store {
             )
             .map_err(|err| map_write_error("outbox", err))?;
         let id = self.conn().last_insert_rowid();
-        self.outbox_entry(id)?.ok_or_else(|| StoreError::NotFound {
-            entity: "outbox",
-            id: id.to_string(),
-        })
+        self.outbox_entry(id)?.ok_or_else(|| not_found(id))
     }
 
-    /// 按 id 读；没有返回 `None`。
     pub fn outbox_entry(&self, id: i64) -> Result<Option<OutboxEntry>, StoreError> {
         Ok(load(self.conn(), id)?)
     }
 
-    /// 列出某个事件的全部通道行（按 id 升序）。
     pub fn outbox_for_event(&self, event_seq: i64) -> Result<Vec<OutboxEntry>, StoreError> {
         let mut stmt = self.conn().prepare(&format!(
             "SELECT {COLUMNS} FROM outbox WHERE event_seq = ?1 ORDER BY id ASC"
         ))?;
         let rows = stmt.query_map(params![event_seq], outbox_row)?;
-        let mut entries = Vec::new();
-        for row in rows {
-            entries.push(row?);
-        }
-        Ok(entries)
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    /// 原子认领到期的 outbox 行：`pending` 且 `next_at <= now`，或 `delivering` 且租约已过期。
-    /// 按 `next_at`、`id` 升序最多取 `limit` 条；每条置 `delivering`、`attempts + 1`、
-    /// `lease_until = now + lease_secs`。
     pub fn claim_outbox(
         &mut self,
         now: i64,
@@ -89,10 +79,10 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<OutboxEntry>, StoreError> {
         if lease_secs <= 0 {
-            return Err(StoreError::InvalidInput("lease_secs 必须为正".to_string()));
+            return Err(invalid("lease_secs 必须为正"));
         }
         if limit == 0 {
-            return Err(StoreError::InvalidInput("limit 必须为正".to_string()));
+            return Err(invalid("limit 必须为正"));
         }
         let tx = self
             .conn
@@ -106,11 +96,7 @@ impl Store {
                  LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![now, limit], |row| row.get(0))?;
-            let mut ids = Vec::new();
-            for row in rows {
-                ids.push(row?);
-            }
-            ids
+            rows.collect::<Result<Vec<i64>, _>>()?
         };
         let lease_until = now + lease_secs;
         let mut claimed = Vec::with_capacity(due_ids.len());
@@ -124,24 +110,13 @@ impl Store {
                 params![id, lease_until, now],
             )?;
             if changed == 1 {
-                let entry = load(&tx, id)?.ok_or_else(|| StoreError::NotFound {
-                    entity: "outbox",
-                    id: id.to_string(),
-                })?;
-                claimed.push(entry);
+                claimed.push(load(&tx, id)?.ok_or_else(|| not_found(id))?);
             }
         }
         tx.commit()?;
         Ok(claimed)
     }
 
-    /// 结束一次认领。`attempt` 是认领时拿到的 `attempts`（栅栏令牌）。
-    ///
-    /// - `Delivered`：置 `delivered`，写 `delivered_at`，清租约与 `last_error`；重复提交幂等。
-    /// - `Retry`：回到 `pending`，写 `next_at` 与 `last_error`，等下一轮认领。
-    /// - `Dead`：置 `dead`，写 `last_error`，不再认领。
-    ///
-    /// 令牌不符（租约被回收后旧 worker 才回来）返回 `LeaseLost`。
     pub fn finish_outbox(
         &mut self,
         id: i64,
@@ -153,10 +128,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(current) = load(&tx, id)? else {
-            return Err(StoreError::NotFound {
-                entity: "outbox",
-                id: id.to_string(),
-            });
+            return Err(not_found(id));
         };
         if current.state == OutboxState::Delivered && matches!(outcome, OutboxOutcome::Delivered) {
             tx.commit()?;
@@ -194,10 +166,7 @@ impl Store {
                 id: id.to_string(),
             });
         }
-        let finished = load(&tx, id)?.ok_or_else(|| StoreError::NotFound {
-            entity: "outbox",
-            id: id.to_string(),
-        })?;
+        let finished = load(&tx, id)?.ok_or_else(|| not_found(id))?;
         tx.commit()?;
         Ok(finished)
     }

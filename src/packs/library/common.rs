@@ -1,14 +1,11 @@
 //! 读侧命令共用的课程定位、作业定位与截止时间口径。
 
-use serde_json::json;
-use xxt_core::contract::v2::{ErrorCode, NextStep};
-
 use crate::chaoxing::Platform;
 use crate::kernel::error::KernelError;
 use crate::kernel::store::Store;
 use crate::proto::model::{Course, Date, DateTime, HomeworkItem};
-
-/// 课程关键词定位：先精确同名，再唯一包含；多个候选返回 `AmbiguousTarget`。
+use serde_json::json;
+use xxt_core::contract::v2::{ErrorCode, NextStep};
 pub async fn resolve_course(
     platform: &Platform,
     store: &mut Store,
@@ -18,9 +15,6 @@ pub async fn resolve_course(
 ) -> Result<Course, KernelError> {
     resolve_course_selector(platform, store, profile_id, Some(keyword), None, clazzid).await
 }
-
-/// 按课程名、课程 id 与班号共同定位：任一选择条件都可在 `course list/show` 的
-/// `courseid` / `clazzid` 中找到；同名课程用 id 唯一消歧。
 pub async fn resolve_course_selector(
     platform: &Platform,
     store: &mut Store,
@@ -33,36 +27,22 @@ pub async fn resolve_course_selector(
     let course_id = course_id.map(str::trim).filter(|value| !value.is_empty());
     let clazzid = clazzid.map(str::trim).filter(|value| !value.is_empty());
     if keyword.is_none() && course_id.is_none() && clazzid.is_none() {
-        return Err(KernelError::invalid_args(
-            "至少提供课程名、course_id 或 clazzid 之一",
-        ));
+        fail! { KernelError::invalid_args("至少提供课程名、course_id 或 clazzid 之一",) };
     }
     let courses = platform.courses(store, profile_id).await?;
     let mut scoped: Vec<&Course> = courses.iter().collect();
     if let Some(id) = course_id {
         scoped.retain(|course| course.courseid == id);
         if scoped.is_empty() {
-            return Err(
-                KernelError::new(ErrorCode::NotFound, format!("没有课程 id {id} 的课程"))
-                    .with_next(NextStep::Fix {
-                        hint: "运行 xxt course list --view full 查看 courseid 与 clazzid"
-                            .to_string(),
-                    }),
-            );
+            fail! { KernelError::new(ErrorCode::NotFound, format!("没有课程 id {id} 的课程")) .with_next(NextStep::Fix {hint: "运行 xxt course list --view full 查看 courseid 与 clazzid" .to_string(),}), };
         }
     }
     if let Some(clazz) = clazzid {
         scoped.retain(|course| course.clazzid == clazz);
         if scoped.is_empty() {
-            return Err(
-                KernelError::new(ErrorCode::NotFound, format!("没有班号 {clazz} 的课程"))
-                    .with_next(NextStep::Fix {
-                        hint: "运行 xxt course list --view full 查看课程班号".to_string(),
-                    }),
-            );
+            fail! { KernelError::new(ErrorCode::NotFound, format!("没有班号 {clazz} 的课程")) .with_next(NextStep::Fix {hint: "运行 xxt course list --view full 查看课程班号".to_string(),}), };
         }
     }
-
     let matches: Vec<&Course> = match keyword {
         Some(keyword) => {
             let exact: Vec<&Course> = scoped
@@ -104,11 +84,7 @@ pub async fn resolve_course_selector(
             let candidates: Vec<serde_json::Value> = many
                 .iter()
                 .map(|course| {
-                    json!({
-                        "name": course.name,
-                        "courseid": course.courseid,
-                        "clazzid": course.clazzid,
-                    })
+                    ojson! ( "name": course.name, "courseid": course.courseid, "clazzid": course.clazzid, )
                 })
                 .collect();
             Err(KernelError::new(
@@ -122,8 +98,6 @@ pub async fn resolve_course_selector(
         }
     }
 }
-
-/// 在作业列表里按页面序号取一项。
 pub async fn resolve_work_item(
     platform: &Platform,
     store: &mut Store,
@@ -150,8 +124,6 @@ pub async fn resolve_work_item(
             })
         })
 }
-
-/// 未交判据（旧读侧 `is_pending`）：状态里出现已交/已批词即视为已完成。
 pub fn is_pending(status: &str) -> bool {
     const DONE: [&str; 5] = ["已完成", "已提交", "待批阅", "已批阅", "已批改"];
     if status.trim().is_empty() {
@@ -159,8 +131,6 @@ pub fn is_pending(status: &str) -> bool {
     }
     !DONE.iter().any(|mark| status.contains(mark))
 }
-
-/// 把页面 `MM-DD HH:MM` 补成离今天最近的年份；已有年份或解析不了返回 None。
 pub fn nearest_datetime(text: &str, today: Date) -> Option<DateTime> {
     let (month, day, minute) = parse_month_day_clock(text)?;
     let mut best: Option<DateTime> = None;
@@ -182,19 +152,12 @@ pub fn nearest_datetime(text: &str, today: Date) -> Option<DateTime> {
     }
     best
 }
-
-/// 列表/详情统一输出 `YYYY-MM-DD HH:MM`；补不出年份时保留原文。
 pub fn format_deadline(text: &str, today: Date) -> String {
     match nearest_datetime(text, today) {
         Some(when) => when.iso_minute(),
         None => text.to_owned(),
     }
 }
-
-pub fn parse_deadline(text: &str, today: Date) -> Option<DateTime> {
-    DateTime::parse(text).or_else(|| nearest_datetime(text, today))
-}
-
 fn parse_month_day_clock(text: &str) -> Option<(u32, u32, u32)> {
     let text = text.trim();
     let time_part = text.split_once(' ').map(|(_, time)| time).unwrap_or("");
@@ -208,8 +171,6 @@ fn parse_month_day_clock(text: &str) -> Option<(u32, u32, u32)> {
     let minute = DateTime::parse_clock(time_part)?;
     Some((month, day, minute))
 }
-
-/// 命令参数里的课程关键词归一：去首尾空白并拒绝空串。
 pub fn course_keyword(raw: &str) -> Result<String, KernelError> {
     let value = raw.trim();
     if value.is_empty() {
@@ -217,13 +178,10 @@ pub fn course_keyword(raw: &str) -> Result<String, KernelError> {
     }
     Ok(value.to_owned())
 }
-
-/// 班号归一：空串视为未指定。
 pub fn optional_clazzid(raw: Option<String>) -> Option<String> {
     raw.map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
 }
-
 /// `index` / `n` 双入口归一：两者都给时必须一致，且序号从 1 开始。
 pub fn resolve_index(index: Option<u32>, n: Option<u32>) -> Result<u32, KernelError> {
     let value = match (index, n) {
@@ -238,7 +196,6 @@ pub fn resolve_index(index: Option<u32>, n: Option<u32>) -> Result<u32, KernelEr
     }
     Ok(value)
 }
-
 /// `material` / `material_id` 双入口归一：两者都给时必须一致，且编号为正。
 pub fn resolve_material_id(
     material: Option<i64>,

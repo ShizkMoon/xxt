@@ -11,29 +11,20 @@ use serde_json::Value;
 
 use super::job::JobStatus;
 use super::question_set::QuestionSet;
-use super::{AgentClaimVersion, StudyPauseVersion, StudyPendingVersion};
+use super::{wire_enum, AgentClaimVersion, StudyPauseVersion, StudyPendingVersion};
 
-/// 自动认领被拦住的原因；`None` 表示当前可自动认领。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum BlockedReason {
-    /// 题集含 v1 未启用题型（含 19 听力复合题）。
-    Unsupported,
-    /// 带音频的启用题，`[study] listening_auto=false` 禁止自动认领。
-    ListeningAutoDisabled,
-    /// 自动认领次数达到 `agent.max_attempts`。
-    Exhausted,
-}
-
-impl BlockedReason {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Unsupported => "unsupported",
-            Self::ListeningAutoDisabled => "listening_auto_disabled",
-            Self::Exhausted => "exhausted",
-        }
+wire_enum!(str
+    /// 自动认领被拦住的原因；`None` 表示当前可自动认领。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    pub enum BlockedReason {
+        /// 题集含 v1 未启用题型（含 19 听力复合题）。
+        Unsupported => "unsupported",
+        /// 带音频的启用题，`[study] listening_auto=false` 禁止自动认领。
+        ListeningAutoDisabled => "listening_auto_disabled",
+        /// 自动认领次数达到 `agent.max_attempts`。
+        Exhausted => "exhausted",
     }
-}
+);
 
 /// `study.pending` 的一条等待项：一个 `waiting(answer)` 的 study run。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -101,12 +92,13 @@ pub struct AgentClaim {
     pub events_cursor: i64,
 }
 
-/// `study.pause` 允许的原因：v1 只接受 `manual`；`window` 由 worker 自置 `not_before`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum StudyPauseReason {
-    Manual,
-}
+wire_enum!(plain
+    /// `study.pause` 允许的原因：v1 只接受 `manual`；`window` 由 worker 自置 `not_before`。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    pub enum StudyPauseReason {
+        Manual => "manual",
+    }
+);
 
 /// 不带 run 的 `study.pause`：一次暂停该 profile 的全部 study run。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

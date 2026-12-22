@@ -1,20 +1,11 @@
 //! 公历日期与「北京时间的一天中的第几分钟」。
-//!
-//! 读侧只需要四件事：毫秒时间戳 → 北京日期、星期几、加减天数、格式化成学习通认的字符串。
-//! 不引日期库（D19 的依赖清单里没有它）：学习通下发的全部时间都是北京时间，涉及的年份
-//! 不跨夏令时（中国 1991 年后取消），固定 +8 偏移就够，多一个依赖换不来一比特正确性。
-//!
-//! 日期 ↔ 天序数的换算是 Howard Hinnant 的 `days_from_civil`/`civil_from_days`，
-//! 对 1970 年前后与闰年都成立，不依赖任何查表。
 
 use serde::Serialize;
 
-/// 北京时间相对 UTC 的偏移（秒）。固定值，不查 tzdata。
 pub const CN_OFFSET_SECS: i64 = 8 * 3600;
 
 const SECS_PER_DAY: i64 = 86_400;
 
-/// 一个公历日期。字段顺序即比较顺序（年→月→日），`Ord` 因此就是日期先后。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Date {
     pub year: i32,
@@ -27,7 +18,6 @@ impl Date {
         Self { year, month, day }
     }
 
-    /// 1970-01-01 起的天数（可为负）。
     pub fn to_days(self) -> i64 {
         days_from_civil(self.year as i64, self.month as i64, self.day as i64)
     }
@@ -41,12 +31,10 @@ impl Date {
         }
     }
 
-    /// unix 秒（UTC）→ 北京日期。
     pub fn from_unix_secs(secs: i64) -> Self {
         Self::from_days((secs + CN_OFFSET_SECS).div_euclid(SECS_PER_DAY))
     }
 
-    /// 1 = 周一 … 7 = 周日。1970-01-01 是周四。
     pub fn weekday(self) -> u32 {
         (self.to_days() + 3).rem_euclid(7) as u32 + 1
     }
@@ -55,12 +43,10 @@ impl Date {
         Self::from_days(self.to_days() + days)
     }
 
-    /// 本日期所在周的周一。
     pub fn monday(self) -> Self {
         self.add_days(-(self.weekday() as i64 - 1))
     }
 
-    /// `2026-09-01`；也接受 `2026-9-1`（服务端有的地方不补零）。
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
         let (date, _) = split_datetime(text);
@@ -74,12 +60,10 @@ impl Date {
         Some(Self { year, month, day })
     }
 
-    /// `2026-09-01`。
     pub fn iso(self) -> String {
         format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
     }
 
-    /// `09-01`（旧读侧 `_jdt` 之前的月日形态）。
     pub fn month_day(self) -> String {
         format!("{:02}-{:02}", self.month, self.day)
     }
@@ -91,15 +75,12 @@ impl Serialize for Date {
     }
 }
 
-/// 日期 + 当天第几分钟。`Ord` 与「时间先后」一致。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DateTime {
     pub date: Date,
     pub minute: u32,
 }
 
-/// 外发一律是 `2026-01-05 09:00`：旧的 `--json` 时间格式就是它，
-/// 让结构体字段直接序列化成字符串，比给每个行类型写 `serialize_with` 少一层。
 impl Serialize for DateTime {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.iso_minute())
@@ -111,7 +92,6 @@ impl DateTime {
         Self { date, minute }
     }
 
-    /// unix 秒 → 北京时间。
     pub fn from_unix_secs(secs: i64) -> Self {
         let local = secs + CN_OFFSET_SECS;
         let day = local.div_euclid(SECS_PER_DAY);
@@ -122,7 +102,6 @@ impl DateTime {
         }
     }
 
-    /// `2026-01-05 09:00`、`2026-1-5 9:00`、`2026-01-05 09:00:00`。
     pub fn parse(text: &str) -> Option<Self> {
         let (date_part, time_part) = split_datetime(text.trim());
         let date = Date::parse(date_part)?;
@@ -133,7 +112,6 @@ impl DateTime {
         })
     }
 
-    /// 只带钟点：`8:00`、`08:00`。
     pub fn parse_clock(text: &str) -> Option<u32> {
         parse_minute(text).map(|m| m as u32)
     }
@@ -145,22 +123,18 @@ impl DateTime {
         }
     }
 
-    /// 分钟数换算出的「自 1970 起的分钟数」，用于排序与差值。
     pub fn total_minutes(self) -> i64 {
         self.date.to_days() * 24 * 60 + self.minute as i64
     }
 
-    /// `2026-01-05 09:00`（`--json` 的统一时间格式）。
     pub fn iso_minute(self) -> String {
         format!("{} {}", self.date.iso(), self.clock())
     }
 
-    /// `09:00`。
     pub fn clock(self) -> String {
         format!("{:02}:{:02}", self.minute / 60, self.minute % 60)
     }
 
-    /// `20260105T090000`（iCalendar 的 `DTSTART;TZID=…` 值）。
     pub fn ics(self) -> String {
         format!(
             "{:04}{:02}{:02}T{:02}{:02}00",
@@ -173,7 +147,6 @@ impl DateTime {
     }
 }
 
-/// 按第一个空白切成「日期部分 / 时间部分」。没有时间部分时后者为空串。
 fn split_datetime(text: &str) -> (&str, &str) {
     match text.find(|c: char| c.is_whitespace()) {
         Some(at) => (&text[..at], text[at..].trim_start()),
@@ -181,7 +154,6 @@ fn split_datetime(text: &str) -> (&str, &str) {
     }
 }
 
-/// `9:00` / `09:00` / `09:00:00` → 自零点起的分钟数。
 fn parse_minute(text: &str) -> Option<i64> {
     let text = text.trim();
     if text.is_empty() {
@@ -249,7 +221,6 @@ mod tests {
 
     #[test]
     fn unix_seconds_are_beijing_time() {
-        // 2025-12-31T17:30:00Z = 北京时间 2026-01-01 01:30
         let at = DateTime::from_unix_secs(1_767_202_200);
         assert_eq!(at.date.iso(), "2026-01-01");
         assert_eq!(at.clock(), "01:30");

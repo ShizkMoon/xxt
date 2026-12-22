@@ -6,6 +6,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{ErrorKind, Read};
+use std::path::Path;
 
 use schemars::generate::SchemaSettings;
 use schemars::JsonSchema;
@@ -21,8 +25,31 @@ use super::question_set::{
 };
 use super::{AnswerSetVersion, ErrorCode};
 
+macro_rules! redacted_debug {
+    ($ty:ident, $this:ident { $($field:literal => $value:expr),* $(,)? }) => {
+        impl fmt::Debug for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let $this = self;
+                let _ = $this;
+                f.debug_struct(stringify!($ty))$(.field($field, &$value))*.finish()
+            }
+        }
+    };
+}
+
+macro_rules! variant_debug {
+    ($f:expr, $name:literal, $qid:expr $(, $field:literal => $value:expr)* $(,)?) => {
+        $f.debug_struct($name).field("qid", &$qid)$(.field($field, &$value))*.finish()
+    };
+}
+
 /// 单条文本答案的字符上限（按 Unicode 字符计，与 JSON Schema `maxLength` 一致）。
 pub const MAX_ANSWER_TEXT_CHARS: usize = 4096;
+
+/// 单个附件文件的大小上限（200 MiB，与平台上传上限一致）。
+pub const MAX_ARTIFACT_BYTES: u64 = 200 * 1024 * 1024;
+
+const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp", "webp"];
 
 /// 纯文本答案的错误原因；不携带答案正文。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,14 +112,10 @@ fn is_forbidden_control(ch: char) -> bool {
 /// 只扫描 ASCII 标记（UTF-8 非 ASCII 字节不会命中），避免把普通比较符一律当标签。
 fn contains_html_tag(text: &str) -> bool {
     let bytes = text.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'<' && html_starts_at(bytes, index) {
-            return true;
-        }
-        index += 1;
-    }
-    false
+    bytes
+        .iter()
+        .enumerate()
+        .any(|(index, &byte)| byte == b'<' && html_starts_at(bytes, index))
 }
 
 fn html_starts_at(bytes: &[u8], start: usize) -> bool {
@@ -186,88 +209,55 @@ impl Answer {
     }
 }
 
-impl<'de> Deserialize<'de> for Answer {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct AnswerVisitor;
+struct AnswerVisitor;
 
-        impl<'de> Visitor<'de> for AnswerVisitor {
-            type Value = Answer;
+impl<'de> Visitor<'de> for AnswerVisitor {
+    type Value = Answer;
 
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an answer object with qid and exactly one response field")
-            }
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an answer object with qid and exactly one response field")
+    }
 
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut qid: Option<String> = None;
-                let mut response: Option<AnswerResponse> = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "qid" => {
-                            if qid.is_some() {
-                                return Err(A::Error::custom("answer.qid is duplicated"));
-                            }
-                            qid = Some(map.next_value::<String>()?);
-                        }
-                        "choice" => {
-                            assign_response(
-                                &mut response,
-                                AnswerResponse::Choice(map.next_value::<ChoiceAnswer>()?),
-                            )?;
-                        }
-                        "multi_choice" => {
-                            assign_response(
-                                &mut response,
-                                AnswerResponse::MultiChoice(map.next_value::<MultiChoiceAnswer>()?),
-                            )?;
-                        }
-                        "fill_blank" => {
-                            assign_response(
-                                &mut response,
-                                AnswerResponse::FillBlank(map.next_value::<FillBlankAnswer>()?),
-                            )?;
-                        }
-                        "judge" => {
-                            assign_response(
-                                &mut response,
-                                AnswerResponse::Judge(map.next_value::<JudgeAnswer>()?),
-                            )?;
-                        }
-                        "text" => {
-                            assign_response(
-                                &mut response,
-                                AnswerResponse::Text(map.next_value::<TextAnswer>()?),
-                            )?;
-                        }
-                        "composite" => {
-                            assign_response(
-                                &mut response,
-                                AnswerResponse::Composite(map.next_value::<CompositeAnswer>()?),
-                            )?;
-                        }
-                        _ => return Err(A::Error::custom("answer has an unknown field")),
-                    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Answer, A::Error> {
+        parse_answer_map(&mut map)
+    }
+}
+
+fn parse_answer_map<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Answer, A::Error> {
+    let mut qid: Option<String> = None;
+    let mut response: Option<AnswerResponse> = None;
+    while let Some(key) = map.next_key::<String>()? {
+        match key.as_str() {
+            "qid" => {
+                if qid.is_some() {
+                    return Err(A::Error::custom("answer.qid is duplicated"));
                 }
-                let qid = qid.ok_or_else(|| A::Error::custom("answer.qid is required"))?;
-                let response = response
-                    .ok_or_else(|| A::Error::custom("answer response field is required"))?;
-                Ok(Answer { qid, response })
+                qid = Some(map.next_value()?);
             }
+            "choice" => assign(&mut response, AnswerResponse::Choice(map.next_value()?))?,
+            "multi_choice" => assign(
+                &mut response,
+                AnswerResponse::MultiChoice(map.next_value()?),
+            )?,
+            "fill_blank" => assign(&mut response, AnswerResponse::FillBlank(map.next_value()?))?,
+            "judge" => assign(&mut response, AnswerResponse::Judge(map.next_value()?))?,
+            "text" => assign(&mut response, AnswerResponse::Text(map.next_value()?))?,
+            "composite" => assign(&mut response, AnswerResponse::Composite(map.next_value()?))?,
+            _ => return Err(A::Error::custom("answer has an unknown field")),
         }
+    }
+    let qid = qid.ok_or_else(|| A::Error::custom("answer.qid is required"))?;
+    let response = response.ok_or_else(|| A::Error::custom("answer response field is required"))?;
+    Ok(Answer { qid, response })
+}
 
+impl<'de> Deserialize<'de> for Answer {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_map(AnswerVisitor)
     }
 }
 
-fn assign_response<E: DeError>(
-    slot: &mut Option<AnswerResponse>,
-    value: AnswerResponse,
-) -> Result<(), E> {
+fn assign<E: DeError>(slot: &mut Option<AnswerResponse>, value: AnswerResponse) -> Result<(), E> {
     if slot.is_some() {
         return Err(E::custom("answer must contain exactly one response field"));
     }
@@ -281,26 +271,10 @@ pub struct ChoiceAnswer {
     pub option_keys: Vec<String>,
 }
 
-impl fmt::Debug for ChoiceAnswer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ChoiceAnswer")
-            .field("option_keys", &"<redacted>")
-            .finish()
-    }
-}
-
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MultiChoiceAnswer {
     pub option_keys: Vec<String>,
-}
-
-impl fmt::Debug for MultiChoiceAnswer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MultiChoiceAnswer")
-            .field("option_keys", &"<redacted>")
-            .finish()
-    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -308,15 +282,6 @@ impl fmt::Debug for MultiChoiceAnswer {
 pub struct BlankAnswer {
     pub index: u32,
     pub text: String,
-}
-
-impl fmt::Debug for BlankAnswer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BlankAnswer")
-            .field("index", &self.index)
-            .field("text", &"<redacted>")
-            .finish()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -331,27 +296,208 @@ pub struct JudgeAnswer {
     pub value: bool,
 }
 
-impl fmt::Debug for JudgeAnswer {
+redacted_debug!(ChoiceAnswer, this { "option_keys" => "<redacted>" });
+redacted_debug!(MultiChoiceAnswer, this { "option_keys" => "<redacted>" });
+redacted_debug!(BlankAnswer, this { "index" => this.index, "text" => "<redacted>" });
+redacted_debug!(JudgeAnswer, this { "value" => "<redacted>" });
+
+/// 附件类型：图片走 `<img>` 嵌入，其余文件走 `<a>` 下载链接嵌入。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    Image,
+    File,
+}
+
+/// answer-set 中的附件声明。`path` 接受本地绝对路径（仅本机来源）或
+/// `blob:<sha256>`（当前 profile CAS 中的内容寻址引用），不随答案 JSON 外传本地路径。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Artifact {
+    pub kind: ArtifactKind,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    pub mime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+redacted_debug!(Artifact, this {
+    "kind" => this.kind,
+    "path" => "<redacted>",
+    "filename" => this.filename,
+    "mime" => this.mime,
+    "sha256" => this.sha256,
+});
+
+/// 解析后的附件来源。`Debug` 不输出本地路径。
+#[derive(Clone, PartialEq, Eq)]
+pub enum ArtifactSource {
+    /// 本机绝对路径；仅允许本机来源解析。
+    Local(String),
+    /// 当前 profile CAS 中的 blob（64 位小写 sha256）。
+    Blob(String),
+}
+
+impl fmt::Debug for ArtifactSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("JudgeAnswer")
-            .field("value", &"<redacted>")
-            .finish()
+        match self {
+            Self::Local(_) => f.write_str("ArtifactSource::Local(<redacted>)"),
+            Self::Blob(sha256) => f.debug_tuple("ArtifactSource::Blob").field(sha256).finish(),
+        }
     }
+}
+
+/// 附件 `path` 语法错误；原因文本不含输入原文。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactPathError {
+    Relative,
+    UnsupportedScheme,
+    InvalidBlobDigest,
+}
+
+impl ArtifactPathError {
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Relative => "artifact path must be absolute or a blob:<sha256> reference",
+            Self::UnsupportedScheme => "artifact path scheme is not supported",
+            Self::InvalidBlobDigest => {
+                "artifact blob sha256 must contain 64 hexadecimal characters"
+            }
+        }
+    }
+}
+
+fn has_uri_scheme(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    for &byte in &bytes[1..] {
+        if byte == b':' {
+            return true;
+        }
+        if !(byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')) {
+            return false;
+        }
+    }
+    false
+}
+
+/// 解析附件 `path`：本地绝对路径或 `blob:<64 位十六进制 sha256>`。
+///
+/// blob 摘要大小写不敏感，规范化输出小写；相对路径、其它 scheme、非法摘要均拒绝。
+pub fn parse_artifact_source(raw: &str) -> Result<ArtifactSource, ArtifactPathError> {
+    if let Some(sha256) = raw.strip_prefix("blob:") {
+        if sha256.len() == 64 && sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(ArtifactSource::Blob(sha256.to_ascii_lowercase()));
+        }
+        return Err(ArtifactPathError::InvalidBlobDigest);
+    }
+    if is_contract_absolute_path(raw) {
+        return Ok(ArtifactSource::Local(raw.to_owned()));
+    }
+    if has_uri_scheme(raw) {
+        return Err(ArtifactPathError::UnsupportedScheme);
+    }
+    Err(ArtifactPathError::Relative)
+}
+
+/// 与 answer-set schema 一致的绝对路径口径：Unix 以 `/` 开头（schema 不单独区分 `//`，
+/// 按 Unix 绝对路径放行），或 Windows 盘符后紧跟分隔符（`C:\\` / `C:/`）。
+/// 反斜杠 UNC、盘符相对（`C:foo`）与反斜杠相对路径均拒绝。
+fn is_contract_absolute_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.first() == Some(&b'/') {
+        return true;
+    }
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+/// 解析器返回的附件内容元数据（大小与 sha256 均来自实际读取/校验）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactContent {
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+/// 附件内容解析失败；`Missing` 映射为 `InputMissing`，`Invalid` 映射为校验失败。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactResolveError {
+    Missing,
+    Invalid(&'static str),
+}
+
+/// 附件内容解析器：按来源读取并校验内容，错误文本不得包含服务器路径。
+pub trait ArtifactResolver {
+    fn resolve(&self, source: &ArtifactSource) -> Result<ArtifactContent, ArtifactResolveError>;
+
+    /// 只读预览钩子：允许尚未物化到 CAS 的 `blob:<sha256>` 声明通过元数据校验。
+    /// 默认拒绝；实现只能在只读预览路径返回 `true`，提交路径必须返回 `false`。
+    fn accepts_declared_blob(&self, _sha256: &str) -> bool {
+        false
+    }
+}
+
+/// 默认解析器：只解析本机绝对路径（流式读取并复算 sha256）；blob 需 CAS 解析器。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LocalArtifactResolver;
+
+impl ArtifactResolver for LocalArtifactResolver {
+    fn resolve(&self, source: &ArtifactSource) -> Result<ArtifactContent, ArtifactResolveError> {
+        match source {
+            ArtifactSource::Local(path) => read_artifact_bytes(path)
+                .map(|(bytes, sha256)| ArtifactContent { bytes, sha256 })
+                .map_err(|err| ArtifactResolveError::Invalid(err.reason())),
+            ArtifactSource::Blob(_) => Err(ArtifactResolveError::Invalid(
+                "blob artifact requires a CAS resolver",
+            )),
+        }
+    }
+}
+
+/// 校验并读取字节摘要后的附件；`Debug` 隐藏本地路径。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ValidatedArtifact {
+    pub kind: ArtifactKind,
+    pub path: String,
+    /// 上传与嵌入使用的最终文件名：优先 `filename`，否则取 `path` 的末段。
+    pub filename: String,
+    pub mime: String,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+redacted_debug!(ValidatedArtifact, this {
+    "kind" => this.kind,
+    "path" => "<redacted>",
+    "filename" => "<redacted>",
+    "mime" => this.mime,
+    "sha256" => this.sha256,
+    "bytes" => this.bytes,
+});
+
+fn artifacts_omitted(artifacts: &Option<Vec<Artifact>>) -> bool {
+    artifacts.as_ref().is_none_or(Vec::is_empty)
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TextAnswer {
     pub text: String,
+    #[serde(default, skip_serializing_if = "artifacts_omitted")]
+    pub artifacts: Option<Vec<Artifact>>,
 }
 
-impl fmt::Debug for TextAnswer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TextAnswer")
-            .field("text", &"<redacted>")
-            .finish()
-    }
-}
+redacted_debug!(TextAnswer, this {
+    "text" => "<redacted>",
+    "artifacts" => this.artifacts.as_ref().map(Vec::len),
+});
 
 /// 组合题的答案：`answers` 以子题 qid 为键，值按子题题型给出。
 ///
@@ -363,48 +509,36 @@ pub struct CompositeAnswer {
     pub answers: BTreeMap<String, CompositeChildAnswer>,
 }
 
-impl fmt::Debug for CompositeAnswer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CompositeAnswer")
-            .field("answers", &"<redacted>")
-            .finish()
+redacted_debug!(CompositeAnswer, this { "answers" => "<redacted>" });
+
+struct CompositeVisitor;
+
+impl<'de> Visitor<'de> for CompositeVisitor {
+    type Value = CompositeAnswer;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a composite answer object with only an `answers` field")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<CompositeAnswer, A::Error> {
+        let mut answers = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if key != "answers" {
+                return Err(A::Error::custom("composite answer has an unknown field"));
+            }
+            if answers.is_some() {
+                return Err(A::Error::custom("composite answer.answers is duplicated"));
+            }
+            answers = Some(map.next_value::<UniqueAnswers>()?.0);
+        }
+        let answers =
+            answers.ok_or_else(|| A::Error::custom("composite answer.answers is required"))?;
+        Ok(CompositeAnswer { answers })
     }
 }
 
 impl<'de> Deserialize<'de> for CompositeAnswer {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct CompositeVisitor;
-
-        impl<'de> Visitor<'de> for CompositeVisitor {
-            type Value = CompositeAnswer;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a composite answer object with only an `answers` field")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut answers: Option<BTreeMap<String, CompositeChildAnswer>> = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    if key != "answers" {
-                        return Err(A::Error::custom("composite answer has an unknown field"));
-                    }
-                    if answers.is_some() {
-                        return Err(A::Error::custom("composite answer.answers is duplicated"));
-                    }
-                    answers = Some(map.next_value::<UniqueAnswers>()?.0);
-                }
-                let answers = answers
-                    .ok_or_else(|| A::Error::custom("composite answer.answers is required"))?;
-                Ok(CompositeAnswer { answers })
-            }
-        }
-
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_map(CompositeVisitor)
     }
 }
@@ -412,37 +546,31 @@ impl<'de> Deserialize<'de> for CompositeAnswer {
 /// 子题答案映射：拒绝同一对象里重复出现的 qid 键。
 struct UniqueAnswers(BTreeMap<String, CompositeChildAnswer>);
 
-impl<'de> Deserialize<'de> for UniqueAnswers {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct AnswersVisitor;
+struct AnswersVisitor;
 
-        impl<'de> Visitor<'de> for AnswersVisitor {
-            type Value = UniqueAnswers;
+impl<'de> Visitor<'de> for AnswersVisitor {
+    type Value = UniqueAnswers;
 
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an object keyed by child question qid")
-            }
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an object keyed by child question qid")
+    }
 
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut answers = BTreeMap::new();
-                while let Some(key) = map.next_key::<String>()? {
-                    let value = map.next_value::<CompositeChildAnswer>()?;
-                    if answers.insert(key, value).is_some() {
-                        return Err(A::Error::custom(
-                            "composite answer contains a duplicate child qid",
-                        ));
-                    }
-                }
-                Ok(UniqueAnswers(answers))
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<UniqueAnswers, A::Error> {
+        let mut answers = BTreeMap::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let value = map.next_value::<CompositeChildAnswer>()?;
+            if answers.insert(key, value).is_some() {
+                return Err(A::Error::custom(
+                    "composite answer contains a duplicate child qid",
+                ));
             }
         }
+        Ok(UniqueAnswers(answers))
+    }
+}
 
+impl<'de> Deserialize<'de> for UniqueAnswers {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_map(AnswersVisitor)
     }
 }
@@ -506,6 +634,8 @@ pub enum ValidatedAnswer {
     Text {
         qid: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        artifacts: Vec<ValidatedArtifact>,
     },
     Composite {
         qid: String,
@@ -540,39 +670,25 @@ impl ValidatedAnswer {
 impl fmt::Debug for ValidatedAnswer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Choice { qid, .. } => f
-                .debug_struct("ValidatedAnswer::Choice")
-                .field("qid", qid)
-                .field("option_keys", &"<redacted>")
-                .finish(),
-            Self::MultiChoice { qid, .. } => f
-                .debug_struct("ValidatedAnswer::MultiChoice")
-                .field("qid", qid)
-                .field("option_keys", &"<redacted>")
-                .finish(),
+            Self::Choice { qid, .. } => {
+                variant_debug!(f, "ValidatedAnswer::Choice", qid, "option_keys" => "<redacted>")
+            }
+            Self::MultiChoice { qid, .. } => {
+                variant_debug!(f, "ValidatedAnswer::MultiChoice", qid, "option_keys" => "<redacted>")
+            }
             Self::FillBlank { qid, blanks } => {
                 let indexes: Vec<u32> = blanks.iter().map(|blank| blank.index).collect();
-                f.debug_struct("ValidatedAnswer::FillBlank")
-                    .field("qid", qid)
-                    .field("blank_indexes", &indexes)
-                    .field("blank_texts", &"<redacted>")
-                    .finish()
+                variant_debug!(f, "ValidatedAnswer::FillBlank", qid, "blank_indexes" => indexes, "blank_texts" => "<redacted>")
             }
-            Self::Judge { qid, .. } => f
-                .debug_struct("ValidatedAnswer::Judge")
-                .field("qid", qid)
-                .field("value", &"<redacted>")
-                .finish(),
-            Self::Text { qid, .. } => f
-                .debug_struct("ValidatedAnswer::Text")
-                .field("qid", qid)
-                .field("text", &"<redacted>")
-                .finish(),
-            Self::Composite { qid, .. } => f
-                .debug_struct("ValidatedAnswer::Composite")
-                .field("qid", qid)
-                .field("answers", &"<redacted>")
-                .finish(),
+            Self::Judge { qid, .. } => {
+                variant_debug!(f, "ValidatedAnswer::Judge", qid, "value" => "<redacted>")
+            }
+            Self::Text { qid, .. } => {
+                variant_debug!(f, "ValidatedAnswer::Text", qid, "text" => "<redacted>")
+            }
+            Self::Composite { qid, .. } => {
+                variant_debug!(f, "ValidatedAnswer::Composite", qid, "answers" => "<redacted>")
+            }
         }
     }
 }
@@ -610,6 +726,11 @@ pub enum AnswerError {
         field: &'static str,
         reason: &'static str,
     },
+    /// 附件 blob 在当前 profile CAS 中不存在；映射到 422 / `InputMissing`。
+    ArtifactMissing {
+        qid: String,
+        field: &'static str,
+    },
 }
 
 impl AnswerError {
@@ -617,6 +738,7 @@ impl AnswerError {
     pub const fn code(&self) -> ErrorCode {
         match self {
             Self::QuestionUnsupported { .. } => ErrorCode::Unsupported,
+            Self::ArtifactMissing { .. } => ErrorCode::InputMissing,
             _ => ErrorCode::ValidationFailed,
         }
     }
@@ -669,15 +791,33 @@ impl fmt::Display for AnswerError {
             Self::InvalidAnswer { qid, field, reason } => {
                 write!(f, "invalid answer for {qid} at {field}: {reason}")
             }
+            Self::ArtifactMissing { qid, field } => {
+                write!(f, "missing artifact for {qid} at {field}")
+            }
         }
     }
 }
 
 impl std::error::Error for AnswerError {}
 
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// `artifacts` 省略与显式空数组语义相同：摘要前统一折叠为 `None`，保持旧答案摘要不变。
+fn normalize_empty_artifacts(text: &mut TextAnswer) {
+    if text.artifacts.as_ref().is_some_and(Vec::is_empty) {
+        text.artifacts = None;
+    }
+}
+
 /// 答案包摘要：按 qid 排序、多选 option_keys 排序后取规范 JSON 的 sha256。
 ///
-/// 同一组答案不因文件条目顺序或多选选项顺序不同而改变业务键。
+/// 同一组答案不因文件条目顺序、多选选项顺序、空 artifacts 的两种写法不同而改变业务键。
 pub fn answer_set_digest(answer_set: &AnswerSet) -> String {
     let mut normalized = answer_set.clone();
     normalized
@@ -688,6 +828,7 @@ pub fn answer_set_digest(answer_set: &AnswerSet) -> String {
             AnswerResponse::Choice(choice) => choice.option_keys.sort(),
             AnswerResponse::MultiChoice(choice) => choice.option_keys.sort(),
             AnswerResponse::FillBlank(blank) => blank.blanks.sort_by_key(|item| item.index),
+            AnswerResponse::Text(text) => normalize_empty_artifacts(text),
             AnswerResponse::Composite(composite) => {
                 for child in composite.answers.values_mut() {
                     match child {
@@ -695,25 +836,33 @@ pub fn answer_set_digest(answer_set: &AnswerSet) -> String {
                         CompositeChildAnswer::FillBlank(blank) => {
                             blank.blanks.sort_by_key(|item| item.index);
                         }
-                        CompositeChildAnswer::Choice(_)
-                        | CompositeChildAnswer::Judge(_)
-                        | CompositeChildAnswer::Text(_) => {}
+                        CompositeChildAnswer::Text(text) => normalize_empty_artifacts(text),
+                        CompositeChildAnswer::Choice(_) | CompositeChildAnswer::Judge(_) => {}
                     }
                 }
             }
-            AnswerResponse::Judge(_) | AnswerResponse::Text(_) => {}
+            AnswerResponse::Judge(_) => {}
         }
     }
     let canonical =
         super::question_set::canonical_json(&normalized).expect("AnswerSet must serialize to JSON");
-    let digest = Sha256::digest(canonical.as_bytes());
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    hex_encode(&Sha256::digest(canonical.as_bytes()))
 }
+
+macro_rules! qid_error {
+    ($fn_name:ident, $variant:ident $(, $field:ident: $ty:ty)*) => {
+        fn $fn_name(qid: &str $(, $field: $ty)*) -> AnswerError {
+            AnswerError::$variant { qid: qid.into() $(, $field)* }
+        }
+    };
+}
+
+qid_error!(duplicate_qid, DuplicateQid);
+qid_error!(unknown_qid, UnknownQid);
+qid_error!(missing_qid, MissingQid);
+qid_error!(invalid_question, InvalidQuestion, reason: &'static str);
+qid_error!(artifact_missing, ArtifactMissing, field: &'static str);
+qid_error!(invalid_answer, InvalidAnswer, field: &'static str, reason: &'static str);
 
 /// 校验答案包：unsupported 题集优先拦下；随后检查 qid 完整性并逐题强类型校验。
 ///
@@ -721,6 +870,15 @@ pub fn answer_set_digest(answer_set: &AnswerSet) -> String {
 pub fn validate_answers(
     question_set: &QuestionSet,
     answer_set: &AnswerSet,
+) -> Result<Vec<ValidatedAnswer>, AnswerError> {
+    validate_answers_with(question_set, answer_set, &LocalArtifactResolver)
+}
+
+/// 用指定解析器校验答案包：附件来源解析与来源隔离由解析器负责。
+pub fn validate_answers_with(
+    question_set: &QuestionSet,
+    answer_set: &AnswerSet,
+    resolver: &dyn ArtifactResolver,
 ) -> Result<Vec<ValidatedAnswer>, AnswerError> {
     if let Some(summary) = unsupported_summary(question_set) {
         return Err(AnswerError::QuestionUnsupported {
@@ -737,37 +895,31 @@ pub fn validate_answers(
             .insert(question.qid.as_str(), question)
             .is_some()
         {
-            return Err(AnswerError::InvalidQuestion {
-                qid: question.qid.clone(),
-                reason: "duplicate question qid",
-            });
+            return Err(invalid_question(
+                question.qid.as_str(),
+                "duplicate question qid",
+            ));
         }
     }
 
     let mut seen_answers: HashSet<&str> = HashSet::new();
     for answer in &answer_set.answers {
         if !seen_answers.insert(answer.qid.as_str()) {
-            return Err(AnswerError::DuplicateQid {
-                qid: answer.qid.clone(),
-            });
+            return Err(duplicate_qid(&answer.qid));
         }
     }
 
     let mut answers_by_qid: HashMap<&str, &Answer> = HashMap::new();
     for answer in &answer_set.answers {
         if !questions_by_qid.contains_key(answer.qid.as_str()) {
-            return Err(AnswerError::UnknownQid {
-                qid: answer.qid.clone(),
-            });
+            return Err(unknown_qid(&answer.qid));
         }
         answers_by_qid.insert(answer.qid.as_str(), answer);
     }
 
     for question in &question_set.questions {
         if !answers_by_qid.contains_key(question.qid.as_str()) {
-            return Err(AnswerError::MissingQid {
-                qid: question.qid.clone(),
-            });
+            return Err(missing_qid(&question.qid));
         }
     }
 
@@ -776,25 +928,24 @@ pub fn validate_answers(
         let answer = answers_by_qid
             .get(question.qid.as_str())
             .expect("missing qid checked above");
-        validated.push(validate_one(question, answer)?);
+        validated.push(validate_one(question, answer, resolver)?);
     }
     Ok(validated)
 }
 
-fn validate_one(question: &Question, answer: &Answer) -> Result<ValidatedAnswer, AnswerError> {
+fn validate_one(
+    question: &Question,
+    answer: &Answer,
+    resolver: &dyn ArtifactResolver,
+) -> Result<ValidatedAnswer, AnswerError> {
     let qid = question.qid.as_str();
+    let invalid = |reason| invalid_question(qid, reason);
     if response_kind_for_raw_answer_type(question.raw_answer_type).is_some() {
         if !response_matches_raw_answer_type(question.raw_answer_type, &question.response) {
-            return Err(AnswerError::InvalidQuestion {
-                qid: qid.to_owned(),
-                reason: "response does not match raw_answer_type",
-            });
+            return Err(invalid("response does not match raw_answer_type"));
         }
     } else if !is_enabled_raw_answer_type(question.raw_answer_type) {
-        return Err(AnswerError::InvalidQuestion {
-            qid: qid.to_owned(),
-            reason: "unsupported question was not rejected",
-        });
+        return Err(invalid("unsupported question was not rejected"));
     }
 
     match (&question.response, &answer.response) {
@@ -826,18 +977,17 @@ fn validate_one(question: &Question, answer: &Answer) -> Result<ValidatedAnswer,
             })
         }
         (QuestionResponse::Text { .. }, AnswerResponse::Text(payload)) => {
-            validate_plain_text(&payload.text).map_err(|err| AnswerError::InvalidAnswer {
-                qid: qid.to_owned(),
-                field: "text.text",
-                reason: err.reason(),
-            })?;
+            validate_plain_text(&payload.text)
+                .map_err(|err| invalid_answer(qid, "text.text", err.reason()))?;
+            let artifacts = validate_artifacts(qid, payload.artifacts.as_deref(), resolver)?;
             Ok(ValidatedAnswer::Text {
                 qid: qid.to_owned(),
                 text: payload.text.clone(),
+                artifacts,
             })
         }
         (QuestionResponse::Composite {}, AnswerResponse::Composite(payload)) => {
-            validate_composite(qid, question, payload)
+            validate_composite(qid, question, payload, resolver)
         }
         (response, answer_response) => Err(AnswerError::KindMismatch {
             qid: qid.to_owned(),
@@ -851,12 +1001,13 @@ fn validate_composite(
     qid: &str,
     question: &Question,
     payload: &CompositeAnswer,
+    resolver: &dyn ArtifactResolver,
 ) -> Result<ValidatedAnswer, AnswerError> {
     if !composite_children_supported(&question.children) {
-        return Err(AnswerError::InvalidQuestion {
-            qid: qid.to_owned(),
-            reason: "composite children are missing or invalid",
-        });
+        return Err(invalid_question(
+            qid,
+            "composite children are missing or invalid",
+        ));
     }
     let child_qids: HashSet<&str> = question
         .children
@@ -865,24 +1016,16 @@ fn validate_composite(
         .collect();
     for child_qid in payload.answers.keys() {
         if !child_qids.contains(child_qid.as_str()) {
-            return Err(AnswerError::UnknownQid {
-                qid: child_qid.clone(),
-            });
+            return Err(unknown_qid(child_qid));
         }
     }
     for child in &question.children {
         if !payload.answers.contains_key(&child.qid) {
-            return Err(AnswerError::MissingQid {
-                qid: child.qid.clone(),
-            });
+            return Err(missing_qid(&child.qid));
         }
     }
     for child in &question.children {
-        let value = payload
-            .answers
-            .get(&child.qid)
-            .expect("missing child answers checked above");
-        validate_composite_child(child, value)?;
+        validate_composite_child(child, &payload.answers[&child.qid], resolver)?;
     }
     Ok(ValidatedAnswer::Composite {
         qid: qid.to_owned(),
@@ -893,6 +1036,7 @@ fn validate_composite(
 fn validate_composite_child(
     child: &Question,
     value: &CompositeChildAnswer,
+    resolver: &dyn ArtifactResolver,
 ) -> Result<(), AnswerError> {
     let qid = child.qid.as_str();
     match (&child.response, value) {
@@ -908,11 +1052,10 @@ fn validate_composite_child(
         }
         (QuestionResponse::Judge {}, CompositeChildAnswer::Judge(_)) => Ok(()),
         (QuestionResponse::Text { .. }, CompositeChildAnswer::Text(payload)) => {
-            validate_plain_text(&payload.text).map_err(|err| AnswerError::InvalidAnswer {
-                qid: qid.to_owned(),
-                field: "text.text",
-                reason: err.reason(),
-            })
+            validate_plain_text(&payload.text)
+                .map_err(|err| invalid_answer(qid, "text.text", err.reason()))?;
+            validate_artifacts(qid, payload.artifacts.as_deref(), resolver)?;
+            Ok(())
         }
         (response, value) => Err(AnswerError::KindMismatch {
             qid: qid.to_owned(),
@@ -933,42 +1076,25 @@ fn validate_option_keys(
     } else {
         "multi_choice.option_keys"
     };
+    let invalid = |reason| invalid_answer(qid, field, reason);
     if exactly_one {
         if option_keys.len() != 1 {
-            return Err(AnswerError::InvalidAnswer {
-                qid: qid.to_owned(),
-                field,
-                reason: "must contain exactly one option key",
-            });
+            return Err(invalid("must contain exactly one option key"));
         }
     } else {
         if option_keys.is_empty() {
-            return Err(AnswerError::InvalidAnswer {
-                qid: qid.to_owned(),
-                field,
-                reason: "must contain at least one option key",
-            });
+            return Err(invalid("must contain at least one option key"));
         }
-        let mut seen = HashSet::new();
-        for key in option_keys {
-            if !seen.insert(key.as_str()) {
-                return Err(AnswerError::InvalidAnswer {
-                    qid: qid.to_owned(),
-                    field,
-                    reason: "option keys must be unique",
-                });
-            }
+        let unique: HashSet<&str> = option_keys.iter().map(String::as_str).collect();
+        if unique.len() != option_keys.len() {
+            return Err(invalid("option keys must be unique"));
         }
     }
 
     let known: HashSet<&str> = options.iter().map(|option| option.key.as_str()).collect();
     for key in option_keys {
         if !known.contains(key.as_str()) {
-            return Err(AnswerError::InvalidAnswer {
-                qid: qid.to_owned(),
-                field,
-                reason: "option key is not in the question options",
-            });
+            return Err(invalid("option key is not in the question options"));
         }
     }
     Ok(())
@@ -979,44 +1105,334 @@ fn validate_fill_blank(
     slots: &[BlankSlot],
     payload: &FillBlankAnswer,
 ) -> Result<(), AnswerError> {
+    let invalid_q = |reason| invalid_question(qid, reason);
+    let invalid = |reason| invalid_answer(qid, "fill_blank.blanks", reason);
     if slots.is_empty() {
-        return Err(AnswerError::InvalidQuestion {
-            qid: qid.to_owned(),
-            reason: "fill_blank question has no blank slots",
-        });
+        return Err(invalid_q("fill_blank question has no blank slots"));
     }
     if slots.len() > MAX_BLANK_SLOTS as usize {
-        return Err(AnswerError::InvalidQuestion {
-            qid: qid.to_owned(),
-            reason: "fill_blank question has too many blank slots",
-        });
+        return Err(invalid_q("fill_blank question has too many blank slots"));
     }
     if !valid_blank_slots(slots) {
-        return Err(AnswerError::InvalidQuestion {
-            qid: qid.to_owned(),
-            reason: "blank slots must be contiguous from 1",
-        });
+        return Err(invalid_q("blank slots must be contiguous from 1"));
     }
     if payload.blanks.len() != slots.len() {
-        return Err(AnswerError::InvalidAnswer {
-            qid: qid.to_owned(),
-            field: "fill_blank.blanks",
-            reason: "blank count does not match the question slots",
-        });
+        return Err(invalid("blank count does not match the question slots"));
     }
     for (slot, blank) in slots.iter().zip(&payload.blanks) {
         if blank.index != slot.index {
-            return Err(AnswerError::InvalidAnswer {
-                qid: qid.to_owned(),
-                field: "fill_blank.blanks",
-                reason: "blank indices must match the question slots in order",
-            });
+            return Err(invalid(
+                "blank indices must match the question slots in order",
+            ));
         }
-        validate_plain_text(&blank.text).map_err(|err| AnswerError::InvalidAnswer {
-            qid: qid.to_owned(),
-            field: "fill_blank.blanks",
-            reason: err.reason(),
-        })?;
+        validate_plain_text(&blank.text).map_err(|err| invalid(err.reason()))?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 附件校验（D59）
+// ---------------------------------------------------------------------------
+
+enum ArtifactReadError {
+    NotFound,
+    NotAccessible,
+    Symlink,
+    NotRegular,
+    Empty,
+    TooLarge,
+    Changed,
+    Unreadable,
+}
+
+impl ArtifactReadError {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::NotFound => "artifact file does not exist",
+            Self::NotAccessible => "artifact file is not accessible",
+            Self::Symlink => "artifact path must not be a symbolic link",
+            Self::NotRegular => "artifact path must be a regular file",
+            Self::Empty => "artifact file is empty",
+            Self::TooLarge => "artifact exceeds 200 MiB limit",
+            Self::Changed => "artifact file changed while it was read",
+            Self::Unreadable => "artifact file could not be read",
+        }
+    }
+}
+
+fn read_artifact_bytes(path: &str) -> Result<(u64, String), ArtifactReadError> {
+    // 拒绝父目录中的符号链接，避免校验与上传经由不同解析路径落到别的文件。
+    // 校验后到上传打开文件之间仍有 TOCTOU 窗口；调用方在上传前用
+    // `recheck_validated_artifact` 再校验一次字节与摘要。
+    for ancestor in Path::new(path).ancestors().skip(1) {
+        if fs::symlink_metadata(ancestor).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(ArtifactReadError::Symlink);
+        }
+    }
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Err(ArtifactReadError::NotFound),
+        Err(_) => return Err(ArtifactReadError::NotAccessible),
+    };
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        return Err(ArtifactReadError::Symlink);
+    }
+    if !file_type.is_file() {
+        return Err(ArtifactReadError::NotRegular);
+    }
+    let expected_bytes = metadata.len();
+    if expected_bytes == 0 {
+        return Err(ArtifactReadError::Empty);
+    }
+    if expected_bytes > MAX_ARTIFACT_BYTES {
+        return Err(ArtifactReadError::TooLarge);
+    }
+    let mut file = fs::File::open(path).map_err(|err| {
+        if err.kind() == ErrorKind::NotFound {
+            ArtifactReadError::NotFound
+        } else {
+            ArtifactReadError::Unreadable
+        }
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err(ArtifactReadError::Unreadable),
+        };
+        total = total.saturating_add(read as u64);
+        if total > MAX_ARTIFACT_BYTES {
+            return Err(ArtifactReadError::TooLarge);
+        }
+        hasher.update(&buffer[..read]);
+    }
+    if total == 0 {
+        return Err(ArtifactReadError::Empty);
+    }
+    if total != expected_bytes {
+        return Err(ArtifactReadError::Changed);
+    }
+    Ok((total, hex_encode(&hasher.finalize())))
+}
+
+fn is_image_extension(extension: &str) -> bool {
+    IMAGE_EXTENSIONS.contains(&extension)
+}
+
+fn valid_mime_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
+                )
+        })
+}
+
+fn valid_mime(mime: &str) -> bool {
+    let Some((major, minor)) = mime.split_once('/') else {
+        return false;
+    };
+    valid_mime_token(major) && valid_mime_token(minor)
+}
+
+fn is_image_mime(mime: &str) -> bool {
+    mime.split_once('/')
+        .is_some_and(|(major, _)| major.eq_ignore_ascii_case("image"))
+}
+
+fn extension_of(name: &str) -> Option<String> {
+    let (_, extension) = name.rsplit_once('.')?;
+    if extension.is_empty() {
+        return None;
+    }
+    Some(extension.to_ascii_lowercase())
+}
+
+fn path_extension_of(path: &str) -> Option<String> {
+    Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+}
+
+fn validate_artifact_filename(name: &str) -> Option<&'static str> {
+    if name.trim().is_empty() || name == "." || name == ".." {
+        return Some("artifact filename is empty");
+    }
+    if name.chars().count() > 255 {
+        return Some("artifact filename is too long");
+    }
+    if name
+        .chars()
+        .any(|ch| ch == '/' || ch == '\\' || ch.is_control() || ch == '\u{FEFF}')
+    {
+        return Some("artifact filename contains a path separator or control character");
+    }
+    None
+}
+
+/// 校验单个附件并返回快照；失败原因不含本地路径。校验顺序遵循 D59。
+pub fn validate_artifact(qid: &str, artifact: &Artifact) -> Result<ValidatedArtifact, AnswerError> {
+    validate_artifact_with(qid, artifact, &LocalArtifactResolver)
+}
+
+/// 用指定解析器校验单个附件：本地绝对路径或当前 profile 的 blob。
+pub fn validate_artifact_with(
+    qid: &str,
+    artifact: &Artifact,
+    resolver: &dyn ArtifactResolver,
+) -> Result<ValidatedArtifact, AnswerError> {
+    let path_err = |reason| invalid_answer(qid, "artifact.path", reason);
+    let sha_err = |reason| invalid_answer(qid, "artifact.sha256", reason);
+    let name_err = |reason| invalid_answer(qid, "artifact.filename", reason);
+    let mime_err = |reason| invalid_answer(qid, "artifact.mime", reason);
+    let source = parse_artifact_source(&artifact.path).map_err(|err| path_err(err.reason()))?;
+    let mut bytes_verified = true;
+    let content = match resolver.resolve(&source) {
+        Ok(content) => content,
+        Err(ArtifactResolveError::Missing) => match &source {
+            ArtifactSource::Blob(sha256) if resolver.accepts_declared_blob(sha256) => {
+                // 预览不能确认未上传字节；仅继续校验摘要与元数据，bytes 不参与预览表单。
+                bytes_verified = false;
+                ArtifactContent {
+                    bytes: 0,
+                    sha256: sha256.clone(),
+                }
+            }
+            _ => return Err(artifact_missing(qid, "artifact.path")),
+        },
+        Err(ArtifactResolveError::Invalid(reason)) => return Err(path_err(reason)),
+    };
+    if bytes_verified {
+        if content.bytes == 0 {
+            return Err(path_err("artifact file is empty"));
+        }
+        if content.bytes > MAX_ARTIFACT_BYTES {
+            return Err(path_err("artifact exceeds 200 MiB limit"));
+        }
+    }
+    if content.sha256.len() != 64 || !content.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(path_err("artifact content digest is invalid"));
+    }
+    let bytes = content.bytes;
+    let sha256 = content.sha256.to_ascii_lowercase();
+    if let Some(expected) = &artifact.sha256 {
+        let expected_valid =
+            expected.len() == 64 && expected.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if !expected_valid {
+            return Err(sha_err("sha256 must contain 64 hexadecimal characters"));
+        }
+        if !sha256.eq_ignore_ascii_case(expected) {
+            return Err(sha_err("sha256 does not match file contents"));
+        }
+    }
+    let canonical_path = match &source {
+        ArtifactSource::Local(path) => path.clone(),
+        ArtifactSource::Blob(sha256) => format!("blob:{sha256}"),
+    };
+    let filename = match &artifact.filename {
+        Some(filename) => filename.clone(),
+        None => match &source {
+            ArtifactSource::Blob(_) => return Err(name_err("artifact filename is missing")),
+            ArtifactSource::Local(path) => Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+                .ok_or_else(|| name_err("artifact filename is missing"))?,
+        },
+    };
+    if let Some(reason) = validate_artifact_filename(&filename) {
+        return Err(name_err(reason));
+    }
+    if artifact.mime.len() > 255 || !valid_mime(&artifact.mime) {
+        return Err(mime_err("mime must have type/subtype form"));
+    }
+    let name_extension = extension_of(&filename);
+    let path_extension = match &source {
+        ArtifactSource::Local(path) => path_extension_of(path),
+        ArtifactSource::Blob(_) => None,
+    };
+    match artifact.kind {
+        ArtifactKind::Image => {
+            if !name_extension.as_deref().is_some_and(is_image_extension) {
+                return Err(path_err(
+                    "image artifact requires a png/jpg/jpeg/gif/bmp/webp extension",
+                ));
+            }
+            if path_extension
+                .as_deref()
+                .is_some_and(|extension| !is_image_extension(extension))
+            {
+                return Err(path_err(
+                    "artifact path extension conflicts with image kind",
+                ));
+            }
+            if !is_image_mime(&artifact.mime) {
+                return Err(mime_err("image artifact requires image/* mime"));
+            }
+        }
+        ArtifactKind::File => {
+            if name_extension.as_deref().is_some_and(is_image_extension)
+                || path_extension.as_deref().is_some_and(is_image_extension)
+            {
+                return Err(path_err("artifact extension conflicts with file kind"));
+            }
+            if is_image_mime(&artifact.mime) {
+                return Err(mime_err("file artifact requires non-image mime"));
+            }
+        }
+    }
+    Ok(ValidatedArtifact {
+        kind: artifact.kind,
+        path: canonical_path,
+        filename,
+        mime: artifact.mime.clone(),
+        sha256,
+        bytes,
+    })
+}
+
+fn validate_artifacts(
+    qid: &str,
+    artifacts: Option<&[Artifact]>,
+    resolver: &dyn ArtifactResolver,
+) -> Result<Vec<ValidatedArtifact>, AnswerError> {
+    artifacts
+        .unwrap_or(&[])
+        .iter()
+        .map(|artifact| validate_artifact_with(qid, artifact, resolver))
+        .collect()
+}
+
+/// 上传前重新校验文件快照：防止在校验与上传之间文件被替换、改大小或改内容。
+pub fn recheck_validated_artifact(
+    qid: &str,
+    artifact: &ValidatedArtifact,
+) -> Result<(), AnswerError> {
+    recheck_validated_artifact_with(qid, artifact, &LocalArtifactResolver)
+}
+
+/// 用指定解析器复核快照：blob 走 CAS 校验，本地路径重新读文件。
+pub fn recheck_validated_artifact_with(
+    qid: &str,
+    artifact: &ValidatedArtifact,
+    resolver: &dyn ArtifactResolver,
+) -> Result<(), AnswerError> {
+    let path_err = |reason| invalid_answer(qid, "artifact.path", reason);
+    let source = parse_artifact_source(&artifact.path).map_err(|err| path_err(err.reason()))?;
+    let content = resolver.resolve(&source).map_err(|err| match err {
+        ArtifactResolveError::Missing => artifact_missing(qid, "artifact.path"),
+        ArtifactResolveError::Invalid(reason) => path_err(reason),
+    })?;
+    if content.bytes != artifact.bytes || content.sha256.to_ascii_lowercase() != artifact.sha256 {
+        return Err(path_err("artifact file changed since validation"));
     }
     Ok(())
 }
@@ -1066,6 +1482,15 @@ fn override_property(schema: &mut Value, property: &str, value: Value) {
         .as_object_mut()
         .expect("derived payload properties must be an object");
     properties.insert(property.to_owned(), value);
+}
+
+fn override_properties(schema: &mut Value, properties: Value) {
+    for (name, value) in properties
+        .as_object()
+        .expect("override properties must be an object")
+    {
+        override_property(schema, name, value.clone());
+    }
 }
 
 fn option_key_item_schema(options: &[QuestionOption]) -> Value {
@@ -1144,12 +1569,13 @@ fn fill_blank_payload_schema(blanks: &[BlankSlot]) -> Value {
             .iter()
             .map(|slot| {
                 let mut item = payload_schema::<BlankAnswer>();
-                override_property(
+                override_properties(
                     &mut item,
-                    "index",
-                    json!({ "type": "integer", "const": slot.index }),
+                    json!({
+                        "index": { "type": "integer", "const": slot.index },
+                        "text": plain_text_schema()
+                    }),
                 );
-                override_property(&mut item, "text", plain_text_schema());
                 item
             })
             .collect();
@@ -1164,9 +1590,68 @@ fn fill_blank_payload_schema(blanks: &[BlankSlot]) -> Value {
     payload
 }
 
+fn artifact_payload_schema() -> Value {
+    let mut schema = payload_schema::<Artifact>();
+    override_properties(
+        &mut schema,
+        json!({
+            "path": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|blob:[0-9A-Fa-f]{64}$)"
+            },
+            "filename": {
+                "oneOf": [
+                    { "type": "null" },
+                    {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 255,
+                        "allOf": [
+                            { "pattern": "\\S" },
+                            { "pattern": "^[^/\\\\\\u0000-\\u001F\\u007F-\\u009F\\uFEFF]+$" },
+                            { "not": { "enum": [".", ".."] } }
+                        ]
+                    }
+                ]
+            },
+            "mime": {
+                "type": "string",
+                "minLength": 3,
+                "maxLength": 255,
+                "pattern": "^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+$"
+            },
+            "sha256": {
+                "oneOf": [
+                    { "type": "null" },
+                    {
+                        "type": "string",
+                        "pattern": "^[0-9A-Fa-f]{64}$"
+                    }
+                ]
+            }
+        }),
+    );
+    schema
+}
+
 fn text_payload_schema() -> Value {
     let mut payload = payload_schema::<TextAnswer>();
-    override_property(&mut payload, "text", plain_text_schema());
+    override_properties(
+        &mut payload,
+        json!({
+            "text": plain_text_schema(),
+            "artifacts": {
+                "oneOf": [
+                    { "type": "null" },
+                    {
+                        "type": "array",
+                        "items": artifact_payload_schema()
+                    }
+                ]
+            }
+        }),
+    );
     payload
 }
 
@@ -1282,4 +1767,93 @@ pub fn answer_schema(question_set: &QuestionSet) -> Value {
             "answers": answers_schema
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct PreviewResolver(String);
+
+    impl ArtifactResolver for PreviewResolver {
+        fn resolve(&self, _: &ArtifactSource) -> Result<ArtifactContent, ArtifactResolveError> {
+            Err(ArtifactResolveError::Missing)
+        }
+
+        fn accepts_declared_blob(&self, sha256: &str) -> bool {
+            sha256 == self.0
+        }
+    }
+
+    #[test]
+    fn parse_artifact_source_matches_contract_path_rules() {
+        let p = parse_artifact_source;
+        let sha = "A".repeat(64);
+        let blob = p(&format!("blob:{sha}")).unwrap();
+        assert_eq!(blob, ArtifactSource::Blob(sha.to_ascii_lowercase()));
+        for raw in ["/tmp/a.png", "C:\\a.png", "c:/a.png"] {
+            assert!(matches!(p(raw), Ok(ArtifactSource::Local(_))), "{raw}");
+        }
+        for raw in ["\\\\server\\share\\a.png", "dir\\a.png", "\\a.png"] {
+            assert_eq!(p(raw).unwrap_err(), ArtifactPathError::Relative, "{raw}");
+        }
+        let upper_blob = format!("BLOB:{sha}");
+        for raw in ["C:foo", upper_blob.as_str(), "file:///a.png"] {
+            let err = p(raw).unwrap_err();
+            assert_eq!(err, ArtifactPathError::UnsupportedScheme, "{raw}");
+        }
+        for raw in [
+            "blob:xyz".to_string(),
+            format!("blob:{}", "a".repeat(63)),
+            format!("blob:{}", "a".repeat(65)),
+        ] {
+            let err = p(&raw).unwrap_err();
+            assert_eq!(err, ArtifactPathError::InvalidBlobDigest, "{raw}");
+        }
+    }
+
+    #[test]
+    fn declared_blob_preview_skips_bytes_but_enforces_metadata() {
+        let sha = "a".repeat(64);
+        let resolver = PreviewResolver(sha.clone());
+        let artifact = Artifact {
+            kind: ArtifactKind::Image,
+            path: format!("blob:{sha}"),
+            filename: Some("preview.png".to_string()),
+            mime: "image/png".to_string(),
+            sha256: Some(sha.to_ascii_uppercase()),
+        };
+        let validated = validate_artifact_with("q1", &artifact, &resolver).unwrap();
+        assert_eq!(validated.bytes, 0);
+        assert_eq!(validated.sha256, sha);
+        assert_eq!(validated.filename, "preview.png");
+
+        let err = validate_artifact_with("q1", &artifact, &LocalArtifactResolver).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("blob artifact requires a CAS resolver"),
+            "{err}"
+        );
+
+        let other = PreviewResolver("b".repeat(64));
+        let err = validate_artifact_with("q1", &artifact, &other).unwrap_err();
+        assert!(
+            matches!(err, AnswerError::ArtifactMissing { .. }),
+            "{err:?}"
+        );
+
+        let check_err = |bad: &Artifact, text: &str| {
+            let err = validate_artifact_with("q1", bad, &resolver).unwrap_err();
+            assert!(err.to_string().contains(text), "{err}");
+        };
+        let mut bad = artifact.clone();
+        bad.filename = None;
+        check_err(&bad, "artifact filename is missing");
+        bad = artifact.clone();
+        bad.sha256 = Some("c".repeat(64));
+        check_err(&bad, "sha256 does not match file contents");
+        bad = artifact.clone();
+        bad.kind = ArtifactKind::File;
+        check_err(&bad, "artifact extension conflicts with file kind");
+    }
 }

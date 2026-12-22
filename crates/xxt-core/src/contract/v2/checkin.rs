@@ -6,27 +6,23 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{CheckinAnswerVersion, CheckinListVersion, CheckinLocationVersion};
+use super::{wire_enum, CheckinAnswerVersion, CheckinListVersion, CheckinLocationVersion};
 
-/// 签到类型映射：平台 `otherId` 0/2/3/4/5，未知值一律 `unknown`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum CheckinKind {
-    Click,
-    Location,
-    QrCode,
-    Gesture,
-    Password,
-    Unknown,
-}
+wire_enum!(plain
+    /// 签到类型映射：平台 `otherId` 0/2/3/4/5，未知值一律 `unknown`。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    pub enum CheckinKind {
+        Click => "click", Location => "location", QrCode => "qr_code", Gesture => "gesture", Password => "password", Unknown => "unknown",
+    }
+);
 
-/// 服务端提交后的稳定结果状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum CheckinAnswerStatus {
-    Signed,
-    AlreadySigned,
-}
+wire_enum!(plain
+    /// 服务端提交后的稳定结果状态。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    pub enum CheckinAnswerStatus {
+        Signed => "signed", AlreadySigned => "already_signed",
+    }
+);
 
 /// 列表中的一条进行中签到活动。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

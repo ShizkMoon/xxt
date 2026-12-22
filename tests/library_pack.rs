@@ -73,642 +73,211 @@ const FINAL_QUIZ: &str = include_str!("fixtures/pages/biz-final-quiz.html");
 const LISTENING: &str = include_str!("fixtures/pages/synthetic-dowork-listening.html");
 const SCHEDULE: &str = include_str!("fixtures/pages/kb_curriculum_getMyLessons.json");
 
+macro_rules! tb { ($($t:tt)*) => { $($t)* }; }
+tb! {
 static NEXT_CASE: AtomicU32 = AtomicU32::new(0);
 static NEXT_PROFILE: AtomicI64 = AtomicI64::new(0);
-
-fn zero_budgets() -> [Budget; 6] {
-    [Budget {
-        min_interval_ms: 0,
-        burst: 1,
-        jitter_ms: 0,
-    }; 6]
-}
-
-struct TestDir {
-    dir: PathBuf,
-}
-
+fn zero_budgets() -> [Budget; 6] { [Budget { min_interval_ms: 0, burst: 1, jitter_ms: 0 }; 6] }
+struct TestDir { dir: PathBuf }
 impl TestDir {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "xxt-library-pack-test-{}-{}-{}",
-            process::id(),
-            tag,
-            NEXT_CASE.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self { dir }
+        let dir = std::env::temp_dir().join(format!("xxt-library-pack-test-{}-{}-{}", process::id(), tag, NEXT_CASE.fetch_add(1, Ordering::SeqCst)));
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap(); Self { dir }
     }
 }
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-/// 读路径 9010 退避在 `start_paused` 测试里靠自动推进时间压缩；真实 Solver（HTTP/命令）
-/// 需要真实时钟，因此在拉取验证码图片时恢复时间流动，或在指定调用前重新暂停。
-#[derive(Clone, Copy, Default)]
-struct TimeControl {
-    resume_on_binary: bool,
-    pause_on_send: Option<usize>,
-}
-
-struct TimeControlTransport {
-    inner: Arc<ReplayTransport>,
-    control: TimeControl,
-    resumed: Arc<AtomicBool>,
-}
-
+impl Drop for TestDir { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); } }
+/// 读路径 9010 退避在 start_paused 测试里靠自动推进时间压缩；真实 Solver 需要真实时钟，因此拉取验证码图片时恢复时间流动，或在指定调用前暂停。
+#[derive(Clone, Copy, Default)] struct TimeControl { resume_on_binary: bool, pause_on_send: Option<usize> }
+struct TimeControlTransport { inner: Arc<ReplayTransport>, control: TimeControl, resumed: Arc<AtomicBool> }
 impl AuthorizedTransport for TimeControlTransport {
-    fn send<'a>(
-        &'a self,
-        request: AuthorizedRequest<ProtoRequest>,
-    ) -> BoxFuture<'a, Result<Response, ProtoError>> {
-        Box::pin(async move {
-            if self.control.pause_on_send == Some(self.inner.call_count() + 1) {
-                tokio::time::pause();
-            }
-            self.inner.send(request).await
-        })
+    fn send<'a>(&'a self, request: AuthorizedRequest<ProtoRequest>) -> BoxFuture<'a, Result<Response, ProtoError>> {
+        Box::pin(async move { if self.control.pause_on_send == Some(self.inner.call_count() + 1) { tokio::time::pause(); } self.inner.send(request).await })
     }
-
-    fn fetch_binary<'a>(
-        &'a self,
-        request: AuthorizedRequest<BinaryRequest>,
-    ) -> BoxFuture<'a, Result<BinaryResponse, ProtoError>> {
-        Box::pin(async move {
-            if self.control.resume_on_binary && !self.resumed.swap(true, Ordering::SeqCst) {
-                tokio::time::resume();
-            }
-            self.inner.fetch_binary(request).await
-        })
+    fn fetch_binary<'a>(&'a self, request: AuthorizedRequest<BinaryRequest>) -> BoxFuture<'a, Result<BinaryResponse, ProtoError>> {
+        Box::pin(async move { if self.control.resume_on_binary && !self.resumed.swap(true, Ordering::SeqCst) { tokio::time::resume(); } self.inner.fetch_binary(request).await })
     }
 }
-
-struct Env {
-    _dir: TestDir,
-    db_path: PathBuf,
-    secrets: Arc<Secrets>,
-    replay: Arc<ReplayTransport>,
-    services: Arc<RuntimeServices>,
-    config: Config,
-    clean_profiles: Mutex<Vec<i64>>,
-}
-
+struct Env { _dir: TestDir, db_path: PathBuf, secrets: Arc<Secrets>, replay: Arc<ReplayTransport>, services: Arc<RuntimeServices>, config: Config, clean_profiles: Mutex<Vec<i64>> }
 impl Env {
-    fn new(tag: &str) -> Self {
-        Self::with_config(tag, Config::default())
-    }
-
+    fn new(tag: &str) -> Self { Self::with_config(tag, Config::default()) }
     fn with_config(tag: &str, config: Config) -> Self {
-        let auto_solver = config
-            .solver
-            .chain
-            .first()
-            .is_some_and(|name| name != "agent");
-        Self::with_config_and_control(
-            tag,
-            config,
-            TimeControl {
-                resume_on_binary: auto_solver,
-                pause_on_send: None,
-            },
-        )
+        let auto_solver = config.solver.chain.first().is_some_and(|name| name != "agent");
+        Self::with_config_and_control(tag, config, TimeControl { resume_on_binary: auto_solver, pause_on_send: None })
     }
-
     fn with_config_and_control(tag: &str, config: Config, control: TimeControl) -> Self {
-        let dir = TestDir::new(tag);
-        let db_path = dir.dir.join("xxt.db");
+        let dir = TestDir::new(tag); let db_path = dir.dir.join("xxt.db");
         let _ = Store::open(&db_path).unwrap();
         let gate = Arc::new(Gate::new(Store::open(&db_path).unwrap()).with_budgets(zero_budgets()));
         let secrets = Arc::new(Secrets::load_or_create(dir.dir.join("master.key")).unwrap());
         let replay = Arc::new(ReplayTransport::new(Vec::new()));
         let solvers = Arc::new(SolverChain::from_global_config(&config).unwrap());
-        let transport: Arc<dyn AuthorizedTransport> =
-            if control.resume_on_binary || control.pause_on_send.is_some() {
-                Arc::new(TimeControlTransport {
-                    inner: replay.clone(),
-                    control,
-                    resumed: Arc::new(AtomicBool::new(false)),
-                })
-            } else {
-                replay.clone()
-            };
+        let transport: Arc<dyn AuthorizedTransport> = if control.resume_on_binary || control.pause_on_send.is_some() {
+            Arc::new(TimeControlTransport { inner: replay.clone(), control, resumed: Arc::new(AtomicBool::new(false)) })
+        } else { replay.clone() };
         let platform = Arc::new(Platform::new(gate.clone(), secrets.clone(), transport));
-        let services = Arc::new(RuntimeServices::new(
-            gate.clone(),
-            secrets.clone(),
-            solvers,
-            platform.clone(),
-        ));
-        Self {
-            _dir: dir,
-            db_path,
-            secrets,
-            replay,
-            services,
-            config,
-            clean_profiles: Mutex::new(Vec::new()),
-        }
+        let services = Arc::new(RuntimeServices::new(gate, secrets.clone(), solvers, platform));
+        Self { _dir: dir, db_path, secrets, replay, services, config, clean_profiles: Mutex::new(Vec::new()) }
     }
-
-    fn open_store(&self) -> Store {
-        Store::open(&self.db_path).unwrap()
-    }
-
-    fn context(&self, now: i64) -> Context {
-        Context::new(
-            self.open_store(),
-            TempRoot::new(),
-            Arc::new(FixedClock::new(now)),
-            self.config.clone(),
-        )
-        .with_services(self.services.clone())
-    }
-
-    fn push(&self, reply: ReplayReply) {
-        self.replay.push(reply);
-    }
-
-    fn push_ok(&self, body: &str) {
-        self.push(ok(body));
-    }
-
-    fn push_redirect(&self, location: &str) {
-        self.push(ReplayReply::Response(Response {
-            status: 302,
-            location: Some(location.to_string()),
-            body: String::new(),
-            set_cookies: Vec::new(),
-        }));
-    }
-
-    fn push_binary(&self, body: Vec<u8>, content_disposition: Option<&str>) {
-        self.push(ReplayReply::BinaryBody {
-            response: BinaryResponse {
-                status: 200,
-                location: None,
-                content_disposition: content_disposition.map(str::to_owned),
-                bytes: 0,
-            },
-            body,
-        });
-    }
-
-    fn push_status(&self, status: u16, body: &str) {
-        self.push(ReplayReply::Response(Response {
-            status,
-            location: None,
-            body: body.to_string(),
-            set_cookies: Vec::new(),
-        }));
-    }
-
-    fn count(&self, sql: &str) -> i64 {
-        let conn = rusqlite::Connection::open(&self.db_path).unwrap();
-        conn.query_row(sql, [], |row| row.get(0)).unwrap()
-    }
-
+    fn open_store(&self) -> Store { Store::open(&self.db_path).unwrap() }
+    fn context(&self, now: i64) -> Context { Context::new(self.open_store(), TempRoot::new(), Arc::new(FixedClock::new(now)), self.config.clone()).with_services(self.services.clone()) }
+    fn push(&self, reply: ReplayReply) { self.replay.push(reply); }
+    fn push_ok(&self, body: &str) { self.push(ok(body)); }
+    fn push_redirect(&self, location: &str) { self.push(ReplayReply::Response(Response { status: 302, location: Some(location.to_string()), body: String::new(), set_cookies: Vec::new() })); }
+    fn push_binary(&self, body: Vec<u8>, content_disposition: Option<&str>) { self.push(ReplayReply::BinaryBody { response: BinaryResponse { status: 200, location: None, content_disposition: content_disposition.map(str::to_owned), bytes: 0 }, body }); }
+    fn push_status(&self, status: u16, body: &str) { self.push(ReplayReply::Response(Response { status, location: None, body: body.to_string(), set_cookies: Vec::new() })); }
+    fn push_binary_status(&self, status: u16, location: Option<&str>) { self.push(ReplayReply::Binary(BinaryResponse { status, location: location.map(str::to_owned), content_disposition: None, bytes: 0 })); }
+    fn count(&self, sql: &str) -> i64 { let conn = rusqlite::Connection::open(&self.db_path).unwrap(); conn.query_row(sql, [], |row| row.get(0)).unwrap() }
     fn create_profile(&self, phone: &str, logged_in: bool, now: i64) -> Profile {
         let mut store = self.open_store();
         let cookie_blob_enc = if logged_in {
-            let mut map = BTreeMap::new();
-            map.insert("_uid".to_string(), "uid-library".to_string());
-            map.insert("uf".to_string(), "token-library".to_string());
+            let mut map = BTreeMap::new(); map.insert("_uid".to_string(), "uid-library".to_string()); map.insert("uf".to_string(), "token-library".to_string());
             encode_cookies(&self.secrets, phone, &CookieJar::from_map(map)).unwrap()
-        } else {
-            Vec::new()
-        };
-        let created = store
-            .create_profile(
-                NewProfile {
-                    phone: phone.to_string(),
-                    name: String::new(),
-                    uid: String::new(),
-                    fid: "678".to_string(),
-                    cookie_blob_enc,
-                },
-                now,
-            )
-            .unwrap();
-        let unique = 7_000_000
-            + i64::from(process::id() % 1000) * 1000
-            + NEXT_PROFILE.fetch_add(1, Ordering::SeqCst);
+        } else { Vec::new() };
+        let created = store.create_profile(NewProfile { phone: phone.to_string(), name: String::new(), uid: String::new(), fid: "678".to_string(), cookie_blob_enc }, now).unwrap();
+        let unique = 7_000_000 + i64::from(process::id() % 1000) * 1000 + NEXT_PROFILE.fetch_add(1, Ordering::SeqCst);
         let conn = rusqlite::Connection::open(&self.db_path).unwrap();
-        conn.execute(
-            "UPDATE profiles SET id = ?1 WHERE id = ?2",
-            rusqlite::params![unique, created.id],
-        )
-        .unwrap();
-        drop(conn);
-        self.clean_profiles.lock().unwrap().push(unique);
-        store.profile(unique).unwrap().unwrap()
+        conn.execute("UPDATE profiles SET id = ?1 WHERE id = ?2", rusqlite::params![unique, created.id]).unwrap(); drop(conn);
+        self.clean_profiles.lock().unwrap().push(unique); store.profile(unique).unwrap().unwrap()
     }
 }
-
 impl Drop for Env {
     fn drop(&mut self) {
-        let temp = TempRoot::new();
-        let root = temp.root().to_path_buf();
+        let temp = TempRoot::new(); let root = temp.root().to_path_buf();
         for id in self.clean_profiles.lock().unwrap().iter() {
             let name = id.to_string();
-            for sub in ["assets", "staging"] {
-                let path = root.join(sub).join(&name);
-                let _ = std::fs::remove_dir_all(&path);
-                let _ = std::fs::remove_file(&path);
-            }
+            for sub in ["assets", "staging"] { let path = root.join(sub).join(&name); let _ = std::fs::remove_dir_all(&path); let _ = std::fs::remove_file(&path); }
         }
     }
 }
-
-fn ok(body: &str) -> ReplayReply {
-    ReplayReply::Response(Response {
-        status: 200,
-        location: None,
-        body: body.to_string(),
-        set_cookies: Vec::new(),
-    })
+fn ok(body: &str) -> ReplayReply { ReplayReply::Response(Response { status: 200, location: None, body: body.to_string(), set_cookies: Vec::new() }) }
+fn err(reply: xxt::proto::ProtoError) -> ReplayReply { ReplayReply::Error(reply) }
+async fn invoke(env: &Env, profile_id: Option<i64>, source: InvocationSource, command: &str, args: Value) -> Result<Value, KernelError> { invoke_at(env, profile_id, source, command, args, 1_760_000_000).await }
+async fn invoke_at(env: &Env, profile_id: Option<i64>, source: InvocationSource, command: &str, args: Value, now: i64) -> Result<Value, KernelError> {
+    let mut ctx = env.context(now); let mut request = CommandRequest::new(command, args, source);
+    if let Some(id) = profile_id { request = request.with_profile(id); }
+    let dispatcher = Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap()); dispatcher.invoke(&mut ctx, request).await
 }
-
-fn err(reply: xxt::proto::ProtoError) -> ReplayReply {
-    ReplayReply::Error(reply)
-}
-
-async fn invoke(
-    env: &Env,
-    profile_id: Option<i64>,
-    source: InvocationSource,
-    command: &str,
-    args: Value,
-) -> Result<Value, KernelError> {
-    invoke_at(env, profile_id, source, command, args, 1_760_000_000).await
-}
-
-async fn invoke_at(
-    env: &Env,
-    profile_id: Option<i64>,
-    source: InvocationSource,
-    command: &str,
-    args: Value,
-    now: i64,
-) -> Result<Value, KernelError> {
-    let mut ctx = env.context(now);
-    let mut request = CommandRequest::new(command, args, source);
-    if let Some(id) = profile_id {
-        request = request.with_profile(id);
-    }
-    let dispatcher = Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap());
-    dispatcher.invoke(&mut ctx, request).await
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
+fn sha256_hex(bytes: &[u8]) -> String { Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect() }
 const ANTISPIDER_9010: &str = "<html><body>错误码 9010：请完成验证码校验</body></html>";
-
-fn antispider_png() -> Vec<u8> {
-    let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-    bytes.extend_from_slice(b"\x00\x00\x00\rIHDRread-challenge-test");
-    bytes
-}
-
-fn push_antispider_9010(env: &Env, times: usize) {
-    for _ in 0..times {
-        env.push_ok(ANTISPIDER_9010);
-    }
-}
-
+fn antispider_png() -> Vec<u8> { let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]; bytes.extend_from_slice(b"\x00\x00\x00\rIHDRread-challenge-test"); bytes }
+fn push_antispider_9010(env: &Env, times: usize) { for _ in 0..times { env.push_ok(ANTISPIDER_9010); } }
 const ANTISPIDER_CONTEXT: &[u8] = br#"{"verifier":"antispider"}"#;
-
-fn push_course_list_captcha(env: &Env, png: &[u8]) {
-    env.push_ok(SCHEDULE);
-    push_antispider_9010(env, 4);
-    env.push_binary(png.to_vec(), None);
+fn push_course_list_captcha(env: &Env, png: &[u8]) { env.push_ok(SCHEDULE); push_antispider_9010(env, 4); env.push_binary(png.to_vec(), None); }
+fn seed_read_challenge(env: &Env, profile_id: i64, kind: &str, scope: &str, context: Option<&[u8]>, created_at: i64, expires_at: i64) -> String {
+    let mut store = env.open_store(); let mut challenges = Challenges::new(&mut store, env.secrets.as_ref());
+    challenges.create(NewChallenge { profile_id: Some(profile_id), run_id: None, purpose: ChallengePurpose::Platform, kind: kind.to_string(), scope: scope.to_string(), payload: ChallengePayload { prompt: Some("已有验证码".to_string()), context: None, assets: Vec::new() }, context: context.map(<[u8]>::to_vec), expires_at }, created_at).unwrap().id
 }
-
-fn seed_read_challenge(
-    env: &Env,
-    profile_id: i64,
-    kind: &str,
-    scope: &str,
-    context: Option<&[u8]>,
-    created_at: i64,
-    expires_at: i64,
-) -> String {
-    let mut store = env.open_store();
-    let mut challenges = Challenges::new(&mut store, env.secrets.as_ref());
-    challenges
-        .create(
-            NewChallenge {
-                profile_id: Some(profile_id),
-                run_id: None,
-                purpose: ChallengePurpose::Platform,
-                kind: kind.to_string(),
-                scope: scope.to_string(),
-                payload: ChallengePayload {
-                    prompt: Some("已有验证码".to_string()),
-                    context: None,
-                    assets: Vec::new(),
-                },
-                context: context.map(<[u8]>::to_vec),
-                expires_at,
-            },
-            created_at,
-        )
-        .unwrap()
-        .id
-}
-
 fn read_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
-    let mut data = Vec::new();
-    let mut buffer = [0u8; 4096];
+    let mut data = Vec::new(); let mut buffer = [0u8; 4096];
     loop {
-        let read = match stream.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
-            Ok(read) => read,
-        };
+        let read = match stream.read(&mut buffer) { Ok(0) | Err(_) => break, Ok(read) => read };
         data.extend_from_slice(&buffer[..read]);
         if let Some(pos) = data.windows(4).position(|window| window == b"\r\n\r\n") {
-            let header_end = pos + 4;
-            let headers = String::from_utf8_lossy(&data[..header_end]);
-            let content_length = headers
-                .lines()
-                .find_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix("content-length:")
-                        .and_then(|value| value.trim().parse::<usize>().ok())
-                })
-                .unwrap_or(0);
-            while data.len() < header_end + content_length {
-                match stream.read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => data.extend_from_slice(&buffer[..read]),
-                }
-            }
+            let header_end = pos + 4; let headers = String::from_utf8_lossy(&data[..header_end]);
+            let content_length = headers.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").and_then(|value| value.trim().parse::<usize>().ok())).unwrap_or(0);
+            while data.len() < header_end + content_length { match stream.read(&mut buffer) { Ok(0) | Err(_) => break, Ok(read) => data.extend_from_slice(&buffer[..read]) } }
             break;
         }
     }
     data
 }
-
-struct SolverMock {
-    url: String,
-    requests: Arc<Mutex<Vec<Value>>>,
-}
-
+struct SolverMock { url: String, requests: Arc<Mutex<Vec<Value>>> }
 impl SolverMock {
     fn spawn(status: u16, answer: Option<&'static str>, delay: Duration) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let captured = Arc::clone(&requests);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap(); let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new())); let captured = Arc::clone(&requests);
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
                 let raw = read_http_request(&mut stream);
-                let body_start = raw
-                    .windows(4)
-                    .position(|window| window == b"\r\n\r\n")
-                    .map_or(raw.len(), |pos| pos + 4);
-                let parsed: Value =
-                    serde_json::from_slice(&raw[body_start..]).unwrap_or(Value::Null);
-                captured.lock().unwrap().push(parsed.clone());
-                if !delay.is_zero() {
-                    thread::sleep(delay);
-                }
+                let body_start = raw.windows(4).position(|window| window == b"\r\n\r\n").map_or(raw.len(), |pos| pos + 4);
+                let parsed: Value = serde_json::from_slice(&raw[body_start..]).unwrap_or(Value::Null);
+                captured.lock().unwrap().push(parsed.clone()); if !delay.is_zero() { thread::sleep(delay); }
                 let response_body = match answer {
-                    Some(answer) => json!({
-                        "schema_version": "xxt.solver-answer/v1",
-                        "challenge_id": parsed["challenge_id"],
-                        "answer": answer,
-                    })
-                    .to_string(),
+                    Some(answer) => json!({ "schema_version": "xxt.solver-answer/v1", "challenge_id": parsed["challenge_id"], "answer": answer }).to_string(),
                     None => "{\"error\":\"solver failed\"}".to_string(),
                 };
-                let reason = match status {
-                    200 => "OK",
-                    500 => "Internal Server Error",
-                    _ => "Error",
-                };
-                let response = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
-                    response_body.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.flush();
+                let reason = match status { 200 => "OK", 500 => "Internal Server Error", _ => "Error" };
+                let response = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}", response_body.len());
+                let _ = stream.write_all(response.as_bytes()); let _ = stream.flush();
             }
         });
-        Self {
-            url: format!("http://{addr}/solve"),
-            requests,
-        }
+        Self { url: format!("http://{addr}/solve"), requests }
     }
-
-    fn request_count(&self) -> usize {
-        self.requests.lock().unwrap().len()
-    }
+    fn request_count(&self) -> usize { self.requests.lock().unwrap().len() }
 }
-
 fn http_solver_chain(name: &str, url: String, timeout_ms: u64) -> SolverConfig {
-    SolverConfig {
-        chain: vec![format!("http:{name}"), "agent".to_string()],
-        http: BTreeMap::from([(
-            name.to_string(),
-            HttpSolverConfig {
-                url,
-                timeout_ms,
-                secret_file: None,
-                secret_env: None,
-            },
-        )]),
-        command: BTreeMap::new(),
-    }
+    SolverConfig { chain: vec![format!("http:{name}"), "agent".to_string()], http: BTreeMap::from([(name.to_string(), HttpSolverConfig { url, timeout_ms, secret_file: None, secret_env: None })]), command: BTreeMap::new() }
 }
-
 fn command_solver_chain(name: &str, argv: Vec<String>, timeout_ms: u64) -> SolverConfig {
-    SolverConfig {
-        chain: vec![format!("command:{name}"), "agent".to_string()],
-        http: BTreeMap::new(),
-        command: BTreeMap::from([(
-            name.to_string(),
-            CommandSolverConfig {
-                argv,
-                timeout_ms,
-                max_output_bytes: 64 * 1024,
-            },
-        )]),
-    }
+    SolverConfig { chain: vec![format!("command:{name}"), "agent".to_string()], http: BTreeMap::new(), command: BTreeMap::from([(name.to_string(), CommandSolverConfig { argv, timeout_ms, max_output_bytes: 64 * 1024 })]) }
 }
-
 fn command_solver_success_argv(dir: &std::path::Path, answer: &str) -> Vec<String> {
     #[cfg(windows)]
     {
         let path = dir.join("read-solver.ps1");
-        let body = format!(
-            "$req = [Console]::In.ReadToEnd() | ConvertFrom-Json; @{{ schema_version = 'xxt.solver-answer/v1'; challenge_id = $req.challenge_id; answer = '{answer}' }} | ConvertTo-Json -Compress"
-        );
+        let body = format!("$req = [Console]::In.ReadToEnd() | ConvertFrom-Json; @{{ schema_version = 'xxt.solver-answer/v1'; challenge_id = $req.challenge_id; answer = '{answer}' }} | ConvertTo-Json -Compress");
         std::fs::write(&path, body).unwrap();
-        vec![
-            "powershell".to_string(),
-            "-NoProfile".to_string(),
-            "-ExecutionPolicy".to_string(),
-            "Bypass".to_string(),
-            "-File".to_string(),
-            path.display().to_string(),
-        ]
+        vec!["powershell".to_string(), "-NoProfile".to_string(), "-ExecutionPolicy".to_string(), "Bypass".to_string(), "-File".to_string(), path.display().to_string()]
     }
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::PermissionsExt as _;
         let path = dir.join("read-solver.sh");
-        let body = format!(
-            "id=$(sed -n 's/.*\"challenge_id\":\"\\([^\"]*\\)\".*/\\1/p' | head -n 1)\nprintf '{{\"schema_version\":\"xxt.solver-answer/v1\",\"challenge_id\":\"%s\",\"answer\":\"{answer}\"}}\\n' \"$id\""
-        );
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let body = format!("id=$(sed -n 's/.*\"challenge_id\":\"\\([^\"]*\\)\".*/\\1/p' | head -n 1)\nprintf '{{\"schema_version\":\"xxt.solver-answer/v1\",\"challenge_id\":\"%s\",\"answer\":\"{answer}\"}}\\n' \"$id\"");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap(); std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         vec![path.display().to_string()]
     }
 }
-
 fn command_solver_failing_argv(dir: &std::path::Path) -> Vec<String> {
     #[cfg(windows)]
     {
-        let path = dir.join("read-solver-fail.cmd");
-        std::fs::write(&path, "@echo off\r\nexit /b 1\r\n").unwrap();
-        vec![
-            "cmd".to_string(),
-            "/C".to_string(),
-            path.display().to_string(),
-        ]
+        let path = dir.join("read-solver-fail.cmd"); std::fs::write(&path, "@echo off\r\nexit /b 1\r\n").unwrap();
+        vec!["cmd".to_string(), "/C".to_string(), path.display().to_string()]
     }
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let path = dir.join("read-solver-fail.sh");
-        std::fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        vec![path.display().to_string()]
+        let path = dir.join("read-solver-fail.sh"); std::fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap(); vec![path.display().to_string()]
     }
 }
-
-/// 在 `fetch_binary` 处等所有并发请求都完成预检查，再用真实 `ReplayTransport` 回放。
-struct BarrierTransport {
-    inner: Arc<ReplayTransport>,
-    barrier: Arc<tokio::sync::Barrier>,
-    resume_on_binary: bool,
-    resumed: Arc<AtomicBool>,
-}
-
+/// 在 fetch_binary 处等所有并发请求都完成预检查，再用真实 ReplayTransport 回放。
+struct BarrierTransport { inner: Arc<ReplayTransport>, barrier: Arc<tokio::sync::Barrier>, resume_on_binary: bool, resumed: Arc<AtomicBool> }
 impl AuthorizedTransport for BarrierTransport {
-    fn send<'a>(
-        &'a self,
-        request: AuthorizedRequest<ProtoRequest>,
-    ) -> BoxFuture<'a, Result<Response, ProtoError>> {
-        self.inner.send(request)
-    }
-
-    fn fetch_binary<'a>(
-        &'a self,
-        request: AuthorizedRequest<BinaryRequest>,
-    ) -> BoxFuture<'a, Result<BinaryResponse, ProtoError>> {
+    fn send<'a>(&'a self, request: AuthorizedRequest<ProtoRequest>) -> BoxFuture<'a, Result<Response, ProtoError>> { self.inner.send(request) }
+    fn fetch_binary<'a>(&'a self, request: AuthorizedRequest<BinaryRequest>) -> BoxFuture<'a, Result<BinaryResponse, ProtoError>> {
         Box::pin(async move {
-            if self.resume_on_binary && !self.resumed.swap(true, Ordering::SeqCst) {
-                tokio::time::resume();
-            }
-            self.barrier.wait().await;
-            self.inner.fetch_binary(request).await
+            if self.resume_on_binary && !self.resumed.swap(true, Ordering::SeqCst) { tokio::time::resume(); }
+            self.barrier.wait().await; self.inner.fetch_binary(request).await
         })
     }
 }
-
-struct StepClock {
-    calls: AtomicU32,
-}
-
-impl Clock for StepClock {
-    fn now_unix(&self) -> i64 {
-        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            1_760_000_000
-        } else {
-            1_760_000_100
-        }
-    }
-}
-
-fn read_answer_args(id: &str, answer: &str) -> Value {
-    json!({
-        "id": id,
-        "input": {
-            "schema_version": SolverAnswerVersion::AS_STR,
-            "challenge_id": id,
-            "answer": answer,
-        }
-    })
-}
-
+struct StepClock { calls: AtomicU32 }
+impl Clock for StepClock { fn now_unix(&self) -> i64 { if self.calls.fetch_add(1, Ordering::SeqCst) == 0 { 1_760_000_000 } else { 1_760_000_100 } } }
+fn read_answer_args(id: &str, answer: &str) -> Value { json!({ "id": id, "input": { "schema_version": SolverAnswerVersion::AS_STR, "challenge_id": id, "answer": answer } }) }
 async fn assert_captcha_answer_consumed(env: &Env, profile_id: i64, challenge_id: &str) {
-    let consumed = invoke(
-        env,
-        Some(profile_id),
-        InvocationSource::Local,
-        "captcha.answer",
-        read_answer_args(challenge_id, "W3X8"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(consumed["schema_version"], "xxt.challenge-result/v1");
-    assert_eq!(consumed["id"], challenge_id);
-    assert_eq!(consumed["state"], "consumed");
-    let row = env.open_store().captcha(challenge_id).unwrap().unwrap();
-    assert_eq!(row.state, CaptchaState::Consumed);
-    assert!(row.context_enc.is_none());
+    let consumed = invoke(env, Some(profile_id), InvocationSource::Local, "captcha.answer", read_answer_args(challenge_id, "W3X8")).await.unwrap();
+    assert_eq!(consumed["schema_version"], "xxt.challenge-result/v1"); assert_eq!(consumed["id"], challenge_id); assert_eq!(consumed["state"], "consumed");
+    let row = env.open_store().captcha(challenge_id).unwrap().unwrap(); assert_eq!(row.state, CaptchaState::Consumed); assert!(row.context_enc.is_none());
 }
-
 async fn assert_no_challenge_pending_event(env: &Env, profile_id: i64) {
-    let events = env
-        .open_store()
-        .events_after(profile_id, 0, None, 50)
-        .unwrap();
-    assert!(
-        events
-            .iter()
-            .all(|event| event.event_type != "challenge.pending"),
-        "无 run 的读命令 challenge 不应发 challenge.pending 事件"
-    );
+    let events = env.open_store().events_after(profile_id, 0, None, 50).unwrap();
+    assert!(events.iter().all(|event| event.event_type != "challenge.pending"), "无 run 的读命令 challenge 不应发 challenge.pending 事件");
 }
-
 fn course_list_html(courses: &[(&str, &str, &str)]) -> String {
     let mut html = String::from("<!doctype html><html><body>");
     for (name, courseid, clazzid) in courses {
-        html.push_str(&format!(
-            r#"<div class="course-card">
+        html.push_str(&format!(r#"<div class="course-card">
 <a href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid={courseid}&clazzid={clazzid}&cpi=99">课程入口</a>
 <span class="course-name" title="{name}"></span>
 <p class="line2 color3" title="张老师"></p>
-</div>"#
-        ));
+</div>"#));
     }
-    html.push_str("</body></html>");
-    html
+    html.push_str("</body></html>"); html
 }
-
-fn one_course() -> String {
-    course_list_html(&[("数据结构", "23456789", "1122334")])
-}
-
-fn mp3_bytes() -> Vec<u8> {
-    let mut bytes = b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec();
-    bytes.extend_from_slice(b"library-pack-mp3-fixture-body");
-    bytes
-}
-
+fn one_course() -> String { course_list_html(&[("数据结构", "23456789", "1122334")]) }
+fn mp3_bytes() -> Vec<u8> { let mut bytes = b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec(); bytes.extend_from_slice(b"library-pack-mp3-fixture-body"); bytes }
 fn dowork_with_audio() -> String {
     r#"<!doctype html><html><body>
 <form id="submitForm" action="/mooc-ans/work/addStudentWorkNewWeb">
@@ -720,13 +289,10 @@ fn dowork_with_audio() -> String {
 <div class="answerBg"><span data="C" class="num_option">A</span><div class="answer_p"><p>alpha</p></div></div>
 <div class="answerBg"><span data="D" class="num_option">B</span><div class="answer_p"><p>beta</p></div></div>
 </div>
-</form></body></html>"#
-        .to_string()
+</form></body></html>"#.to_string()
 }
-
 fn dowork_with_direct_image(url: &str) -> String {
-    format!(
-        r#"<!doctype html><html><body>
+    format!(r#"<!doctype html><html><body>
 <form id="submitForm" action="/mooc-ans/work/addStudentWorkNewWeb">
 <input type="hidden" id="answertype701" value="0" />
 <h2 class="mark_title">图片题</h2>
@@ -734,24 +300,16 @@ fn dowork_with_direct_image(url: &str) -> String {
 <h3 class="mark_name"><p>看图选答案 <img src="{url}" alt="figure" /></p></h3>
 <div class="answerBg"><span data="A" class="num_option">A</span><div class="answer_p"><p>alpha</p></div></div>
 </div>
-</form></body></html>"#
-    )
+</form></body></html>"#)
 }
-
 fn audio_datalist() -> String {
     r#"<!doctype html><html><body><dl class="datalist">
 <dt onclick="toOpen('sample.mp3','mp3',3394101,'','','',1,2,'','enc-audio')">sample.mp3</dt>
-</dl></body></html>"#
-        .to_string()
+</dl></body></html>"#.to_string()
 }
-
 fn course_download_script(env: &Env, body: &[u8], location: &str) {
-    env.push_ok(&one_course());
-    env.push_ok(&audio_datalist());
-    env.push_redirect(location);
-    env.push_binary(body.to_vec(), Some("attachment; filename=\"audio.mp3\""));
+    env.push_ok(&one_course()); env.push_ok(&audio_datalist()); env.push_redirect(location); env.push_binary(body.to_vec(), Some("attachment; filename=\"audio.mp3\""));
 }
-
 #[test]
 fn registry_exposes_all_nine_library_commands() {
     let commands = packs::library::commands();
@@ -1726,6 +1284,308 @@ async fn run_materialize_rate_limit_waits_then_resumes_from_checkpoint() {
     let manifest: AssetManifest = serde_json::from_value(resumed.result.unwrap()).unwrap();
     assert_eq!(manifest.stats.materialized, 1);
     assert_eq!(manifest.assets[0].mime.as_deref(), Some("audio/mpeg"));
+}
+
+fn course_download_task() -> MaterializeTask {
+    MaterializeTask::CourseDownload {
+        course: "数据结构".to_string(),
+        clazzid: None,
+        material: Some(3394101),
+    }
+}
+
+fn event_payload(env: &Env, profile_id: i64, event_type: &str, run_id: &str) -> Option<Value> {
+    let events = env
+        .open_store()
+        .events_after(profile_id, 0, Some(run_id), 50)
+        .unwrap();
+    events
+        .into_iter()
+        .find(|event| event.event_type == event_type)
+        .map(|event| serde_json::from_str(&event.payload).unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_materialize_captcha_binds_challenge_and_resumes_after_answer() {
+    let env = Env::new("materialize-captcha");
+    let now = 1_760_000_000;
+    let profile = env.create_profile("13800001015", true, now);
+    let task = course_download_task();
+    let mut ctx = env.context(now);
+    let job = packs::library::create_materialize_run(&mut ctx, profile.id, task)
+        .await
+        .unwrap();
+    let run_id = job.run_id.clone();
+
+    push_antispider_9010(&env, 4);
+    let png = antispider_png();
+    env.push_binary(png.clone(), None);
+
+    let mut ctx = env.context(now);
+    let waiting = run_materialize(&mut ctx, profile.id, &run_id, "worker-captcha")
+        .await
+        .unwrap();
+    assert_eq!(waiting.state, RunState::Waiting);
+    assert_eq!(
+        waiting.waiting_reason,
+        Some(xxt_core::contract::v2::manifest::PauseKind::Captcha)
+    );
+    let run = env.open_store().run(&run_id).unwrap().unwrap();
+    assert_eq!(run.lease_owner, None);
+    assert_eq!(run.lease_until, None);
+
+    let challenge = env
+        .open_store()
+        .open_challenge_for_run(profile.id, &run_id, now)
+        .unwrap()
+        .expect("materialize 等待必须绑定开放 challenge");
+    assert_eq!(challenge.state, CaptchaState::Pending);
+    assert_eq!(
+        challenge.purpose,
+        xxt::kernel::store::CaptchaPurpose::Platform
+    );
+    assert_eq!(challenge.kind, "image");
+    assert_eq!(challenge.scope, format!("materialize.antispider:{run_id}"));
+    assert_eq!(challenge.expires_at, now + 300);
+    assert!(challenge.context_enc.is_some());
+    assert_eq!(challenge.run_id.as_deref(), Some(run_id.as_str()));
+    assert_eq!(challenge.profile_id, Some(profile.id));
+    assert!(challenge.payload.contains(&sha256_hex(&png)));
+    assert_eq!(
+        env.count(&format!(
+            "SELECT COUNT(*) FROM captchas WHERE run_id = '{run_id}'"
+        )),
+        1
+    );
+    let pending = event_payload(&env, profile.id, "challenge.pending", &run_id)
+        .expect("materialize 等待必须写 challenge.pending 事件");
+    assert_eq!(pending["challenge_id"], challenge.id);
+    assert_eq!(pending["kind"], "image");
+    let waiting_event = event_payload(&env, profile.id, "run.waiting", &run_id)
+        .expect("materialize 等待必须写 run.waiting 事件");
+    assert_eq!(waiting_event["reason"], "captcha");
+
+    env.push_status(302, "");
+    assert_captcha_answer_consumed(&env, profile.id, &challenge.id).await;
+    let posts_after_answer = env
+        .replay
+        .calls()
+        .iter()
+        .filter(|call| matches!(call.method, xxt::proto::transport::Method::Post))
+        .count();
+
+    env.push_ok(&one_course());
+    env.push_ok(&audio_datalist());
+    env.push_redirect("https://pan-yz.chaoxingcdn.com/media/retry.mp3");
+    env.push_binary(mp3_bytes(), None);
+    let done = invoke_at(
+        &env,
+        Some(profile.id),
+        InvocationSource::Local,
+        "run.resume",
+        json!({"run": run_id}),
+        now + 1,
+    )
+    .await
+    .unwrap();
+    let job: JobStatus = serde_json::from_value(done).unwrap();
+    assert_eq!(job.state, RunState::Done);
+    let manifest: AssetManifest = serde_json::from_value(job.result.unwrap()).unwrap();
+    assert_eq!(manifest.stats.materialized, 1);
+    let posts_after_resume = env
+        .replay
+        .calls()
+        .iter()
+        .filter(|call| matches!(call.method, xxt::proto::transport::Method::Post))
+        .count();
+    assert_eq!(
+        posts_after_resume, posts_after_answer,
+        "resume 只读重试，不重放写"
+    );
+    assert_eq!(env.count("SELECT COUNT(*) FROM write_intents"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_materialize_captcha_image_error_fails_closed_without_challenge_or_waiting() {
+    let env = Env::new("materialize-captcha-fail-closed");
+    let now = 1_760_000_000;
+    let profile = env.create_profile("13800001016", true, now);
+    let mut ctx = env.context(now);
+    let job = packs::library::create_materialize_run(&mut ctx, profile.id, course_download_task())
+        .await
+        .unwrap();
+    let run_id = job.run_id.clone();
+
+    push_antispider_9010(&env, 4);
+    env.push_status(302, "");
+
+    let mut ctx = env.context(now);
+    let err = run_materialize(&mut ctx, profile.id, &run_id, "worker-bad-image")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Captcha);
+    let run = env.open_store().run(&run_id).unwrap().unwrap();
+    assert_eq!(run.state, xxt::kernel::store::RunState::Failed);
+    assert_eq!(run.waiting_reason, None);
+    assert_eq!(run.lease_owner, None);
+    assert_eq!(run.lease_until, None);
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 0);
+    assert!(event_payload(&env, profile.id, "challenge.pending", &run_id).is_none());
+    assert!(event_payload(&env, profile.id, "run.waiting", &run_id).is_none());
+    assert!(event_payload(&env, profile.id, "run.failed", &run_id).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_materialize_captcha_image_auth_or_risk_waits_without_challenge() {
+    let env = Env::new("materialize-captcha-auth-risk");
+    let now = 1_760_000_000;
+    let profile = env.create_profile("13800001017", true, now);
+    let mut ctx = env.context(now);
+    let auth_job =
+        packs::library::create_materialize_run(&mut ctx, profile.id, course_download_task())
+            .await
+            .unwrap();
+    push_antispider_9010(&env, 4);
+    env.push_status(401, "");
+    let mut ctx = env.context(now);
+    let waiting = run_materialize(&mut ctx, profile.id, &auth_job.run_id, "worker-auth")
+        .await
+        .unwrap();
+    assert_eq!(waiting.state, RunState::Waiting);
+    assert_eq!(
+        waiting.waiting_reason,
+        Some(xxt_core::contract::v2::manifest::PauseKind::Auth)
+    );
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 0);
+    assert_eq!(
+        env.count(&format!(
+            "SELECT COUNT(*) FROM events WHERE run_id = '{}' AND type = 'challenge.pending'",
+            auth_job.run_id
+        )),
+        0
+    );
+
+    let risk_profile = env.create_profile("13800001020", true, now + 10);
+    let mut ctx = env.context(now + 10);
+    let risk_job =
+        packs::library::create_materialize_run(&mut ctx, risk_profile.id, course_download_task())
+            .await
+            .unwrap();
+    push_antispider_9010(&env, 4);
+    env.push(err(ProtoError::Risk {
+        endpoint: "processVerifyPng.ac".to_string(),
+        until: Some((now + 70) * 1000),
+    }));
+    let mut ctx = env.context(now + 10);
+    let waiting = run_materialize(&mut ctx, risk_profile.id, &risk_job.run_id, "worker-risk")
+        .await
+        .unwrap();
+    assert_eq!(waiting.state, RunState::Waiting);
+    assert_eq!(
+        waiting.waiting_reason,
+        Some(xxt_core::contract::v2::manifest::PauseKind::Rate)
+    );
+    assert!(waiting.not_before.is_some_and(|at| at >= now + 11));
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 0);
+    let risk_run = env.open_store().run(&risk_job.run_id).unwrap().unwrap();
+    assert_eq!(risk_run.lease_owner, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_materialize_captcha_reuses_open_challenge_without_second_image_or_row() {
+    let env = Env::new("materialize-captcha-reuse");
+    let now = 1_760_000_000;
+    let profile = env.create_profile("13800001018", true, now);
+    let mut ctx = env.context(now);
+    let job = packs::library::create_materialize_run(&mut ctx, profile.id, course_download_task())
+        .await
+        .unwrap();
+    let existing_id = {
+        let mut store = env.open_store();
+        let mut challenges = Challenges::new(&mut store, env.secrets.as_ref());
+        challenges
+            .create(
+                NewChallenge {
+                    profile_id: Some(profile.id),
+                    run_id: Some(job.run_id.clone()),
+                    purpose: ChallengePurpose::Platform,
+                    kind: "image".to_string(),
+                    scope: format!("materialize.antispider:{}", job.run_id),
+                    payload: ChallengePayload {
+                        prompt: Some("已有待解验证码".to_string()),
+                        context: None,
+                        assets: Vec::new(),
+                    },
+                    context: Some(ANTISPIDER_CONTEXT.to_vec()),
+                    expires_at: now + 300,
+                },
+                now,
+            )
+            .unwrap()
+            .id
+    };
+
+    push_antispider_9010(&env, 4);
+    let mut ctx = env.context(now);
+    let waiting = run_materialize(&mut ctx, profile.id, &job.run_id, "worker-reuse")
+        .await
+        .unwrap();
+    assert_eq!(waiting.state, RunState::Waiting);
+    let reused = env
+        .open_store()
+        .open_challenge_for_run(profile.id, &job.run_id, now)
+        .unwrap()
+        .expect("应复用开放 challenge");
+    assert_eq!(reused.id, existing_id);
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 1);
+    let pending = event_payload(&env, profile.id, "challenge.pending", &job.run_id)
+        .expect("复用后仍发 challenge.pending 事件");
+    assert_eq!(pending["challenge_id"], existing_id);
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_materialize_captcha_concurrent_claims_create_only_one_challenge() {
+    let env = Env::new("materialize-captcha-concurrent");
+    let now = 1_760_000_000;
+    let profile = env.create_profile("13800001019", true, now);
+    let mut ctx = env.context(now);
+    let job = packs::library::create_materialize_run(&mut ctx, profile.id, course_download_task())
+        .await
+        .unwrap();
+    let run_id = job.run_id.clone();
+    push_antispider_9010(&env, 4);
+    env.push_binary(antispider_png(), None);
+
+    let mut first = env.context(now);
+    let mut second = env.context(now);
+    let (a, b) = tokio::join!(
+        run_materialize(&mut first, profile.id, &run_id, "worker-a"),
+        run_materialize(&mut second, profile.id, &run_id, "worker-b"),
+    );
+    let statuses = [a, b];
+    assert!(
+        statuses.iter().any(|result| result
+            .as_ref()
+            .is_ok_and(|status| status.state == RunState::Waiting)),
+        "至少一个调用进入 waiting: {statuses:?}"
+    );
+    for result in &statuses {
+        if let Err(err) = result {
+            assert_eq!(err.code(), ErrorCode::RunBusy);
+        }
+    }
+    let run = env.open_store().run(&run_id).unwrap().unwrap();
+    assert_eq!(run.state, xxt::kernel::store::RunState::Waiting);
+    assert_eq!(
+        run.waiting_reason,
+        Some(xxt::kernel::store::WaitingReason::Captcha)
+    );
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 1);
+    assert!(env
+        .open_store()
+        .open_challenge_for_run(profile.id, &run_id, now)
+        .unwrap()
+        .is_some());
 }
 
 #[tokio::test]
@@ -2802,254 +2662,84 @@ async fn homework_result_9010_returns_runless_challenge_and_reruns_after_answer(
     assert_eq!(result["score"], "65.1");
 }
 
+fn seed_scope(env: &Env, pid: i64, kind: &str, ctx: Option<&[u8]>, created: i64, expires: i64) -> String { seed_read_challenge(env, pid, kind, "read.antispider:course.list", ctx, created, expires) }
+async fn read_course_list(env: &Env, pid: i64) -> Result<Value, KernelError> { invoke(env, Some(pid), InvocationSource::Agent, "course.list", json!({})).await }
+fn challenge_id(value: &Value) -> String { value["id"].as_str().unwrap().to_string() }
+
 #[tokio::test(start_paused = true)]
 async fn read_challenge_reaps_expired_scope_row_and_creates_new() {
-    let env = Env::new("read-captcha-expired");
-    let profile = env.create_profile("13800001205", true, 1_760_000_000);
-    let old = seed_read_challenge(
-        &env,
-        profile.id,
-        "image",
-        "read.antispider:course.list",
-        Some(ANTISPIDER_CONTEXT),
-        1_759_999_900,
-        1_760_000_000,
-    );
-    let png = antispider_png();
-    push_course_list_captcha(&env, &png);
-
-    let challenge = invoke(
-        &env,
-        Some(profile.id),
-        InvocationSource::Agent,
-        "course.list",
-        json!({}),
-    )
-    .await
-    .unwrap();
-    let new_id = challenge["id"].as_str().unwrap().to_string();
+    let env = Env::new("read-captcha-expired"); let profile = env.create_profile("13800001205", true, 1_760_000_000);
+    let old = seed_scope(&env, profile.id, "image", Some(ANTISPIDER_CONTEXT), 1_759_999_900, 1_760_000_000);
+    let png = antispider_png(); push_course_list_captcha(&env, &png);
+    let challenge = read_course_list(&env, profile.id).await.unwrap(); let new_id = challenge_id(&challenge);
     assert_ne!(new_id, old);
-    let old_row = env.open_store().captcha(&old).unwrap().unwrap();
-    assert_eq!(old_row.state, CaptchaState::Expired);
-    assert!(old_row.context_enc.is_none());
-    let new_row = env.open_store().captcha(&new_id).unwrap().unwrap();
-    assert_eq!(new_row.state, CaptchaState::Pending);
-    assert_eq!(new_row.expires_at, 1_760_000_300);
+    let old_row = env.open_store().captcha(&old).unwrap().unwrap(); assert_eq!(old_row.state, CaptchaState::Expired); assert!(old_row.context_enc.is_none());
+    let new_row = env.open_store().captcha(&new_id).unwrap().unwrap(); assert_eq!(new_row.state, CaptchaState::Pending); assert_eq!(new_row.expires_at, 1_760_000_300);
     assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 2);
 }
 
 #[tokio::test(start_paused = true)]
 async fn read_challenge_does_not_reuse_consumed_scope_row() {
-    let env = Env::new("read-captcha-consumed");
-    let profile = env.create_profile("13800001206", true, 1_760_000_000);
-    let old = seed_read_challenge(
-        &env,
-        profile.id,
-        "image",
-        "read.antispider:course.list",
-        Some(ANTISPIDER_CONTEXT),
-        1_759_999_990,
-        1_760_000_300,
-    );
-    {
-        let mut store = env.open_store();
-        let mut challenges = Challenges::new(&mut store, env.secrets.as_ref());
-        challenges
-            .claim(&old, "other-solver", 1_759_999_990)
-            .unwrap();
-        challenges
-            .complete(&old, "other-solver", 1_759_999_995)
-            .unwrap();
-    }
-    let png = antispider_png();
-    push_course_list_captcha(&env, &png);
-
-    let challenge = invoke(
-        &env,
-        Some(profile.id),
-        InvocationSource::Agent,
-        "course.list",
-        json!({}),
-    )
-    .await
-    .unwrap();
-    let new_id = challenge["id"].as_str().unwrap().to_string();
+    let env = Env::new("read-captcha-consumed"); let profile = env.create_profile("13800001206", true, 1_760_000_000);
+    let old = seed_scope(&env, profile.id, "image", Some(ANTISPIDER_CONTEXT), 1_759_999_990, 1_760_000_300);
+    { let mut store = env.open_store(); let mut challenges = Challenges::new(&mut store, env.secrets.as_ref()); challenges.claim(&old, "other-solver", 1_759_999_990).unwrap(); challenges.complete(&old, "other-solver", 1_759_999_995).unwrap(); }
+    let png = antispider_png(); push_course_list_captcha(&env, &png);
+    let challenge = read_course_list(&env, profile.id).await.unwrap(); let new_id = challenge_id(&challenge);
     assert_ne!(new_id, old);
-    let old_row = env.open_store().captcha(&old).unwrap().unwrap();
-    assert_eq!(old_row.state, CaptchaState::Consumed);
-    let new_row = env.open_store().captcha(&new_id).unwrap().unwrap();
-    assert_eq!(new_row.state, CaptchaState::Pending);
-    assert_eq!(new_row.expires_at, 1_760_000_300);
+    let old_row = env.open_store().captcha(&old).unwrap().unwrap(); assert_eq!(old_row.state, CaptchaState::Consumed);
+    let new_row = env.open_store().captcha(&new_id).unwrap().unwrap(); assert_eq!(new_row.state, CaptchaState::Pending); assert_eq!(new_row.expires_at, 1_760_000_300);
     assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 2);
 }
 
 #[tokio::test(start_paused = true)]
 async fn read_challenge_solving_row_is_not_reused_and_falls_back() {
-    let env = Env::new("read-captcha-solving");
-    let profile = env.create_profile("13800001207", true, 1_760_000_000);
-    let existing = seed_read_challenge(
-        &env,
-        profile.id,
-        "image",
-        "read.antispider:course.list",
-        Some(ANTISPIDER_CONTEXT),
-        1_759_999_990,
-        1_760_000_300,
-    );
-    {
-        let mut store = env.open_store();
-        let mut challenges = Challenges::new(&mut store, env.secrets.as_ref());
-        challenges
-            .claim(&existing, "other-solver", 1_760_000_000)
-            .unwrap();
-    }
-    env.push_ok(SCHEDULE);
-    push_antispider_9010(&env, 4);
-
-    let error = invoke(
-        &env,
-        Some(profile.id),
-        InvocationSource::Agent,
-        "course.list",
-        json!({}),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.code(), ErrorCode::Captcha);
-    assert!(
-        error.message().contains("触发平台安全校验"),
-        "{}",
-        error.message()
-    );
-    let row = env.open_store().captcha(&existing).unwrap().unwrap();
-    assert_eq!(row.state, CaptchaState::Solving);
-    assert_eq!(row.solver, "other-solver");
-    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 1);
-    assert_eq!(env.replay.call_count(), 5);
+    let env = Env::new("read-captcha-solving"); let profile = env.create_profile("13800001207", true, 1_760_000_000);
+    let existing = seed_scope(&env, profile.id, "image", Some(ANTISPIDER_CONTEXT), 1_759_999_990, 1_760_000_300);
+    { let mut store = env.open_store(); let mut challenges = Challenges::new(&mut store, env.secrets.as_ref()); challenges.claim(&existing, "other-solver", 1_760_000_000).unwrap(); }
+    env.push_ok(SCHEDULE); push_antispider_9010(&env, 4);
+    let error = read_course_list(&env, profile.id).await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Captcha); assert!(error.message().contains("触发平台安全校验"), "{}", error.message());
+    let row = env.open_store().captcha(&existing).unwrap().unwrap(); assert_eq!(row.state, CaptchaState::Solving); assert_eq!(row.solver, "other-solver");
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 1); assert_eq!(env.replay.call_count(), 5);
     assert!(env.replay.calls().iter().all(|call| !call.binary));
 }
 
 #[tokio::test(start_paused = true)]
 async fn read_challenge_scope_is_isolated_between_profiles() {
-    let env = Env::new("read-captcha-profile-scope");
-    let profile_a = env.create_profile("13800001208", true, 1_760_000_000);
-    let profile_b = env.create_profile("13800001209", true, 1_760_000_000);
-    let existing_a = seed_read_challenge(
-        &env,
-        profile_a.id,
-        "image",
-        "read.antispider:course.list",
-        Some(ANTISPIDER_CONTEXT),
-        1_759_999_990,
-        1_760_000_300,
-    );
-    let png = antispider_png();
-    push_course_list_captcha(&env, &png);
-
-    let challenge = invoke(
-        &env,
-        Some(profile_b.id),
-        InvocationSource::Agent,
-        "course.list",
-        json!({}),
-    )
-    .await
-    .unwrap();
-    let new_id = challenge["id"].as_str().unwrap().to_string();
+    let env = Env::new("read-captcha-profile-scope"); let profile_a = env.create_profile("13800001208", true, 1_760_000_000); let profile_b = env.create_profile("13800001209", true, 1_760_000_000);
+    let existing_a = seed_scope(&env, profile_a.id, "image", Some(ANTISPIDER_CONTEXT), 1_759_999_990, 1_760_000_300);
+    let png = antispider_png(); push_course_list_captcha(&env, &png);
+    let challenge = read_course_list(&env, profile_b.id).await.unwrap(); let new_id = challenge_id(&challenge);
     assert_ne!(new_id, existing_a);
-    let new_row = env.open_store().captcha(&new_id).unwrap().unwrap();
-    assert_eq!(new_row.profile_id, Some(profile_b.id));
-    let row_a = env.open_store().captcha(&existing_a).unwrap().unwrap();
-    assert_eq!(row_a.profile_id, Some(profile_a.id));
-    assert_eq!(row_a.state, CaptchaState::Pending);
+    let new_row = env.open_store().captcha(&new_id).unwrap().unwrap(); assert_eq!(new_row.profile_id, Some(profile_b.id));
+    let row_a = env.open_store().captcha(&existing_a).unwrap().unwrap(); assert_eq!(row_a.profile_id, Some(profile_a.id)); assert_eq!(row_a.state, CaptchaState::Pending);
     assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 2);
 }
 
 #[tokio::test(start_paused = true)]
 async fn read_challenge_requires_image_kind_and_encrypted_context_for_reuse() {
-    let env = Env::new("read-captcha-filter");
-    let profile = env.create_profile("13800001210", true, 1_760_000_000);
-    let wrong_kind = seed_read_challenge(
-        &env,
-        profile.id,
-        "text",
-        "read.antispider:course.list",
-        Some(ANTISPIDER_CONTEXT),
-        1_759_999_990,
-        1_760_000_300,
-    );
-    let missing_context = seed_read_challenge(
-        &env,
-        profile.id,
-        "image",
-        "read.antispider:course.list",
-        None,
-        1_759_999_995,
-        1_760_000_300,
-    );
-    let png = antispider_png();
-    push_course_list_captcha(&env, &png);
-
-    let challenge = invoke(
-        &env,
-        Some(profile.id),
-        InvocationSource::Agent,
-        "course.list",
-        json!({}),
-    )
-    .await
-    .unwrap();
-    let new_id = challenge["id"].as_str().unwrap().to_string();
-    assert_ne!(new_id, wrong_kind);
-    assert_ne!(new_id, missing_context);
-    let new_row = env.open_store().captcha(&new_id).unwrap().unwrap();
-    assert_eq!(new_row.kind, "image");
-    assert!(new_row.context_enc.is_some());
-    let wrong_row = env.open_store().captcha(&wrong_kind).unwrap().unwrap();
-    assert_eq!(wrong_row.state, CaptchaState::Pending);
-    let no_context_row = env.open_store().captcha(&missing_context).unwrap().unwrap();
-    assert_eq!(no_context_row.state, CaptchaState::Pending);
+    let env = Env::new("read-captcha-filter"); let profile = env.create_profile("13800001210", true, 1_760_000_000);
+    let wrong_kind = seed_scope(&env, profile.id, "text", Some(ANTISPIDER_CONTEXT), 1_759_999_990, 1_760_000_300);
+    let missing_context = seed_scope(&env, profile.id, "image", None, 1_759_999_995, 1_760_000_300);
+    let png = antispider_png(); push_course_list_captcha(&env, &png);
+    let challenge = read_course_list(&env, profile.id).await.unwrap(); let new_id = challenge_id(&challenge);
+    assert_ne!(new_id, wrong_kind); assert_ne!(new_id, missing_context);
+    let new_row = env.open_store().captcha(&new_id).unwrap().unwrap(); assert_eq!(new_row.kind, "image"); assert!(new_row.context_enc.is_some());
+    let wrong_row = env.open_store().captcha(&wrong_kind).unwrap().unwrap(); assert_eq!(wrong_row.state, CaptchaState::Pending);
+    let no_context_row = env.open_store().captcha(&missing_context).unwrap().unwrap(); assert_eq!(no_context_row.state, CaptchaState::Pending);
     assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 3);
 }
 
 #[tokio::test(start_paused = true)]
 async fn read_challenge_cas_failure_falls_back_without_challenge_row() {
-    let env = Env::new("read-captcha-cas-fail");
-    let profile = env.create_profile("13800001211", true, 1_760_000_000);
-    let blocked = TempRoot::new()
-        .root()
-        .join("assets")
-        .join(profile.id.to_string());
-    std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
-    std::fs::write(&blocked, b"blocked").unwrap();
-    let png = antispider_png();
-    push_course_list_captcha(&env, &png);
-
-    let error = invoke(
-        &env,
-        Some(profile.id),
-        InvocationSource::Agent,
-        "course.list",
-        json!({}),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.code(), ErrorCode::Captcha);
-    assert!(
-        error.message().contains("触发平台安全校验"),
-        "{}",
-        error.message()
-    );
+    let env = Env::new("read-captcha-cas-fail"); let profile = env.create_profile("13800001211", true, 1_760_000_000);
+    let blocked = TempRoot::new().root().join("assets").join(profile.id.to_string());
+    std::fs::create_dir_all(blocked.parent().unwrap()).unwrap(); std::fs::write(&blocked, b"blocked").unwrap();
+    let png = antispider_png(); push_course_list_captcha(&env, &png);
+    let error = read_course_list(&env, profile.id).await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Captcha); assert!(error.message().contains("触发平台安全校验"), "{}", error.message());
     assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 0);
-    let pending = invoke(
-        &env,
-        Some(profile.id),
-        InvocationSource::Agent,
-        "captcha.pending",
-        json!({}),
-    )
-    .await
-    .unwrap();
+    let pending = invoke(&env, Some(profile.id), InvocationSource::Agent, "captcha.pending", json!({})).await.unwrap();
     assert_eq!(pending["challenges"].as_array().unwrap().len(), 0);
     assert_no_challenge_pending_event(&env, profile.id).await;
     assert_eq!(env.replay.call_count(), 6);
@@ -3058,61 +2748,28 @@ async fn read_challenge_cas_failure_falls_back_without_challenge_row() {
 
 #[tokio::test(start_paused = true)]
 async fn read_challenge_commit_failure_falls_back_without_challenge_row() {
-    let env = Env::new("read-captcha-commit-fail");
-    let profile = env.create_profile("13800001212", true, 1_760_000_000);
-    {
-        let conn = rusqlite::Connection::open(&env.db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE commit_guard(
-                 x INTEGER REFERENCES profiles(id) DEFERRABLE INITIALLY DEFERRED
-             );
-             CREATE TRIGGER fail_captcha_commit AFTER INSERT ON captchas
-             BEGIN INSERT INTO commit_guard(x) VALUES (999999999); END;",
-        )
-        .unwrap();
-    }
-    let png = antispider_png();
-    push_course_list_captcha(&env, &png);
-
-    let error = invoke(
-        &env,
-        Some(profile.id),
-        InvocationSource::Agent,
-        "course.list",
-        json!({}),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.code(), ErrorCode::Captcha);
-    assert!(
-        error.message().contains("触发平台安全校验"),
-        "{}",
-        error.message()
-    );
-    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 0);
-    assert_eq!(env.count("SELECT COUNT(*) FROM commit_guard"), 0);
+    let env = Env::new("read-captcha-commit-fail"); let profile = env.create_profile("13800001212", true, 1_760_000_000);
+    let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+    conn.execute_batch("CREATE TABLE commit_guard(x INTEGER REFERENCES profiles(id) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER fail_captcha_commit AFTER INSERT ON captchas BEGIN INSERT INTO commit_guard(x) VALUES (999999999); END;").unwrap();
+    let png = antispider_png(); push_course_list_captcha(&env, &png);
+    let error = read_course_list(&env, profile.id).await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Captcha); assert!(error.message().contains("触发平台安全校验"), "{}", error.message());
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 0); assert_eq!(env.count("SELECT COUNT(*) FROM commit_guard"), 0);
     assert_no_challenge_pending_event(&env, profile.id).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn read_challenge_uses_post_fetch_clock_for_expiry() {
-    let env = Env::new("read-captcha-clock");
-    let profile = env.create_profile("13800001213", true, 1_760_000_000);
-    let png = antispider_png();
-    push_course_list_captcha(&env, &png);
-    let clock = Arc::new(StepClock {
-        calls: AtomicU32::new(0),
-    });
-    let mut ctx = Context::new(env.open_store(), TempRoot::new(), clock, Config::default())
-        .with_services(env.services.clone());
-    let request = CommandRequest::new("course.list", json!({}), InvocationSource::Agent)
-        .with_profile(profile.id);
+    let env = Env::new("read-captcha-clock"); let profile = env.create_profile("13800001213", true, 1_760_000_000);
+    let png = antispider_png(); push_course_list_captcha(&env, &png);
+    let clock = Arc::new(StepClock { calls: AtomicU32::new(0) });
+    let mut ctx = Context::new(env.open_store(), TempRoot::new(), clock, Config::default()).with_services(env.services.clone());
+    let request = CommandRequest::new("course.list", json!({}), InvocationSource::Agent).with_profile(profile.id);
     let dispatcher = Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap());
     let challenge = dispatcher.invoke(&mut ctx, request).await.unwrap();
-    let id = challenge["id"].as_str().unwrap();
-    let row = env.open_store().captcha(id).unwrap().unwrap();
-    assert_eq!(row.created_at, 1_760_000_100);
-    assert_eq!(row.expires_at, 1_760_000_400);
+    let id = challenge["id"].as_str().unwrap(); let row = env.open_store().captcha(id).unwrap().unwrap();
+    assert_eq!(row.created_at, 1_760_000_100); assert_eq!(row.expires_at, 1_760_000_400);
 }
 
 #[tokio::test(start_paused = true)]
@@ -3874,4 +3531,227 @@ async fn course_list_auto_solver_leaves_other_command_scope_untouched() {
     assert_eq!(solved.state, CaptchaState::Consumed);
     assert_eq!(solved.scope, "read.antispider:course.list");
     assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 2);
+}
+
+fn work_list_with_four_items() -> String {
+    let item = |work_id: &str, title: &str, status: &str| {
+        format!(
+            r#"    <li onclick="goTask(this);" data="https://mooc1.chaoxing.com/mooc-ans/mooc2/work/task?courseId=23456789&amp;classId=1122334&amp;cpi=99&amp;workId={work_id}&amp;answerId=0&amp;enc=w-{work_id}">
+        <p class="overHidden2 fl">{title}</p>
+        <p class="status fl">{status}</p>
+    </li>
+"#
+        )
+    };
+    format!(
+        r#"<!doctype html><html><body>
+<div class="workCount"><span>2/4</span></div>
+<ul class="workList">
+{}{}{}{}</ul></body></html>"#,
+        item("301", "第一章", "已完成"),
+        item("302", "第二章", "未交"),
+        item("303", "第三章", "未交"),
+        item("304", "第四章", "已提交"),
+    )
+}
+
+fn meta_call_urls(env: &Env) -> Vec<String> {
+    env.replay
+        .calls()
+        .into_iter()
+        .filter(|call| call.url.contains("/work/task"))
+        .map(|call| call.url)
+        .collect()
+}
+
+#[tokio::test]
+async fn homework_list_fetches_deadline_only_for_current_page() {
+    let env = Env::new("homework-list-page-meta");
+    let profile = env.create_profile("13800001992", true, 1_760_000_000);
+    let long_list = work_list_with_four_items();
+
+    // 第一页 limit=1：只应请求当前页 pending 行（index=2, workId=302）的 meta。
+    env.push_ok(&one_course());
+    env.push_ok(COURSE_PAGE);
+    env.push_ok(&long_list);
+    env.push_ok(META_HTML);
+    let first = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Local,
+        "homework.list",
+        json!({"course": "数据结构", "limit": 1}),
+    )
+    .await
+    .unwrap();
+    let list: HomeworkList = serde_json::from_value(first).unwrap();
+    assert_eq!(list.rows.len(), 1);
+    assert_eq!(list.rows[0].index, 2);
+    assert_eq!(list.rows[0].status, "未交");
+    assert!(list.rows[0]
+        .deadline
+        .as_deref()
+        .is_some_and(|deadline| deadline.contains("11-24")));
+    assert_eq!(list.tallies[0].total, 4);
+    assert_eq!(list.tallies[0].pending, 2);
+    let next_cursor = list.next_cursor.clone().expect("还有下一页");
+    let metas = meta_call_urls(&env);
+    assert_eq!(metas.len(), 1, "limit=1 不应为未展示行请求 meta");
+    assert!(metas[0].contains("workId=302"));
+
+    // 第二页用 next_cursor 续页：只请求 workId=303 的 meta，且无下一页。
+    env.push_ok(&one_course());
+    env.push_ok(&long_list);
+    env.push_ok(META_HTML);
+    let second = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Local,
+        "homework.list",
+        json!({"course": "数据结构", "limit": 1, "cursor": next_cursor}),
+    )
+    .await
+    .unwrap();
+    let list: HomeworkList = serde_json::from_value(second).unwrap();
+    assert_eq!(list.rows.len(), 1);
+    assert_eq!(list.rows[0].index, 3);
+    assert!(list.rows[0].deadline.is_some());
+    assert!(list.next_cursor.is_none());
+    let metas = meta_call_urls(&env);
+    assert_eq!(metas.len(), 2);
+    assert!(metas[1].contains("workId=303"));
+
+    // include_finished=true 时已提交行照常保留；第一页 3 行里只有两条 pending 需要 meta，
+    // 未展示的 workId=304 不请求。
+    env.push_ok(&one_course());
+    env.push_ok(&long_list);
+    env.push_ok(META_HTML);
+    env.push_ok(META_HTML);
+    let with_finished = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Local,
+        "homework.list",
+        json!({"course": "数据结构", "include_finished": true, "limit": 3}),
+    )
+    .await
+    .unwrap();
+    let list: HomeworkList = serde_json::from_value(with_finished).unwrap();
+    let statuses: Vec<&str> = list.rows.iter().map(|row| row.status.as_str()).collect();
+    assert_eq!(statuses, ["已完成", "未交", "未交"]);
+    assert!(list.rows[0].deadline.is_none());
+    assert!(list.rows[1].deadline.is_some());
+    assert!(list.rows[2].deadline.is_some());
+    assert!(list.next_cursor.is_some());
+    let metas = meta_call_urls(&env);
+    assert_eq!(metas.len(), 4, "只补当前页两条 pending 的 meta");
+    assert!(metas.iter().all(|url| !url.contains("workId=304")));
+}
+
+async fn start_download_run(env: &Env, profile_id: i64, now: i64) -> String {
+    let mut ctx = env.context(now);
+    packs::library::create_materialize_run(&mut ctx, profile_id, course_download_task()).await.unwrap().run_id
+}
+fn push_audio_download(env: &Env, location: &str) { env.push_ok(&one_course()); env.push_ok(&audio_datalist()); env.push_redirect(location); }
+const RETRY_MP3: &str = "https://pan-yz.chaoxingcdn.com/media/retry.mp3";
+fn assert_no_lease(env: &Env, run_id: &str) { let run = env.open_store().run(run_id).unwrap().unwrap(); assert_eq!(run.lease_owner, None); assert_eq!(run.lease_until, None); }
+
+#[tokio::test(start_paused = true)]
+async fn run_materialize_401_waits_auth_keeps_checkpoint_and_clears_lease() {
+    let env = Env::new("materialize-401-auth"); let now = 1_760_000_000;
+    let profile = env.create_profile("13800001101", true, now); let run_id = start_download_run(&env, profile.id, now).await;
+    let before = { let mut store = env.open_store(); Runs::new(&mut store, &Config::default().notify).read_checkpoint(&run_id).unwrap() };
+    push_audio_download(&env, RETRY_MP3); env.push_binary_status(401, None);
+    let waiting = run_materialize(&mut env.context(now), profile.id, &run_id, "worker-auth").await.unwrap();
+    assert_eq!(waiting.state, RunState::Waiting);
+    assert_eq!(waiting.waiting_reason, Some(xxt_core::contract::v2::manifest::PauseKind::Auth));
+    assert!(waiting.not_before.is_none()); assert_no_lease(&env, &run_id);
+    let after = { let mut store = env.open_store(); Runs::new(&mut store, &Config::default().notify).read_checkpoint(&run_id).unwrap() };
+    assert_eq!(after, before, "等待 auth 时 checkpoint 必须保留");
+    let waiting_event = event_payload(&env, profile.id, "run.waiting", &run_id).expect("401 必须写 run.waiting 事件");
+    assert_eq!(waiting_event["reason"], "auth"); assert!(event_payload(&env, profile.id, "run.failed", &run_id).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_materialize_429_waits_rate_and_preserves_retry_after() {
+    let env = Env::new("materialize-429-rate"); let now = 1_760_000_000;
+    let profile = env.create_profile("13800001102", true, now); let run_id = start_download_run(&env, profile.id, now).await;
+    push_audio_download(&env, RETRY_MP3); env.push_binary_status(429, None);
+    let waiting = run_materialize(&mut env.context(now), profile.id, &run_id, "worker-rate").await.unwrap();
+    assert_eq!(waiting.state, RunState::Waiting);
+    assert_eq!(waiting.waiting_reason, Some(xxt_core::contract::v2::manifest::PauseKind::Rate));
+    assert_eq!(waiting.not_before, Some(now + 60)); assert_no_lease(&env, &run_id);
+    let waiting_event = event_payload(&env, profile.id, "run.waiting", &run_id).expect("429 必须写 run.waiting 事件");
+    assert_eq!(waiting_event["reason"], "rate");
+    assert_eq!(env.replay.calls().iter().filter(|call| call.binary).count(), 1, "明确 429 不在循环内重试，直接进入等待");
+    let sync_env = Env::new("materialize-429-sync"); let sync_profile = sync_env.create_profile("13800001103", true, now);
+    push_audio_download(&sync_env, RETRY_MP3); sync_env.push_binary_status(429, None);
+    let err = invoke(&sync_env, Some(sync_profile.id), InvocationSource::Local, "course.download", json!({"course": "数据结构", "material": 3394101})).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::RateLimited); assert_eq!(err.retry_after_s(), Some(60), "429 保留 Retry-After 语义");
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_materialize_500_retries_twice_then_waits_rate() {
+    let env = Env::new("materialize-500-exhausted"); let now = 1_760_000_000;
+    let profile = env.create_profile("13800001104", true, now); let run_id = start_download_run(&env, profile.id, now).await;
+    push_audio_download(&env, RETRY_MP3); for _ in 0..3 { env.push_binary_status(500, None); }
+    let waiting = run_materialize(&mut env.context(now), profile.id, &run_id, "worker-500").await.unwrap();
+    assert_eq!(waiting.state, RunState::Waiting);
+    assert_eq!(waiting.waiting_reason, Some(xxt_core::contract::v2::manifest::PauseKind::Rate));
+    assert_eq!(waiting.not_before, Some(now + 60)); assert_no_lease(&env, &run_id);
+    assert_eq!(event_payload(&env, profile.id, "run.waiting", &run_id).expect("5xx 重试耗尽必须写 run.waiting 事件")["reason"], "rate");
+    let calls = env.replay.calls(); assert_eq!(calls.iter().filter(|call| call.binary).count(), 3, "首次 + 2 次退避重试后停止");
+    assert!(calls.iter().all(|call| matches!(call.method, xxt::proto::transport::Method::Get)), "下载重试只发只读 GET");
+}
+
+#[tokio::test]
+async fn run_materialize_404_stays_item_failed_and_completes() {
+    let env = Env::new("materialize-404-item"); let now = 1_760_000_000;
+    let profile = env.create_profile("13800001105", true, now); let run_id = start_download_run(&env, profile.id, now).await;
+    push_audio_download(&env, RETRY_MP3); env.push_binary_status(404, None);
+    let done = run_materialize(&mut env.context(now), profile.id, &run_id, "worker-404").await.unwrap();
+    assert_eq!(done.state, RunState::Done);
+    let manifest: AssetManifest = serde_json::from_value(done.result.unwrap()).unwrap();
+    assert_eq!((manifest.stats.requested, manifest.stats.materialized, manifest.stats.failed), (1, 0, 1));
+    assert_eq!(manifest.assets[0].status, AssetStatus::Failed);
+    assert!(manifest.assets[0].error.as_deref().is_some_and(|error| error.contains("404")));
+    assert!(event_payload(&env, profile.id, "run.waiting", &run_id).is_none());
+    assert_eq!(env.replay.calls().iter().filter(|call| call.binary).count(), 1, "404 属于单项失败，不重试");
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_materialize_403_login_page_and_antispider_branches() {
+    let now = 1_760_000_000;
+    let env = Env::new("materialize-403-login"); let profile = env.create_profile("13800001106", true, now);
+    let run_id = start_download_run(&env, profile.id, now).await;
+    env.push_ok(&one_course()); env.push_ok(&audio_datalist()); env.push_status(403, "<html><body>passport2.chaoxing.com/login 用户登录</body></html>");
+    let waiting = run_materialize(&mut env.context(now), profile.id, &run_id, "worker-login").await.unwrap();
+    assert_eq!(waiting.state, RunState::Waiting);
+    assert_eq!(waiting.waiting_reason, Some(xxt_core::contract::v2::manifest::PauseKind::Auth)); assert_no_lease(&env, &run_id);
+    assert_eq!(event_payload(&env, profile.id, "run.waiting", &run_id).unwrap()["reason"], "auth");
+
+    let env = Env::new("materialize-403-antispider"); let profile = env.create_profile("13800001107", true, now);
+    let run_id = start_download_run(&env, profile.id, now).await;
+    push_audio_download(&env, RETRY_MP3); env.push_binary_status(403, Some("https://mooc1.chaoxing.com/antispider/index?error=9010")); env.push_binary(antispider_png(), None);
+    let waiting = run_materialize(&mut env.context(now), profile.id, &run_id, "worker-antispider").await.unwrap();
+    assert_eq!(waiting.state, RunState::Waiting);
+    assert_eq!(waiting.waiting_reason, Some(xxt_core::contract::v2::manifest::PauseKind::Captcha));
+    assert!(env.open_store().open_challenge_for_run(profile.id, &run_id, now).unwrap().is_some());
+    assert_eq!(event_payload(&env, profile.id, "run.waiting", &run_id).unwrap()["reason"], "captcha");
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_materialize_418_antispider_waits_captcha_with_bound_challenge() {
+    let env = Env::new("materialize-418-antispider"); let now = 1_760_000_000;
+    let profile = env.create_profile("13800001108", true, now); let run_id = start_download_run(&env, profile.id, now).await;
+    push_audio_download(&env, RETRY_MP3); env.push_binary_status(418, None); env.push_binary(antispider_png(), None);
+    let waiting = run_materialize(&mut env.context(now), profile.id, &run_id, "worker-418").await.unwrap();
+    assert_eq!(waiting.state, RunState::Waiting);
+    assert_eq!(waiting.waiting_reason, Some(xxt_core::contract::v2::manifest::PauseKind::Captcha)); assert_no_lease(&env, &run_id);
+    let challenge = env.open_store().open_challenge_for_run(profile.id, &run_id, now).unwrap().expect("418 必须绑定开放 challenge");
+    assert_eq!(challenge.scope, format!("materialize.antispider:{run_id}")); assert_eq!(challenge.state, CaptchaState::Pending);
+    assert_eq!(event_payload(&env, profile.id, "run.waiting", &run_id).unwrap()["reason"], "captcha");
+    assert!(event_payload(&env, profile.id, "challenge.pending", &run_id).is_some());
+}
+
 }

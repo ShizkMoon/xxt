@@ -1,21 +1,15 @@
-//! `checkin.*` 三条命令：实时列表、两类允许的服务端签到、当前 profile 位置读写。
-//!
-//! 服务端只处理平台确认无需拍照的点击签到与已保存位置的定位签到；其余类型一律
-//! 返回 `PhoneOnly`。输出与错误不回显平台原文、坐标、地址、uid、fid 或 cookie。
-
 use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
-use xxt_core::contract::v2::manifest::{Effect, Scope};
 use xxt_core::contract::v2::{
     CheckinActivity as CheckinActivityView, CheckinAnswer, CheckinAnswerStatus,
     CheckinAnswerVersion, CheckinKind as ContractCheckinKind, CheckinList, CheckinListVersion,
     CheckinLocation, CheckinLocationVersion, ReadOutput,
 };
 
-use crate::kernel::command::{BoxFuture, Command, CommandMeta, TypedCommand};
+use crate::kernel::command::{BoxFuture, Command, TypedCommand};
 use crate::kernel::dispatcher::Context;
 use crate::kernel::error::{ErrorCode, KernelError, NextStep};
 use crate::kernel::registry::Registry;
@@ -47,48 +41,34 @@ pub struct CheckinLocationArgs {
     pub address: Option<String>,
 }
 
+macro_rules! meta {
+    ($id:literal $a:literal $b:literal $scope:ident $effect:ident $idem:literal $summary:literal) => {
+        crate::kernel::command::CommandMeta {
+            id: $id,
+            cli: &[$a, $b],
+            summary: $summary,
+            scope: xxt_core::contract::v2::manifest::Scope::$scope,
+            requires_profile: true,
+            effect: xxt_core::contract::v2::manifest::Effect::$effect,
+            idempotent: $idem,
+            durable: false,
+            pauses: &[],
+        }
+    };
+}
+
 pub fn commands() -> Vec<Box<dyn Command>> {
     vec![
         Box::new(TypedCommand::new(
-            CommandMeta {
-                id: "checkin.list",
-                cli: &["checkin", "list"],
-                summary: "列出课程当前进行中的签到活动（xxt.checkin-list/v1，实时拉取不缓存）",
-                scope: Scope::Read,
-                requires_profile: true,
-                effect: Effect::Read,
-                idempotent: true,
-                durable: false,
-                pauses: &[],
-            },
+            meta!("checkin.list" "checkin" "list" Read Read true "列出课程当前进行中的签到活动（xxt.checkin-list/v1，实时拉取不缓存）"),
             list_handler,
         )),
         Box::new(TypedCommand::new(
-            CommandMeta {
-                id: "checkin.answer",
-                cli: &["checkin", "answer"],
-                summary: "提交无需拍照的点击签到或已保存位置的定位签到（xxt.checkin-answer/v1）",
-                scope: Scope::Act,
-                requires_profile: true,
-                effect: Effect::Write,
-                idempotent: false,
-                durable: false,
-                pauses: &[],
-            },
+            meta!("checkin.answer" "checkin" "answer" Act Write false "提交无需拍照的点击签到或已保存位置的定位签到（xxt.checkin-answer/v1）"),
             answer_handler,
         )),
         Box::new(TypedCommand::new(
-            CommandMeta {
-                id: "checkin.location",
-                cli: &["checkin", "location"],
-                summary: "读取或保存当前 profile 的签到位置（xxt.checkin-location/v1）",
-                scope: Scope::Act,
-                requires_profile: true,
-                effect: Effect::Write,
-                idempotent: true,
-                durable: false,
-                pauses: &[],
-            },
+            meta!("checkin.location" "checkin" "location" Act Write true "读取或保存当前 profile 的签到位置（xxt.checkin-location/v1）"),
             location_handler,
         )),
     ]
@@ -108,6 +88,10 @@ fn check_id(field: &str, value: &str) -> Result<(), KernelError> {
     } else {
         Err(KernelError::invalid_args(format!("{field} 格式不合法")))
     }
+}
+
+fn reason_error(code: ErrorCode, message: &str, reason: &str) -> KernelError {
+    KernelError::new(code, message).with_details(json!({ "reason": reason }))
 }
 
 fn phone_only_error(kind: CheckinKind) -> KernelError {
@@ -134,27 +118,40 @@ fn location_required_error() -> KernelError {
 }
 
 fn not_found_error() -> KernelError {
-    KernelError::new(ErrorCode::NotFound, "签到活动不存在或已结束")
-        .with_details(json!({ "reason": "checkin_not_found" }))
+    reason_error(
+        ErrorCode::NotFound,
+        "签到活动不存在或已结束",
+        "checkin_not_found",
+    )
 }
 
 fn conflict_error(reason: &str, message: &str) -> KernelError {
-    KernelError::new(ErrorCode::Conflict, message).with_details(json!({ "reason": reason }))
+    reason_error(ErrorCode::Conflict, message, reason)
 }
 
 fn pre_sign_error(state: PreSignState) -> KernelError {
     match state {
         PreSignState::Expired => conflict_error("checkin_expired", "签到已截止"),
-        PreSignState::NoPermission => KernelError::new(ErrorCode::Forbidden, "无权限签到这个活动")
-            .with_details(json!({ "reason": "checkin_no_permission" })),
-        PreSignState::ValidationFailed => {
-            KernelError::new(ErrorCode::ValidationFailed, "签到资格校验失败")
-                .with_details(json!({ "reason": "checkin_precheck_failed" }))
-        }
+        PreSignState::NoPermission => reason_error(
+            ErrorCode::Forbidden,
+            "无权限签到这个活动",
+            "checkin_no_permission",
+        ),
+        PreSignState::ValidationFailed => reason_error(
+            ErrorCode::ValidationFailed,
+            "签到资格校验失败",
+            "checkin_precheck_failed",
+        ),
         PreSignState::Ready | PreSignState::AlreadySigned => {
             KernelError::internal("签到预检状态分类异常")
         }
     }
+}
+
+fn now_ms(ctx: &Context) -> Result<i64, KernelError> {
+    ctx.now()
+        .checked_mul(1000)
+        .ok_or_else(|| KernelError::internal("系统时间超出支持范围"))
 }
 
 fn contract_kind(kind: CheckinKind) -> ContractCheckinKind {
@@ -208,10 +205,7 @@ async fn list_async(ctx: &mut Context, args: CheckinListArgs) -> Result<CheckinL
     let profile_id = ctx
         .profile_id()
         .ok_or_else(|| KernelError::profile_required("checkin.list"))?;
-    let now_ms = ctx
-        .now()
-        .checked_mul(1000)
-        .ok_or_else(|| KernelError::internal("系统时间超出支持范围"))?;
+    let now_ms = now_ms(ctx)?;
     let services = ctx.require_services()?;
     let items = services
         .platform
@@ -252,10 +246,7 @@ fn answer_handler<'a>(
         let profile_id = ctx
             .profile_id()
             .ok_or_else(|| KernelError::profile_required("checkin.answer"))?;
-        let now_ms = ctx
-            .now()
-            .checked_mul(1000)
-            .ok_or_else(|| KernelError::internal("系统时间超出支持范围"))?;
+        let now_ms = now_ms(ctx)?;
         let services = ctx.require_services()?;
         let activities = services
             .platform
@@ -363,11 +354,11 @@ fn answer_from_outcome(
         SignOutcome::Expired => return Err(conflict_error("checkin_expired", "签到已截止")),
         SignOutcome::PhoneOnly => return Err(phone_only_error(kind)),
         SignOutcome::LocationRejected => {
-            return Err(KernelError::new(
+            return Err(reason_error(
                 ErrorCode::ValidationFailed,
                 "定位签到未通过平台位置校验",
-            )
-            .with_details(json!({ "reason": "checkin_location_rejected" })));
+                "checkin_location_rejected",
+            ));
         }
         SignOutcome::Rejected => {
             return Err(conflict_error("checkin_rejected", "平台拒绝本次签到"));
@@ -384,30 +375,29 @@ fn answer_from_outcome(
 fn validate_location_args(
     args: &CheckinLocationArgs,
 ) -> Result<Option<(f64, f64, String)>, KernelError> {
+    let invalid = KernelError::invalid_args;
     match (&args.latitude, &args.longitude, &args.address) {
         (None, None, None) => Ok(None),
         (Some(latitude), Some(longitude), Some(address)) => {
             if !latitude.is_finite() || !(-90.0..=90.0).contains(latitude) {
-                return Err(KernelError::invalid_args("latitude 必须在 -90 到 90 之间"));
+                return Err(invalid("latitude 必须在 -90 到 90 之间"));
             }
             if !longitude.is_finite() || !(-180.0..=180.0).contains(longitude) {
-                return Err(KernelError::invalid_args(
-                    "longitude 必须在 -180 到 180 之间",
-                ));
+                return Err(invalid("longitude 必须在 -180 到 180 之间"));
             }
             let trimmed = address.trim();
             if trimmed.is_empty() {
-                return Err(KernelError::invalid_args("address 不能为空"));
+                return Err(invalid("address 不能为空"));
             }
             if trimmed.chars().count() > 200 {
-                return Err(KernelError::invalid_args("address 长度不能超过 200 个字符"));
+                return Err(invalid("address 长度不能超过 200 个字符"));
             }
             if trimmed.chars().any(char::is_control) {
-                return Err(KernelError::invalid_args("address 不能包含控制字符"));
+                return Err(invalid("address 不能包含控制字符"));
             }
             Ok(Some((*latitude, *longitude, trimmed.to_string())))
         }
-        _ => Err(KernelError::invalid_args(
+        _ => Err(invalid(
             "签到位置需要同时提供 latitude、longitude 和 address",
         )),
     }
@@ -422,24 +412,16 @@ fn location_handler<'a>(
         let profile_id = ctx
             .profile_id()
             .ok_or_else(|| KernelError::profile_required("checkin.location"))?;
-        let profile_exists = ctx.store.profile(profile_id)?.is_some();
-        if !profile_exists {
-            return Err(KernelError::new(
-                ErrorCode::NotFound,
-                format!("找不到 profile：{profile_id}"),
-            ));
-        }
-        if let Some((latitude, longitude, address)) = validate_location_args(&args)? {
+        crate::chaoxing::require_profile(&ctx.store, profile_id)?;
+        let stored = if let Some((latitude, longitude, address)) = validate_location_args(&args)? {
             let now = ctx.now();
-            let stored = ctx
-                .store
-                .upsert_checkin_location(profile_id, latitude, longitude, &address, now)?;
-            return Ok(location_output(stored));
-        }
-        let stored = ctx
-            .store
-            .checkin_location(profile_id)?
-            .ok_or_else(location_required_error)?;
+            ctx.store
+                .upsert_checkin_location(profile_id, latitude, longitude, &address, now)?
+        } else {
+            ctx.store
+                .checkin_location(profile_id)?
+                .ok_or_else(location_required_error)?
+        };
         Ok(location_output(stored))
     })
 }

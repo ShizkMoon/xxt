@@ -2,20 +2,21 @@
 //! 再走 GET /v1/manifest、/v1/schema、/v1/runs/{id}、/v1/events 或 POST /v1/commands/{id}。
 //! `xxt.asset-manifest/v1` 输出自动把 blob 下载到本机 TempRoot 并本地化 `path`。
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-
-use serde_json::Value;
-use xxt_core::contract::v2::{AssetManifest, AssetStatus};
-
 use crate::cli::input::load_api_key;
 use crate::cli::Cli;
 use crate::kernel::error::{ErrorCode, KernelError};
+use crate::kernel::runs::sha256_hex;
 use crate::kernel::temp::TempRoot;
+use crate::packs::answer::answer_error;
 use crate::packs::control::{EventsWaitArgs, RunStatusArgs, EVENTS_WAIT_MAX_SECS};
 use crate::serve::RemoteClient;
-
-/// 30 条 Agent 命令 id；隐藏 `__worker` 不在其中。
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use xxt_core::contract::v2::{
+    parse_artifact_source, validate_artifact, AnswerError, AnswerResponse, AnswerSet, Artifact,
+    ArtifactSource, AssetManifest, AssetStatus, CompositeChildAnswer, ValidatedArtifact,
+};
 pub const COMMAND_IDS: &[&str] = &[
     "account.login",
     "account.status",
@@ -48,11 +49,7 @@ pub const COMMAND_IDS: &[&str] = &[
     "schema",
     "temp.clean",
 ];
-
-/// 远程 blob 单文件上限（与内核 CAS 一致：200 MiB）。
 const MAX_REMOTE_ASSET_BYTES: u64 = 200 * 1024 * 1024;
-
-/// 构造远程客户端：校验 URL、key 与非回环 HTTP 的 `--allow-insecure`。
 pub fn build_client(cli: &Cli) -> Result<RemoteClient, KernelError> {
     let server = cli
         .server
@@ -62,8 +59,6 @@ pub fn build_client(cli: &Cli) -> Result<RemoteClient, KernelError> {
     let api_key = load_api_key(cli.key_file.as_deref())?;
     RemoteClient::new(base_url, api_key, cli.profile.clone())
 }
-
-/// 校验 `--server` 并返回规范化基址（去掉尾部 `/`）。
 pub fn validate_server_url(server: &str, allow_insecure: bool) -> Result<String, KernelError> {
     let trimmed = server.trim();
     if trimmed.is_empty() {
@@ -72,30 +67,22 @@ pub fn validate_server_url(server: &str, allow_insecure: bool) -> Result<String,
     let parsed = reqwest::Url::parse(trimmed)
         .map_err(|_| KernelError::invalid_args("--server 不是合法 URL"))?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err(KernelError::invalid_args(
-            "--server 只支持 http / https 且必须有主机名",
-        ));
+        fail! { KernelError::invalid_args("--server 只支持 http / https 且必须有主机名",) };
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(KernelError::invalid_args("--server 不能包含 userinfo"));
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(KernelError::invalid_args(
-            "--server 不能包含 query 或 fragment",
-        ));
+        fail! { KernelError::invalid_args("--server 不能包含 query 或 fragment",) };
     }
     if parsed.scheme() == "http"
         && !is_loopback_host(parsed.host_str().unwrap_or(""))
         && !allow_insecure
     {
-        return Err(KernelError::new(
-            ErrorCode::ConfigInvalid,
-            "非回环 HTTP 服务需要 --allow-insecure",
-        ));
+        fail! { KernelError::new(ErrorCode::ConfigInvalid, "非回环 HTTP 服务需要 --allow-insecure",) };
     }
     Ok(trimmed.trim_end_matches('/').to_string())
 }
-
 fn is_loopback_host(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     host.eq_ignore_ascii_case("localhost")
@@ -104,16 +91,12 @@ fn is_loopback_host(host: &str) -> bool {
             .map(|address| address.is_loopback())
             .unwrap_or(false)
 }
-
-/// `xxt manifest`：GET /v1/manifest。
 pub async fn manifest(cli: &Cli) -> Result<Value, KernelError> {
     let client = build_client(cli)?;
     let manifest = client.manifest().await?;
     serde_json::to_value(manifest)
         .map_err(|err| KernelError::internal(format!("序列化 manifest 失败：{err}")))
 }
-
-/// `xxt schema <id>`：校验 id 非空并在 manifest 中暴露，再 GET /v1/schema/{id}。
 pub async fn schema(cli: &Cli, id: &str) -> Result<Value, KernelError> {
     if id.trim().is_empty() {
         return Err(KernelError::invalid_args("schema id 不能为空"));
@@ -124,17 +107,12 @@ pub async fn schema(cli: &Cli, id: &str) -> Result<Value, KernelError> {
     serde_json::to_value(doc)
         .map_err(|err| KernelError::internal(format!("序列化 schema 失败：{err}")))
 }
-
-/// 按命令输入 schema 解析 `events.wait` 参数；拒绝未知字段、错误类型与越界值。
 pub(crate) fn validate_events_wait_args(args: &Value) -> Result<(), KernelError> {
     events_wait_args(args).map(|_| ())
 }
-
-/// 按命令输入 schema 解析 `run.status` 参数；拒绝未知字段、错误类型与越界值。
 pub(crate) fn validate_run_status_args(args: &Value) -> Result<(), KernelError> {
     run_status_args(args).map(|_| ())
 }
-
 fn events_wait_args(args: &Value) -> Result<EventsWaitArgs, KernelError> {
     let parsed: EventsWaitArgs = serde_json::from_value(args.clone()).map_err(|_| {
         KernelError::invalid_args(
@@ -155,13 +133,10 @@ fn events_wait_args(args: &Value) -> Result<EventsWaitArgs, KernelError> {
         .timeout
         .is_some_and(|timeout| timeout > EVENTS_WAIT_MAX_SECS)
     {
-        return Err(KernelError::invalid_args(format!(
-            "timeout 不能超过 {EVENTS_WAIT_MAX_SECS} 秒"
-        )));
+        fail! { KernelError::invalid_args(format! ("timeout 不能超过 {EVENTS_WAIT_MAX_SECS} 秒"),) };
     }
     Ok(parsed)
 }
-
 fn run_status_args(args: &Value) -> Result<RunStatusArgs, KernelError> {
     let parsed: RunStatusArgs = serde_json::from_value(args.clone()).map_err(|_| {
         KernelError::invalid_args(
@@ -173,9 +148,7 @@ fn run_status_args(args: &Value) -> Result<RunStatusArgs, KernelError> {
             return Err(KernelError::invalid_args("run 不能为空"));
         }
         if parsed.limit.is_some() || parsed.cursor.is_some() {
-            return Err(KernelError::invalid_args(
-                "给出 run 时不能同时给 limit 或 cursor",
-            ));
+            fail! { KernelError::invalid_args("给出 run 时不能同时给 limit 或 cursor",) };
         }
         return Ok(parsed);
     }
@@ -183,8 +156,6 @@ fn run_status_args(args: &Value) -> Result<RunStatusArgs, KernelError> {
     crate::packs::library::pagination::decode_cursor(parsed.cursor.as_deref())?;
     Ok(parsed)
 }
-
-/// 执行一条远程 Agent 命令；按命令选择 GET 专门路由或 POST /v1/commands/{id}。
 pub async fn command(cli: &Cli, id: &str, args: Value) -> Result<Value, KernelError> {
     if id == "run.status" {
         let parsed = run_status_args(&args)?;
@@ -212,16 +183,139 @@ pub async fn command(cli: &Cli, id: &str, args: Value) -> Result<Value, KernelEr
     }
     let client = build_client(cli)?;
     ensure_manifest(&client, id).await?;
+    let args = rewrite_remote_artifacts(&client, id, args).await?;
     let mut value = client.command(id, args).await?;
     localize_value(&client, &mut value).await?;
     Ok(value)
 }
-
+async fn rewrite_remote_artifacts(
+    client: &RemoteClient,
+    id: &str,
+    mut args: Value,
+) -> Result<Value, KernelError> {
+    if !matches!(id, "homework.submit" | "study.answer" | "study.start") {
+        return Ok(args);
+    }
+    let yes = args.get("yes").and_then(Value::as_bool).unwrap_or(false);
+    if id == "homework.submit" {
+        let dry_run = args
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if dry_run && yes {
+            fail! { KernelError::invalid_args("dry_run 与 yes 互斥：只预览用 --dry-run，确认提交用 --yes",) };
+        }
+    }
+    let Some(raw) = args.get("answers").cloned() else {
+        return Ok(args);
+    };
+    let mut answers: AnswerSet = serde_json::from_value(raw)
+        .map_err(|_| KernelError::invalid_args("answers 不符合 answer-set 契约"))?;
+    let preview = id == "homework.submit" && !yes;
+    let mut uploads = Vec::new();
+    rewrite_answer_set(&mut answers, preview, &mut uploads)?;
+    if !preview {
+        upload_artifacts(client, &uploads).await?;
+    }
+    let rewritten = serde_json::to_value(&answers)
+        .map_err(|err| KernelError::internal(format!("序列化答案失败：{err}")))?;
+    if let Some(slot) = args.get_mut("answers") {
+        *slot = rewritten;
+    }
+    Ok(args)
+}
+struct PendingUpload {
+    qid: String,
+    local_path: String,
+    validated: ValidatedArtifact,
+}
+fn rewrite_answer_set(
+    answers: &mut AnswerSet,
+    preview: bool,
+    uploads: &mut Vec<PendingUpload>,
+) -> Result<(), KernelError> {
+    for answer in &mut answers.answers {
+        let qid = answer.qid.clone();
+        match &mut answer.response {
+            AnswerResponse::Text(text) => {
+                rewrite_artifacts(&qid, &mut text.artifacts, preview, uploads)?;
+            }
+            AnswerResponse::Composite(composite) => {
+                for (child_qid, child) in &mut composite.answers {
+                    if let CompositeChildAnswer::Text(text) = child {
+                        rewrite_artifacts(child_qid, &mut text.artifacts, preview, uploads)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+fn rewrite_artifacts(
+    qid: &str,
+    artifacts: &mut Option<Vec<Artifact>>,
+    preview: bool,
+    uploads: &mut Vec<PendingUpload>,
+) -> Result<(), KernelError> {
+    let Some(list) = artifacts.as_mut() else {
+        return Ok(());
+    };
+    for artifact in list {
+        let source = parse_artifact_source(&artifact.path)
+            .map_err(|err| artifact_path_error(qid, err.reason()))?;
+        match source {
+            ArtifactSource::Blob(sha256) => {
+                artifact.path = format!("blob:{sha256}");
+            }
+            ArtifactSource::Local(path) => {
+                let validated = validate_artifact(qid, artifact).map_err(answer_error)?;
+                if artifact.filename.is_none() {
+                    artifact.filename = Some(validated.filename.clone());
+                }
+                artifact.path = format!("blob:{}", validated.sha256);
+                if !preview {
+                    uploads.push(PendingUpload {
+                        qid: qid.to_owned(),
+                        local_path: path,
+                        validated,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+async fn upload_artifacts(
+    client: &RemoteClient,
+    uploads: &[PendingUpload],
+) -> Result<(), KernelError> {
+    for upload in uploads {
+        let bytes = tokio::fs::read(&upload.local_path)
+            .await
+            .map_err(|_| artifact_path_error(&upload.qid, "artifact file could not be read"))?;
+        if bytes.len() as u64 != upload.validated.bytes
+            || sha256_hex(&bytes) != upload.validated.sha256
+        {
+            fail! { artifact_path_error(&upload.qid, "artifact file changed since validation",) };
+        }
+        let reply = client.put_blob(&upload.validated.sha256, &bytes).await?;
+        if reply.sha256 != upload.validated.sha256 || reply.bytes != upload.validated.bytes {
+            fail! { KernelError::new(ErrorCode::ParseDrift, "blob 上传回执与本地摘要不一致",) };
+        }
+    }
+    Ok(())
+}
+fn artifact_path_error(qid: &str, reason: &'static str) -> KernelError {
+    answer_error(AnswerError::InvalidAnswer {
+        qid: qid.to_owned(),
+        field: "artifact.path",
+        reason,
+    })
+}
 async fn ensure_manifest(client: &RemoteClient, id: &str) -> Result<(), KernelError> {
     ensure_commands(client, &[id]).await
 }
-
-/// 一次 GET /v1/manifest 预检多条命令 id：未暴露返回 Forbidden，未知 id 返回 UnknownCommand。
 pub(crate) async fn ensure_commands(
     client: &RemoteClient,
     ids: &[&str],
@@ -232,17 +326,12 @@ pub(crate) async fn ensure_commands(
             continue;
         }
         if COMMAND_IDS.contains(&id) {
-            return Err(KernelError::new(
-                ErrorCode::Forbidden,
-                format!("当前 key 未暴露命令：{id}"),
-            ));
+            fail! { KernelError::new(ErrorCode::Forbidden, format!("当前 key 未暴露命令：{id}"),) };
         }
         return Err(KernelError::unknown_command(id));
     }
     Ok(())
 }
-
-/// 递归把输出中所有 `xxt.asset-manifest/v1` 对象的 blob 下载到本机并本地化 path。
 async fn localize_value(client: &RemoteClient, value: &mut Value) -> Result<(), KernelError> {
     let mut pointers = Vec::new();
     collect_manifest_pointers(value, "", &mut pointers);
@@ -271,7 +360,6 @@ async fn localize_value(client: &RemoteClient, value: &mut Value) -> Result<(), 
     }
     Ok(())
 }
-
 fn collect_manifest_pointers(value: &Value, pointer: &str, out: &mut Vec<String>) {
     if let Some(object) = value.as_object() {
         if object.get("schema_version").and_then(Value::as_str) == Some("xxt.asset-manifest/v1") {
@@ -288,7 +376,6 @@ fn collect_manifest_pointers(value: &Value, pointer: &str, out: &mut Vec<String>
         }
     }
 }
-
 async fn localize_manifest(
     client: &RemoteClient,
     mut manifest: AssetManifest,
@@ -307,10 +394,7 @@ async fn localize_manifest(
                 let sha = normalize_sha(sha)?;
                 if let Some(bytes) = asset.bytes {
                     if bytes > MAX_REMOTE_ASSET_BYTES {
-                        return Err(KernelError::new(
-                            ErrorCode::BlobTooLarge,
-                            format!("远程资产超过大小上限（{MAX_REMOTE_ASSET_BYTES} 字节）"),
-                        ));
+                        fail! { KernelError::new(ErrorCode::BlobTooLarge, format!("远程资产超过大小上限（{MAX_REMOTE_ASSET_BYTES} 字节）"),) };
                     }
                 }
                 let path = if let Some(path) = downloaded.get(&sha) {
@@ -318,7 +402,7 @@ async fn localize_manifest(
                 } else {
                     let dest = dir.join(&sha);
                     let absolute = std::path::absolute(&dest).map_err(|err| {
-                        KernelError::internal(format!("解析本机资产路径失败：{err}"))
+                        KernelError::internal(format!("解析本机资产路径失败（{}）", err.kind()))
                     })?;
                     let actual = client
                         .get_blob_limited(&sha, &dest, MAX_REMOTE_ASSET_BYTES)
@@ -326,10 +410,7 @@ async fn localize_manifest(
                     if let Some(expected) = asset.bytes {
                         if actual != expected {
                             let _ = std::fs::remove_file(&dest);
-                            return Err(KernelError::new(
-                                ErrorCode::ParseDrift,
-                                format!("远程资产字节数不一致：期望 {expected}，实际 {actual}"),
-                            ));
+                            fail! { KernelError::new(ErrorCode::ParseDrift, format!("远程资产字节数不一致：期望 {expected}，实际 {actual}"),) };
                         }
                     }
                     restrict_file(&dest);
@@ -342,34 +423,28 @@ async fn localize_manifest(
     }
     Ok(manifest)
 }
-
 fn normalize_sha(sha: &str) -> Result<String, KernelError> {
     let trimmed = sha.trim();
     if trimmed.len() != 64 || !trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(KernelError::new(
-            ErrorCode::ParseDrift,
-            "远程资产清单 sha256 无效",
-        ));
+        fail! { KernelError::new(ErrorCode::ParseDrift, "远程资产清单 sha256 无效",) };
     }
     Ok(trimmed.to_ascii_lowercase())
 }
-
 fn remote_asset_dir() -> Result<PathBuf, KernelError> {
-    let assets = TempRoot::new()
-        .assets_dir()
-        .map_err(|err| KernelError::internal(format!("准备本机临时目录失败：{err}")))?;
+    let assets = TempRoot::new().assets_dir().map_err(|err| {
+        KernelError::internal(format!("准备本机临时目录失败（{}）", err.summary()))
+    })?;
     let dir = assets.join("remote");
     std::fs::create_dir_all(&dir)
-        .map_err(|err| KernelError::internal(format!("创建本机资产目录失败：{err}")))?;
+        .map_err(|err| KernelError::internal(format!("创建本机资产目录失败（{}）", err.kind())))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
     std::path::absolute(&dir)
-        .map_err(|err| KernelError::internal(format!("解析本机资产目录失败：{err}")))
+        .map_err(|err| KernelError::internal(format!("解析本机资产目录失败（{}）", err.kind())))
 }
-
 fn restrict_file(path: &Path) {
     #[cfg(unix)]
     {
@@ -386,14 +461,31 @@ fn restrict_file(path: &Path) {
 mod tests {
     use super::validate_server_url;
     use crate::kernel::error::ErrorCode;
-
+    use crate::kernel::temp::TempError;
+    #[test]
+    fn temp_error_summary_omits_paths_and_arguments() {
+        let io = TempError::Io {
+            path: "/tmp/xxt/secret/absolute".to_string(),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        };
+        let summary = io.summary();
+        assert_eq!(summary, "io:permission denied");
+        assert!(!summary.contains("/tmp"));
+        assert_eq!(
+            TempError::UnsafeComponent("../x".to_string()).summary(),
+            "unsafe_component"
+        );
+        assert_eq!(
+            TempError::InvalidArgument("secret".to_string()).summary(),
+            "invalid_argument"
+        );
+    }
     #[test]
     fn validate_server_url_requires_allow_insecure_for_non_loopback_http() {
         let rejected = validate_server_url("http://example.com:7777", false)
             .expect_err("非回环 HTTP 未带 --allow-insecure 应拒绝");
         assert_eq!(rejected.code(), ErrorCode::ConfigInvalid);
         assert!(rejected.message().contains("allow-insecure"));
-
         assert_eq!(
             validate_server_url("http://example.com:7777/", true).unwrap(),
             "http://example.com:7777"
@@ -403,7 +495,6 @@ mod tests {
             "https://example.com:7777"
         );
     }
-
     #[test]
     fn validate_server_url_accepts_loopback_and_rejects_bad_shapes() {
         for url in [

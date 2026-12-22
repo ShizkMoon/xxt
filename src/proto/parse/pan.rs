@@ -1,18 +1,14 @@
 //! 个人云盘（`pan-yz/cldisk/opt/listres`）解析。
-//!
-//! 服务端把文件大小给成字节数，展示层统一折成 `3.2MB` / `512KB` 两档（旧读侧同口径）。
-//! 文件夹没有大小，`size` 给 `None`——0 字节文件与文件夹必须能分开。
 
 use serde_json::Value;
 
+use super::json;
 use crate::proto::endpoints;
 use crate::proto::error::ProtoError;
 use crate::proto::model::{PanItem, PanListing};
 
-/// `folder_id` 为空表示根目录，只影响 `where` 文案，不影响解析。
 pub fn parse_pan_listing(body: &str, folder_id: Option<&str>) -> Result<PanListing, ProtoError> {
-    let root: Value = serde_json::from_str(body)
-        .map_err(|_| ProtoError::drift(endpoints::PAN_LIST.id, "响应不是 JSON"))?;
+    let root = json::parse(body, endpoints::PAN_LIST.id, "响应不是 JSON")?;
     let rows = root
         .get("list")
         .and_then(Value::as_array)
@@ -25,7 +21,7 @@ pub fn parse_pan_listing(body: &str, folder_id: Option<&str>) -> Result<PanListi
         },
         total: root
             .get("totalCount")
-            .and_then(|v| v.as_u64())
+            .and_then(Value::as_u64)
             .unwrap_or(items.len() as u64),
         items,
     })
@@ -34,7 +30,7 @@ pub fn parse_pan_listing(body: &str, folder_id: Option<&str>) -> Result<PanListi
 fn parse_item(raw: &Value) -> PanItem {
     let is_file = raw
         .get("isfile")
-        .map(|v| match v {
+        .map(|value| match value {
             Value::Bool(flag) => *flag,
             Value::Number(number) => number.as_u64().unwrap_or(0) != 0,
             _ => false,
@@ -42,16 +38,20 @@ fn parse_item(raw: &Value) -> PanItem {
         .unwrap_or(false);
     PanItem {
         kind: if is_file { "file" } else { "folder" }.to_owned(),
-        name: text(raw, "name"),
+        name: json::text(raw.get("name")),
         size: if is_file {
             raw.get("filesize")
                 .or_else(|| raw.get("size"))
-                .and_then(|v| v.as_u64().or_else(|| text(raw, "size").parse().ok()))
+                .and_then(|value| {
+                    value
+                        .as_u64()
+                        .or_else(|| json::text(raw.get("size")).parse().ok())
+                })
                 .map(human_size)
         } else {
             None
         },
-        id: text(raw, "id"),
+        id: json::text(raw.get("id")),
     }
 }
 
@@ -60,14 +60,6 @@ fn human_size(bytes: u64) -> String {
         format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
     } else {
         format!("{}KB", (bytes + 512) / 1024)
-    }
-}
-
-fn text(raw: &Value, key: &str) -> String {
-    match raw.get(key) {
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Number(number)) => number.to_string(),
-        _ => String::new(),
     }
 }
 

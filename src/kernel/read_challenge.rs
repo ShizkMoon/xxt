@@ -1,13 +1,3 @@
-//! 纯读命令遇平台 antispider 验证码时，创建/复用 profile 级、无 run 的 challenge；
-//! 配置了自动 Solver（首个策略不是 `agent`）时，在本次命令调用内认领、求解、交码并
-//! 消费 challenge，成功后重放原读命令一次。
-//!
-//! 读命令不建 run，也不写 `challenge.pending` 事件。同一 profile 同一命令只复用一条
-//! `pending` 的无 run challenge；`solving` 中的行不复用（自动求解模式下把该 challenge
-//! 原样交回调用方）。自动求解未得到答案、交码被拒或校验出错时回退 `xxt.challenge/v1`
-//! 人工路径；取图、CAS 或建行任一步失败仍回退原始 `Captcha` 错误，不伪造 challenge。
-//! 验证码图片、答案与加密上下文不进入日志或事件。
-
 use rusqlite::Transaction;
 use serde_json::json;
 use xxt_core::contract::v2::{
@@ -27,40 +17,24 @@ use crate::kernel::secrets::Secrets;
 use crate::kernel::solver::{SolveOutcome, SolverChain};
 use crate::kernel::store::Store;
 
-/// 读命令自动求解写入 challenge `solver` 与租约归属的稳定标签。
 const READ_AUTO_SOLVER: &str = "read.auto";
 
-/// 读命令遇到可转成 challenge 的 `Captcha` 时的处理结论。
 enum EnsuredReadChallenge {
-    /// 新建或复用的 `pending` challenge，可进入自动求解或交回人工。
     Ready(Challenge),
-    /// 同 scope 已有一条被其它调用持有租约的 `solving` challenge。
     Busy(Challenge),
 }
 
-/// 一次命令内自动求解的结果。
 enum AutoSolveOutcome {
-    /// 平台校验通过且 challenge 已 `consumed`，调用方可以重放原读命令一次。
     Solved,
-    /// 未解、失败、超时或被拒；带回当前 challenge 视图，交回人工路径。
     Challenge(Box<Challenge>),
-    /// challenge 状态已不可用（租约失效、被并发消费等）；回退原始 `Captcha` 错误。
     Unavailable,
 }
 
-/// 读命令遇挑战后的去向：直接输出，或自动求解已消费 challenge、由调用方重放原读命令一次。
 pub(crate) enum ReadFinish<T> {
     Output(ReadOutput<T>),
     Retry,
 }
 
-/// 读命令成功时保持原输出；遇可转成 challenge 的 `Captcha` 时返回 `xxt.challenge/v1`。
-///
-/// 只有 `ErrorCode::Captcha` 且 `details.endpoint` 非空才进入 challenge 流程；其余错误
-/// 原样透传。challenge 创建失败时返回原始错误，不产生任何 captcha 行。`retry_allowed`
-/// 为真且配置了自动 Solver 时在本次调用内求解一次；求解成功且 challenge 已 `consumed`
-/// 时返回 [`ReadFinish::Retry`]，由调用方重放原读命令一次。未配置自动 Solver 或重放阶段
-/// 保持人工 `captcha answer` 路径。
 pub(crate) async fn finish_read<T>(
     ctx: &mut Context,
     command_id: &str,
@@ -95,9 +69,7 @@ pub(crate) async fn finish_read<T>(
         EnsuredReadChallenge::Ready(challenge) => challenge,
         EnsuredReadChallenge::Busy(challenge) => {
             if auto_solve {
-                return Ok(ReadFinish::Output(ReadOutput::Challenge(
-                    challenge_response(&challenge),
-                )));
+                return Ok(challenge_finish(&challenge));
             }
             tracing::warn!(
                 command = command_id,
@@ -108,18 +80,22 @@ pub(crate) async fn finish_read<T>(
         }
     };
     if !auto_solve {
-        return Ok(ReadFinish::Output(ReadOutput::Challenge(
-            challenge_response(&challenge),
-        )));
+        return Ok(challenge_finish(&challenge));
     }
 
     match auto_solve_read_challenge(ctx, &challenge).await {
         AutoSolveOutcome::Solved => Ok(ReadFinish::Retry),
-        AutoSolveOutcome::Challenge(challenge) => Ok(ReadFinish::Output(ReadOutput::Challenge(
-            challenge_response(&challenge),
-        ))),
+        AutoSolveOutcome::Challenge(challenge) => Ok(challenge_finish(&challenge)),
         AutoSolveOutcome::Unavailable => Err(err),
     }
+}
+
+fn challenge_finish<T>(challenge: &Challenge) -> ReadFinish<T> {
+    ReadFinish::Output(ReadOutput::Challenge(challenge_response(challenge)))
+}
+
+fn warn_read(challenge_id: &str, error: &dyn std::fmt::Display, message: &str) {
+    tracing::warn!(challenge_id = challenge_id, error = %error, "{message}");
 }
 
 fn solver_can_auto_solve(solvers: &SolverChain) -> bool {
@@ -129,7 +105,6 @@ fn solver_can_auto_solve(solvers: &SolverChain) -> bool {
         .is_some_and(|name| name != "agent")
 }
 
-/// 认领并自动求解一次读命令 challenge；答案只在内存中经过，不写日志或事件。
 async fn auto_solve_read_challenge(ctx: &mut Context, challenge: &Challenge) -> AutoSolveOutcome {
     let services = match ctx.require_services() {
         Ok(services) => services,
@@ -146,11 +121,7 @@ async fn auto_solve_read_challenge(ctx: &mut Context, challenge: &Challenge) -> 
                 return AutoSolveOutcome::Challenge(Box::new(challenge.clone()));
             }
             Err(err) => {
-                tracing::warn!(
-                    challenge_id = %challenge.id,
-                    error = %err,
-                    "读命令自动求解未能认领 challenge"
-                );
+                warn_read(&challenge.id, &err, "读命令自动求解未能认领 challenge");
                 return AutoSolveOutcome::Unavailable;
             }
         }
@@ -183,11 +154,7 @@ async fn auto_solve_read_challenge(ctx: &mut Context, challenge: &Challenge) -> 
             let context = match context {
                 Ok(context) => context,
                 Err(err) => {
-                    tracing::warn!(
-                        challenge_id = %claimed.id,
-                        error = %err,
-                        "读命令自动求解打开 challenge 上下文失败"
-                    );
+                    warn_read(&claimed.id, &err, "读命令自动求解打开 challenge 上下文失败");
                     return release_read_lease(ctx, &services.secrets, &claimed.id);
                 }
             };
@@ -211,46 +178,36 @@ async fn auto_solve_read_challenge(ctx: &mut Context, challenge: &Challenge) -> 
                     match challenges.complete(&claimed.id, READ_AUTO_SOLVER, now) {
                         Ok(_) => AutoSolveOutcome::Solved,
                         Err(err) => {
-                            tracing::warn!(
-                                challenge_id = %claimed.id,
-                                error = %err,
-                                "读命令自动求解消费 challenge 失败"
-                            );
+                            warn_read(&claimed.id, &err, "读命令自动求解消费 challenge 失败");
                             AutoSolveOutcome::Unavailable
                         }
                     }
                 }
-                Ok(VerifyDecision::Rejected) => {
-                    match challenges.reject(
-                        &claimed.id,
-                        READ_AUTO_SOLVER,
-                        now,
-                        DEFAULT_MAX_ATTEMPTS,
-                    ) {
-                        Ok(updated) => AutoSolveOutcome::Challenge(Box::new(updated)),
-                        Err(err) => {
-                            tracing::warn!(
-                                challenge_id = %claimed.id,
-                                error = %err,
-                                "读命令自动求解记录错答失败"
-                            );
-                            AutoSolveOutcome::Unavailable
-                        }
+                Ok(VerifyDecision::Rejected) => match challenges.reject(
+                    &claimed.id,
+                    READ_AUTO_SOLVER,
+                    now,
+                    DEFAULT_MAX_ATTEMPTS,
+                ) {
+                    Ok(updated) => AutoSolveOutcome::Challenge(Box::new(updated)),
+                    Err(err) => {
+                        warn_read(&claimed.id, &err, "读命令自动求解记录错答失败");
+                        AutoSolveOutcome::Unavailable
                     }
-                }
+                },
                 Err(err) => {
-                    tracing::warn!(
-                        challenge_id = %claimed.id,
-                        error = %err,
-                        "读命令自动求解平台校验失败，释放租约回退人工验证码"
+                    warn_read(
+                        &claimed.id,
+                        &err,
+                        "读命令自动求解平台校验失败，释放租约回退人工验证码",
                     );
                     match challenges.release_lease(&claimed.id, READ_AUTO_SOLVER, now) {
                         Ok(updated) => AutoSolveOutcome::Challenge(Box::new(updated)),
                         Err(release_err) => {
-                            tracing::warn!(
-                                challenge_id = %claimed.id,
-                                error = %release_err,
-                                "读命令自动求解释放 challenge 租约失败"
+                            warn_read(
+                                &claimed.id,
+                                &release_err,
+                                "读命令自动求解释放 challenge 租约失败",
                             );
                             AutoSolveOutcome::Unavailable
                         }
@@ -271,11 +228,7 @@ fn release_read_lease(
     match challenges.release_lease(challenge_id, READ_AUTO_SOLVER, now) {
         Ok(updated) => AutoSolveOutcome::Challenge(Box::new(updated)),
         Err(err) => {
-            tracing::warn!(
-                challenge_id = %challenge_id,
-                error = %err,
-                "读命令自动求解释放 challenge 租约失败"
-            );
+            warn_read(challenge_id, &err, "读命令自动求解释放 challenge 租约失败");
             AutoSolveOutcome::Unavailable
         }
     }
@@ -294,7 +247,6 @@ fn scope_for(command_id: &str) -> String {
     format!("read.antispider:{command_id}")
 }
 
-/// 返回既有 `pending` challenge，或取图、落 CAS 并在事务内去重后创建一条无 run challenge。
 async fn ensure_read_challenge(
     ctx: &mut Context,
     command_id: &str,
@@ -339,7 +291,6 @@ async fn ensure_read_challenge(
     let outcome = cas.put_bytes(Some(profile_id), &bytes, None)?;
     let asset = captcha_asset_from_blob(outcome.blob)?;
 
-    // 取图可能耗时（含退避重试）；事务查询与 TTL 使用取图完成后的时钟。
     let now = ctx.now();
     let tx = ctx.store.begin_immediate()?;
     let outcome = ensure_runless_platform_challenge_in_tx(
@@ -375,7 +326,6 @@ async fn ensure_read_challenge(
     Ok(EnsuredReadChallenge::Ready(created))
 }
 
-/// 事务内查询/创建无 run 平台 challenge 的共享参数。
 pub(crate) struct ReadChallengeSpec<'a> {
     pub(crate) profile_id: i64,
     pub(crate) command_id: &'a str,
@@ -384,10 +334,6 @@ pub(crate) struct ReadChallengeSpec<'a> {
     pub(crate) now: i64,
 }
 
-/// 在调用方事务里按 profile+scope 二次查询并创建无 run 平台 challenge。
-///
-/// 复用查询只返回 `pending` 行；命中 `solving` 返回 `Unavailable`，由调用方回退原始
-/// `Captcha` 错误，避免把正在作答的 challenge 再交给另一个 `captcha answer`。
 pub(crate) fn ensure_runless_platform_challenge_in_tx(
     tx: &Transaction<'_>,
     store: &Store,
@@ -459,15 +405,10 @@ fn captcha_asset_from_blob(blob: Blob) -> Result<ChallengeAsset, KernelError> {
 }
 
 fn challenge_response(challenge: &Challenge) -> ChallengeResponse {
-    challenge.to_response(NextStep::Command {
-        command: vec![
-            "captcha".to_string(),
-            "answer".to_string(),
-            challenge.id.clone(),
-            "--input".to_string(),
-            "answer.json".to_string(),
-        ],
-    })
+    let command = ["captcha", "answer", &challenge.id, "--input", "answer.json"]
+        .map(str::to_string)
+        .to_vec();
+    challenge.to_response(NextStep::Command { command })
 }
 
 fn temp_error(err: crate::kernel::temp::TempError) -> KernelError {
@@ -485,12 +426,9 @@ fn db_err(err: rusqlite::Error) -> KernelError {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
-    use serde_json::json;
-
     use super::*;
-
+    use serde_json::json;
+    use std::path::PathBuf;
     fn blob_with_mime(mime: &str) -> Blob {
         Blob {
             sha256: "a".repeat(64),
@@ -500,42 +438,33 @@ mod tests {
             path: PathBuf::from("blob.bin"),
         }
     }
-
     #[test]
     fn is_antispider_captcha_requires_captcha_code_and_nonblank_endpoint() {
-        let endpoint = json!({ "endpoint": "endpoint:course.list" });
-        assert!(is_antispider_captcha(
-            &KernelError::new(ErrorCode::Captcha, "校验").with_details(endpoint.clone())
-        ));
-        assert!(is_antispider_captcha(
-            &KernelError::new(ErrorCode::Captcha, "校验")
-                .with_details(json!({ "endpoint": " x " }))
-        ));
-
-        assert!(!is_antispider_captcha(
-            &KernelError::new(ErrorCode::Internal, "非验证码").with_details(endpoint)
-        ));
+        for details in [
+            Some(json!({ "endpoint": "endpoint:course.list" })),
+            Some(json!({ "endpoint": " x " })),
+        ] {
+            let err = KernelError::new(ErrorCode::Captcha, "校验").with_details(details.unwrap());
+            assert!(is_antispider_captcha(&err));
+        }
+        let non_captcha = KernelError::new(ErrorCode::Internal, "非验证码")
+            .with_details(json!({ "endpoint": "endpoint:course.list" }));
+        assert!(!is_antispider_captcha(&non_captcha));
         assert!(!is_antispider_captcha(&KernelError::new(
             ErrorCode::Captcha,
             "无 details"
         )));
-        assert!(!is_antispider_captcha(
-            &KernelError::new(ErrorCode::Captcha, "缺 endpoint").with_details(json!({}))
-        ));
-        assert!(!is_antispider_captcha(
-            &KernelError::new(ErrorCode::Captcha, "空 endpoint")
-                .with_details(json!({ "endpoint": "" }))
-        ));
-        assert!(!is_antispider_captcha(
-            &KernelError::new(ErrorCode::Captcha, "空白 endpoint")
-                .with_details(json!({ "endpoint": "   \t" }))
-        ));
-        assert!(!is_antispider_captcha(
-            &KernelError::new(ErrorCode::Captcha, "非字符串 endpoint")
-                .with_details(json!({ "endpoint": 42 }))
-        ));
+        for details in [
+            json!({}),
+            json!({ "endpoint": "" }),
+            json!({ "endpoint": "   \t" }),
+            json!({ "endpoint": 42 }),
+        ] {
+            assert!(!is_antispider_captcha(
+                &KernelError::new(ErrorCode::Captcha, "非法 endpoint").with_details(details)
+            ));
+        }
     }
-
     #[test]
     fn captcha_asset_rejects_non_png_mime() {
         let error = captcha_asset_from_blob(blob_with_mime("image/jpeg")).unwrap_err();
@@ -547,11 +476,15 @@ mod tests {
         assert!(error
             .message()
             .contains("平台安全校验图片类型异常：image/jpeg"));
-
         let asset = captcha_asset_from_blob(blob_with_mime("image/png")).unwrap();
-        assert_eq!(asset.sha256, "a".repeat(64));
-        assert_eq!(asset.mime, "image/png");
-        assert_eq!(asset.bytes, 8);
-        assert_eq!(asset.role.as_deref(), Some("image"));
+        assert_eq!(
+            (
+                asset.sha256.as_str(),
+                asset.mime.as_str(),
+                asset.bytes,
+                asset.role.as_deref()
+            ),
+            ("a".repeat(64).as_str(), "image/png", 8, Some("image"))
+        );
     }
 }

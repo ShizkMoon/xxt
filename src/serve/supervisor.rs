@@ -1,13 +1,3 @@
-//! `xxt serve` 后台角色（设计 §5.9）：worker supervisor 与 GC。
-//!
-//! - worker supervisor：默认 `limits.workers=4` 并发，复用 `__worker` 的
-//!   [`run_worker_with_owner`](crate::packs::control::worker::run_worker_with_owner) 调度到期
-//!   waiting run 与租约过期的 running run（启动首轮即恢复）。停机时停止领新活，限时等待在途
-//!   worker 到安全点；超时取消任务后用同一 owner 释放租约，下次启动可接管。
-//! - GC：复用 `temp.clean` 清理 TempRoot（7 天 / Agent 24 h 保护集），并按保留窗口裁剪
-//!   `events`（7 天且每 profile 最新 10000 行；仍在 pending/delivering outbox 引用的事件除外）
-//!   与清理过期的 delivered/dead outbox 行。
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +8,7 @@ use tokio::task::JoinHandle;
 
 use crate::kernel::config::Config;
 use crate::kernel::dispatcher::Context;
-use crate::kernel::error::KernelError;
+use crate::kernel::error::{ErrorCode, KernelError};
 use crate::kernel::events::EventNotify;
 use crate::kernel::runs::Runs;
 use crate::kernel::services::RuntimeServices;
@@ -29,11 +19,8 @@ use crate::packs::control::temp_clean::{temp_clean, TempCleanArgs};
 use crate::packs::control::worker::{run_worker_with_owner, WorkerOptions};
 use crate::packs::control::{EVENTS_RETENTION_DAYS, EVENTS_RETENTION_ROWS, EVENTS_RETENTION_SECS};
 
-/// worker supervisor 扫描间隔（毫秒）。
 pub(crate) const WORKER_POLL_MILLIS: u64 = 200;
-/// 停机等待在途 worker 到达安全点的上限（秒）；超时后取消并释放租约。
 pub(crate) const WORKER_SHUTDOWN_WAIT_SECS: u64 = 2;
-/// GC 周期（秒）。
 pub(crate) const GC_INTERVAL_SECS: u64 = 3600;
 
 struct RunningTask {
@@ -55,7 +42,14 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-fn is_worker_candidate(state: RunState, waiting_reason: Option<WaitingReason>) -> bool {
+fn is_worker_candidate(
+    state: RunState,
+    waiting_reason: Option<WaitingReason>,
+    has_open_challenge: bool,
+) -> bool {
+    if has_open_challenge {
+        return false;
+    }
     match state {
         RunState::Running => true,
         RunState::Waiting => !matches!(waiting_reason, None | Some(WaitingReason::Answer)),
@@ -63,26 +57,63 @@ fn is_worker_candidate(state: RunState, waiting_reason: Option<WaitingReason>) -
     }
 }
 
+fn is_challenge_wait_conflict(err: &KernelError) -> bool {
+    let details = err.details();
+    err.code() == ErrorCode::Conflict
+        && details.is_some_and(|details| {
+            details
+                .get("waiting_reason")
+                .and_then(|reason| reason.as_str())
+                == Some("captcha")
+                && details.get("challenge_state").is_some()
+        })
+}
+
+fn push_candidates(
+    store: &Store,
+    runs: Vec<crate::kernel::store::Run>,
+    now: i64,
+    ids: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) -> Result<(), KernelError> {
+    for run in runs {
+        let open_challenge = store
+            .open_challenge_for_run(run.profile_id, &run.id, now)
+            .map_err(KernelError::from)?
+            .is_some();
+        if is_worker_candidate(run.state, run.waiting_reason, open_challenge)
+            && seen.insert(run.id.clone())
+        {
+            ids.push(run.id);
+        }
+    }
+    Ok(())
+}
+
 fn candidate_run_ids(store: &Store, now: i64) -> Result<Vec<String>, KernelError> {
     let mut ids = Vec::new();
     let mut seen = HashSet::new();
-    for run in store
+    let due = store
         .due_waiting_runs(None, now)
-        .map_err(KernelError::from)?
-    {
-        if is_worker_candidate(run.state, run.waiting_reason) && seen.insert(run.id.clone()) {
-            ids.push(run.id);
-        }
-    }
-    for run in store
+        .map_err(KernelError::from)?;
+    push_candidates(store, due, now, &mut ids, &mut seen)?;
+    let stale = store
         .stale_running_runs(None, now)
-        .map_err(KernelError::from)?
-    {
-        if is_worker_candidate(run.state, run.waiting_reason) && seen.insert(run.id.clone()) {
-            ids.push(run.id);
-        }
-    }
+        .map_err(KernelError::from)?;
+    push_candidates(store, stale, now, &mut ids, &mut seen)?;
     Ok(ids)
+}
+
+async fn scan_backoff(
+    shutdown: &mut watch::Receiver<bool>,
+    backoff_ms: &mut u64,
+    code: &str,
+    message: &str,
+) {
+    tracing::warn!(code, "{message}");
+    let delay = Duration::from_millis(*backoff_ms);
+    *backoff_ms = (*backoff_ms * 2).min(5_000);
+    let _ = sleep_or_shutdown_scan(shutdown, delay).await;
 }
 
 async fn reap_finished(tasks: &mut HashMap<String, RunningTask>) {
@@ -114,7 +145,6 @@ async fn release_remaining_leases(
     }
 }
 
-/// serve 进程内 worker supervisor 循环；启动首轮即扫描到期 / 过期租约 run。
 pub(crate) async fn run_worker_supervisor(
     db_path: std::path::PathBuf,
     config: Config,
@@ -126,9 +156,7 @@ pub(crate) async fn run_worker_supervisor(
     let semaphore = Arc::new(Semaphore::new(concurrency));
     let mut tasks: HashMap<String, RunningTask> = HashMap::new();
     let mut scan_backoff_ms = 100u64;
-    // 复用同一条连接扫描，避免每 200 ms 重开库并重跑连接级 PRAGMA。
     let mut store: Option<Store> = None;
-    // 进程内事件通知（命令完成、worker 完成、全局事件写入）立即触发重扫。
     let mut events_rx = events.subscribe();
 
     loop {
@@ -141,13 +169,13 @@ pub(crate) async fn run_worker_supervisor(
                 Ok(opened) => store = Some(opened),
                 Err(err) => {
                     let code = KernelError::from(err).code();
-                    tracing::warn!(
-                        code = code.as_str(),
-                        "serve worker supervisor 打开数据库失败，退避重试"
-                    );
-                    let delay = Duration::from_millis(scan_backoff_ms);
-                    scan_backoff_ms = (scan_backoff_ms * 2).min(5_000);
-                    let _ = sleep_or_shutdown_scan(&mut shutdown, delay).await;
+                    scan_backoff(
+                        &mut shutdown,
+                        &mut scan_backoff_ms,
+                        code.as_str(),
+                        "serve worker supervisor 打开数据库失败，退避重试",
+                    )
+                    .await;
                     continue;
                 }
             }
@@ -158,15 +186,14 @@ pub(crate) async fn run_worker_supervisor(
                 candidates
             }
             Some(Err(err)) => {
-                // 单轮 DB 瞬时错误不退出 supervisor：丢弃连接，有界退避后重开重扫。
                 store = None;
-                tracing::warn!(
-                    code = err.code().as_str(),
-                    "serve worker supervisor 扫描失败，退避重试"
-                );
-                let delay = Duration::from_millis(scan_backoff_ms);
-                scan_backoff_ms = (scan_backoff_ms * 2).min(5_000);
-                let _ = sleep_or_shutdown_scan(&mut shutdown, delay).await;
+                scan_backoff(
+                    &mut shutdown,
+                    &mut scan_backoff_ms,
+                    err.code().as_str(),
+                    "serve worker supervisor 扫描失败，退避重试",
+                )
+                .await;
                 continue;
             }
             None => continue,
@@ -208,14 +235,20 @@ pub(crate) async fn run_worker_supervisor(
                     .await
                 }
                 .await;
-                if let Err(err) = outcome {
+                let mut notify_after = true;
+                if let Err(err) = &outcome {
+                    if is_challenge_wait_conflict(err) {
+                        notify_after = false;
+                    }
                     tracing::debug!(
                         run_id = %spawn_run_id,
                         code = err.code().as_str(),
                         "serve worker 结束于错误"
                     );
                 }
-                events.notify();
+                if notify_after {
+                    events.notify();
+                }
             });
             tasks.insert(run_id, RunningTask { owner, handle });
         }
@@ -225,7 +258,6 @@ pub(crate) async fn run_worker_supervisor(
         wait_scan_or_wake(&mut shutdown, &mut events_rx).await;
     }
 
-    // 停机：等待到安全点；超时取消并用同一 owner 释放租约。
     let deadline = tokio::time::Instant::now() + Duration::from_secs(WORKER_SHUTDOWN_WAIT_SECS);
     loop {
         reap_finished(&mut tasks).await;
@@ -251,29 +283,22 @@ async fn wait_scan_or_wake(
         _ = tokio::time::sleep(delay) => {}
         _ = wait_shutdown(shutdown) => {}
         changed = events_rx.changed() => {
-            if changed.is_ok() {
-                // 10 ms 合并同一批命令/worker 连续写入的通知，避免每次事件都重扫。
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-                    _ = wait_shutdown(shutdown) => {}
-                }
-            } else {
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = wait_shutdown(shutdown) => {}
-                }
-            }
+            let pause = if changed.is_ok() { Duration::from_millis(10) } else { delay };
+            let _ = sleep_or_shutdown_scan(shutdown, pause).await;
         }
     }
 }
 
-/// 错误退避：只等待定时器或停机信号，不被事件通知提前唤醒。
 async fn sleep_or_shutdown_scan(shutdown: &mut watch::Receiver<bool>, delay: Duration) {
     let mut rx = shutdown.clone();
     tokio::select! {
         _ = tokio::time::sleep(delay) => {}
         _ = wait_shutdown(&mut rx) => {}
     }
+}
+
+fn gc_error(action: &str) -> impl FnOnce(rusqlite::Error) -> KernelError + '_ {
+    move |err| KernelError::internal(format!("GC {action}失败：{err}"))
 }
 
 fn gc_once_blocking(
@@ -293,33 +318,27 @@ fn gc_once_blocking(
     )?;
 
     let cutoff = unix_now().saturating_sub(EVENTS_RETENTION_SECS);
-    let mut conn = rusqlite::Connection::open(db_path)
-        .map_err(|err| KernelError::internal(format!("GC 打开数据库失败：{err}")))?;
+    let mut conn = rusqlite::Connection::open(db_path).map_err(gc_error("打开数据库"))?;
     conn.busy_timeout(Duration::from_secs(5))
-        .map_err(|err| KernelError::internal(format!("GC 设置 busy_timeout 失败：{err}")))?;
+        .map_err(gc_error("设置 busy_timeout "))?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|err| KernelError::internal(format!("GC 开启事务失败：{err}")))?;
+        .map_err(gc_error("开启事务"))?;
     tx.execute(
         "DELETE FROM outbox
          WHERE state IN ('delivered', 'dead') AND created_at < ?1",
         params![cutoff],
     )
-    .map_err(|err| KernelError::internal(format!("GC 清理 outbox 失败：{err}")))?;
+    .map_err(gc_error("清理 outbox "))?;
     let profile_ids: Vec<i64> = {
         let mut stmt = tx
             .prepare("SELECT DISTINCT profile_id FROM events")
-            .map_err(|err| KernelError::internal(format!("GC 查询 profile 失败：{err}")))?;
+            .map_err(gc_error("查询 profile "))?;
         let rows = stmt
             .query_map([], |row| row.get(0))
-            .map_err(|err| KernelError::internal(format!("GC 查询 profile 失败：{err}")))?;
-        let mut ids = Vec::new();
-        for row in rows {
-            ids.push(
-                row.map_err(|err| KernelError::internal(format!("GC 读取 profile 失败：{err}")))?,
-            );
-        }
-        ids
+            .map_err(gc_error("查询 profile "))?;
+        rows.collect::<Result<Vec<i64>, _>>()
+            .map_err(gc_error("读取 profile "))?
     };
     for profile_id in profile_ids {
         tx.execute(
@@ -337,17 +356,12 @@ fn gc_once_blocking(
                )",
             params![profile_id, cutoff, EVENTS_RETENTION_ROWS],
         )
-        .map_err(|err| KernelError::internal(format!("GC 清理 events 失败：{err}")))?;
+        .map_err(gc_error("清理 events "))?;
     }
-    tx.commit()
-        .map_err(|err| KernelError::internal(format!("GC 提交失败：{err}")))?;
+    tx.commit().map_err(gc_error("提交"))?;
     Ok(())
 }
 
-/// serve 进程内 GC 循环：按小时周期执行，收到 shutdown 退出。
-///
-/// 首轮等到一个完整周期之后：`temp.clean` 会删除空的 profile 目录，启动瞬间与并发请求
-/// （尤其是新建 staging / asset scope）竞争会删掉刚建的空目录，故不在启动阶段扫描。
 pub(crate) async fn run_gc_loop(
     db_path: std::path::PathBuf,
     temp: TempRoot,
@@ -355,13 +369,13 @@ pub(crate) async fn run_gc_loop(
     services: Arc<RuntimeServices>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), KernelError> {
-    let sleep = tokio::time::sleep(Duration::from_secs(GC_INTERVAL_SECS));
-    tokio::pin!(sleep);
-    tokio::select! {
-        _ = &mut sleep => {}
-        _ = wait_shutdown(&mut shutdown) => return Ok(()),
-    }
     loop {
+        let sleep = tokio::time::sleep(Duration::from_secs(GC_INTERVAL_SECS));
+        tokio::pin!(sleep);
+        tokio::select! {
+            _ = &mut sleep => {}
+            _ = wait_shutdown(&mut shutdown) => return Ok(()),
+        }
         let db = db_path.clone();
         let temp = temp.clone();
         let config = config.clone();
@@ -376,11 +390,31 @@ pub(crate) async fn run_gc_loop(
         if *shutdown.borrow() {
             return Ok(());
         }
-        let sleep = tokio::time::sleep(Duration::from_secs(GC_INTERVAL_SECS));
-        tokio::pin!(sleep);
-        tokio::select! {
-            _ = &mut sleep => {}
-            _ = wait_shutdown(&mut shutdown) => return Ok(()),
-        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn challenge_wait_predicates_fail_closed() {
+        assert!(!is_worker_candidate(
+            RunState::Waiting,
+            Some(WaitingReason::Captcha),
+            true
+        ));
+        assert!(is_worker_candidate(
+            RunState::Waiting,
+            Some(WaitingReason::Captcha),
+            false
+        ));
+        let conflict = KernelError::new(ErrorCode::Conflict, "等待验证码").with_details(
+            serde_json::json!({ "waiting_reason": "captcha", "challenge_state": "pending" }),
+        );
+        assert!(is_challenge_wait_conflict(&conflict));
+        assert!(!is_challenge_wait_conflict(&KernelError::new(
+            ErrorCode::Conflict,
+            "其他冲突"
+        )));
     }
 }

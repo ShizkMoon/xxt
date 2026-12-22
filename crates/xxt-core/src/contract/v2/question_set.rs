@@ -1,9 +1,8 @@
 //! `xxt.question-set/v1`（设计 §5.3、§5.5）：v2 题型归一与题目契约。
 //!
 //! 这里只做纯类型、纯归一与摘要，不读取页面、不下载素材。`question-set` 只带定位信息，
-//! 不含 cookie、隐藏表单、token、objectid、签名 URL、手机号等会话材料；素材字节在
-//! `study files` 物化后才进入 asset-manifest。选项的 `key` 是平台提交值，`label` 只是
-//! 显示字母，答案一律按 `key` 校验。
+//! 不含 cookie、隐藏表单、token、objectid、签名 URL、手机号等会话材料；选项的 `key` 是
+//! 平台提交值，`label` 只是显示字母，答案一律按 `key` 校验。
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -12,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::QuestionSetVersion;
+use super::{wire_enum, QuestionSetVersion};
 
 /// 页面隐藏 `answertype` 键存在但值为空时调用方使用的哨兵值；保留为未知码处理。
 /// 键完全缺失时：有 `reading_answer` 子题结构推断为 19，否则按 ParseDrift 失败关闭。
@@ -26,12 +25,13 @@ pub const RAW_ANSWER_TYPE_MISSING: i64 = -1;
 pub const ENABLED_RAW_ANSWER_TYPES: [i64; 16] =
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 15, 16, 18, 19];
 
-/// 规范正文格式；v1 只认 `plain_text_asset_refs_v1`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-pub enum ContentFormat {
-    #[serde(rename = "plain_text_asset_refs_v1")]
-    PlainTextAssetRefsV1,
-}
+wire_enum!(plain
+    /// 规范正文格式；v1 只认 `plain_text_asset_refs_v1`。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    pub enum ContentFormat {
+        PlainTextAssetRefsV1 => "plain_text_asset_refs_v1",
+    }
+);
 
 /// 一份 quiz / homework 的题目集；只含题目与必要的运行元数据。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -70,22 +70,18 @@ impl Question {
     /// 唯一非空、每个子题只带 0 单选 / 1 多选 / 2 填空 / 3 判断 / 4 文本且无嵌套；
     /// 任一子题不合格都让父题整体 fail closed。既有 19 已禁止嵌套，14/15/16 沿用该边界。
     pub fn is_unsupported(&self) -> bool {
-        if matches!(self.response, QuestionResponse::Unsupported { .. }) {
-            return true;
-        }
-        if let QuestionResponse::FillBlank { blanks } = &self.response {
-            if !valid_blank_slots(blanks) {
-                return true;
+        match &self.response {
+            QuestionResponse::Unsupported { .. } => true,
+            QuestionResponse::FillBlank { blanks } if !valid_blank_slots(blanks) => true,
+            _ if matches!(self.raw_answer_type, 14 | 15 | 16 | 19) => {
+                !matches!(self.response, QuestionResponse::Composite {})
+                    || !composite_children_supported(&self.children)
+            }
+            _ => {
+                !is_enabled_raw_answer_type(self.raw_answer_type)
+                    || !response_matches_raw_answer_type(self.raw_answer_type, &self.response)
             }
         }
-        if matches!(self.raw_answer_type, 14 | 15 | 16 | 19) {
-            return !matches!(self.response, QuestionResponse::Composite {})
-                || !composite_children_supported(&self.children);
-        }
-        if !is_enabled_raw_answer_type(self.raw_answer_type) {
-            return true;
-        }
-        !response_matches_raw_answer_type(self.raw_answer_type, &self.response)
     }
 }
 
@@ -207,42 +203,32 @@ impl QuestionResponse {
     }
 }
 
-/// 文本作答模式：4/5/7/8/18 为 `short`，6 论述为 `long`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum TextMode {
-    Short,
-    Long,
-}
+wire_enum!(plain
+    /// 文本作答模式：4/5/7/8/18 为 `short`，6 论述为 `long`。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    pub enum TextMode {
+        Short => "short", Long => "long",
+    }
+);
 
-/// 未启用题型的候选形态，只作提示，不代表 v1 支持。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum UnsupportedCandidate {
-    TextLong,
-    FillBlank,
-    NativeJson,
-    Sorting,
-    Composite,
-    Program,
-    MultiChoice,
-    Attachment,
-    Writing,
-}
+wire_enum!(plain
+    /// 未启用题型的候选形态，只作提示，不代表 v1 支持。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    pub enum UnsupportedCandidate {
+        TextLong => "text_long", FillBlank => "fill_blank", NativeJson => "native_json", Sorting => "sorting",
+        Composite => "composite", Program => "program", MultiChoice => "multi_choice", Attachment => "attachment",
+        Writing => "writing",
+    }
+);
 
-/// 素材角色，与 asset-manifest 的 role 枚举一致。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum AssetRole {
-    StemImage,
-    OptionImage,
-    Audio,
-    Video,
-    Attachment,
-    Instructions,
-    Captcha,
-    Other,
-}
+wire_enum!(plain
+    /// 素材角色，与 asset-manifest 的 role 枚举一致。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    pub enum AssetRole {
+        StemImage => "stem_image", OptionImage => "option_image", Audio => "audio", Video => "video",
+        Attachment => "attachment", Instructions => "instructions", Captcha => "captcha", Other => "other",
+    }
+);
 
 /// 题目集阶段的素材定位；只给编号、角色与所属题目 / 选项。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -284,19 +270,20 @@ pub const fn is_enabled_raw_answer_type(raw_answer_type: i64) -> bool {
 /// 响应形态是否与 raw 原码配对：4/5/7/8/18 必须 `text(short)`，6 必须 `text(long)`，
 /// 其余启用码按 [`response_kind_for_raw_answer_type`] 比对。
 pub fn response_matches_raw_answer_type(raw_answer_type: i64, response: &QuestionResponse) -> bool {
-    match raw_answer_type {
-        4 | 5 | 7 | 8 | 18 => matches!(
-            response,
+    match (raw_answer_type, response) {
+        (
+            4 | 5 | 7 | 8 | 18,
             QuestionResponse::Text {
-                mode: TextMode::Short
-            }
-        ),
-        6 => matches!(
-            response,
+                mode: TextMode::Short,
+            },
+        ) => true,
+        (
+            6,
             QuestionResponse::Text {
-                mode: TextMode::Long
-            }
-        ),
+                mode: TextMode::Long,
+            },
+        ) => true,
+        (4 | 5 | 6 | 7 | 8 | 18, _) => false,
         _ => response_kind_for_raw_answer_type(raw_answer_type) == Some(response.kind()),
     }
 }
@@ -452,11 +439,8 @@ fn write_canonical(value: &Value, out: &mut String) -> Result<(), serde_json::Er
 /// 题目集的稳定摘要：规范 JSON 的 sha256 小写十六进制。
 pub fn question_set_digest(question_set: &QuestionSet) -> String {
     let canonical = canonical_json(question_set).expect("QuestionSet must serialize to JSON");
-    let digest = Sha256::digest(canonical.as_bytes());
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    Sha256::digest(canonical.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }

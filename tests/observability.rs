@@ -9,8 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use tokio::task::JoinHandle;
 
 use xxt::kernel::config::{Config, NotifyConfig, WebhookConfig};
+use xxt::kernel::error::KernelError;
 use xxt::kernel::events::{append, EventPayload};
 use xxt::kernel::gate::{Gate, GateClass};
 use xxt::kernel::logging::{parse_level, sanitize_text, JsonSubscriber};
@@ -24,7 +26,7 @@ use xxt::kernel::FixedClock;
 use xxt::packs::control::{wait_events_with, EventsWaitArgs};
 use xxt_core::contract::v2::events::{EventRecord, RunEventData, RunWaitingData};
 use xxt_core::contract::v2::manifest::PauseKind;
-use xxt_core::contract::v2::RunKind;
+use xxt_core::contract::v2::{EventsPage, RunKind};
 
 static NEXT_CASE: AtomicU32 = AtomicU32::new(0);
 const NOW: i64 = 1_760_000_000;
@@ -54,8 +56,7 @@ impl TempEnv {
     }
 
     fn create_profile(&self, phone: &str) -> i64 {
-        let mut store = self.store();
-        store
+        self.store()
             .create_profile(
                 NewProfile {
                     phone: phone.to_string(),
@@ -86,13 +87,18 @@ impl Drop for TempEnv {
     }
 }
 
-fn append_event(env: &TempEnv, profile_id: i64, run_id: Option<&str>, now: i64) -> i64 {
-    let mut store = env.store();
+fn append_payload(
+    env: &TempEnv,
+    profile_id: i64,
+    run_id: Option<&str>,
+    payload: &EventPayload,
+    now: i64,
+) -> i64 {
     append(
-        &mut store,
+        &mut env.store(),
         profile_id,
         run_id,
-        &EventPayload::RunDone(RunEventData { next: None }),
+        payload,
         &NotifyConfig::default(),
         now,
     )
@@ -100,48 +106,66 @@ fn append_event(env: &TempEnv, profile_id: i64, run_id: Option<&str>, now: i64) 
     .seq
 }
 
+fn append_event(env: &TempEnv, profile_id: i64, run_id: Option<&str>, now: i64) -> i64 {
+    append_payload(
+        env,
+        profile_id,
+        run_id,
+        &EventPayload::RunDone(RunEventData { next: None }),
+        now,
+    )
+}
+
+fn wait_args(after: i64, run: Option<&str>, timeout: u32) -> EventsWaitArgs {
+    EventsWaitArgs {
+        after: Some(after),
+        run: run.map(str::to_string),
+        timeout: Some(timeout),
+    }
+}
+
+fn spawn_wait(
+    env: &TempEnv,
+    profile: i64,
+    after: i64,
+    run: Option<&str>,
+    timeout: u32,
+) -> JoinHandle<Result<EventsPage, KernelError>> {
+    let mut ctx = env.context();
+    let args = wait_args(after, run, timeout);
+    tokio::spawn(async move {
+        let waiter = TokioWaiter;
+        wait_events_with(&mut ctx, profile, args, &waiter).await
+    })
+}
+
+async fn join_page(join: JoinHandle<Result<EventsPage, KernelError>>, what: &str) -> EventsPage {
+    tokio::time::timeout(Duration::from_secs(2), join)
+        .await
+        .expect(what)
+        .unwrap()
+        .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn events_wait_wakes_within_200ms_after_append() {
     let env = TempEnv::new("wake");
     let profile = env.create_profile("13800000001");
     let cursor = append_event(&env, profile, Some("run_base"), NOW);
-
-    let mut ctx = env.context();
-    let args = EventsWaitArgs {
-        after: Some(cursor),
-        run: None,
-        timeout: Some(5),
-    };
-    let waiter = TokioWaiter;
-    let join =
-        tokio::spawn(async move { wait_events_with(&mut ctx, profile, args, &waiter).await });
+    let join = spawn_wait(&env, profile, cursor, None, 5);
     tokio::time::sleep(Duration::from_millis(40)).await;
 
     let started = Instant::now();
-    let mut store = env.store();
-    let appended = append(
-        &mut store,
-        profile,
-        Some("run_wake"),
-        &EventPayload::RunDone(RunEventData { next: None }),
-        &NotifyConfig::default(),
-        NOW + 1,
-    )
-    .unwrap();
-    let page = tokio::time::timeout(Duration::from_secs(2), join)
-        .await
-        .expect("等待者按时被唤醒")
-        .unwrap()
-        .unwrap();
-    let elapsed = started.elapsed();
+    let appended = append_event(&env, profile, Some("run_wake"), NOW + 1);
+    let page = join_page(join, "等待者按时被唤醒").await;
     assert!(
-        elapsed < Duration::from_millis(300),
+        started.elapsed() < Duration::from_millis(300),
         "追加到 events.wait 返回耗时 {:?}，应 <=300ms",
-        elapsed
+        started.elapsed()
     );
     assert_eq!(page.events.len(), 1);
-    assert_eq!(page.events[0].seq, appended.seq);
-    assert_eq!(page.next_cursor, appended.seq);
+    assert_eq!(page.events[0].seq, appended);
+    assert_eq!(page.next_cursor, appended);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -149,21 +173,12 @@ async fn events_wait_timeout_returns_empty_page_without_event() {
     let env = TempEnv::new("timeout");
     let profile = env.create_profile("13800000002");
     let cursor = append_event(&env, profile, None, NOW);
+    let started = Instant::now();
     let mut ctx = env.context();
     let waiter = TokioWaiter;
-    let started = Instant::now();
-    let page = wait_events_with(
-        &mut ctx,
-        profile,
-        EventsWaitArgs {
-            after: Some(cursor),
-            run: None,
-            timeout: Some(1),
-        },
-        &waiter,
-    )
-    .await
-    .unwrap();
+    let page = wait_events_with(&mut ctx, profile, wait_args(cursor, None, 1), &waiter)
+        .await
+        .unwrap();
     let elapsed = started.elapsed();
     assert!(
         elapsed >= Duration::from_millis(900),
@@ -185,44 +200,16 @@ async fn events_wait_concurrent_waiters_wake_and_respect_run_filter() {
     let profile = env.create_profile("13800000003");
     let base = append_event(&env, profile, None, NOW);
 
-    let mut joins = Vec::new();
-    for _ in 0..4 {
-        let mut ctx = env.context();
-        let waiter = TokioWaiter;
-        joins.push(tokio::spawn(async move {
-            wait_events_with(
-                &mut ctx,
-                profile,
-                EventsWaitArgs {
-                    after: Some(base),
-                    run: None,
-                    timeout: Some(5),
-                },
-                &waiter,
-            )
-            .await
-        }));
-    }
+    let joins: Vec<_> = (0..4)
+        .map(|_| spawn_wait(&env, profile, base, None, 5))
+        .collect();
     tokio::time::sleep(Duration::from_millis(40)).await;
     let started = Instant::now();
-    let mut store = env.store();
-    let appended = append(
-        &mut store,
-        profile,
-        None,
-        &EventPayload::RunDone(RunEventData { next: None }),
-        &NotifyConfig::default(),
-        NOW + 1,
-    )
-    .unwrap();
+    let appended = append_event(&env, profile, None, NOW + 1);
     for join in joins {
-        let page = tokio::time::timeout(Duration::from_secs(2), join)
-            .await
-            .expect("并发等待者被唤醒")
-            .unwrap()
-            .unwrap();
+        let page = join_page(join, "并发等待者被唤醒").await;
         assert_eq!(page.events.len(), 1);
-        assert_eq!(page.events[0].seq, appended.seq);
+        assert_eq!(page.events[0].seq, appended);
     }
     assert!(
         started.elapsed() < Duration::from_millis(300),
@@ -232,60 +219,31 @@ async fn events_wait_concurrent_waiters_wake_and_respect_run_filter() {
 
     // run 过滤：先来不匹配的 run（唤醒后继续等），再来匹配 run。
     let base2 = env.store().latest_event_seq(profile).unwrap();
-    let mut ctx = env.context();
-    let waiter = TokioWaiter;
-    let join = tokio::spawn(async move {
-        wait_events_with(
-            &mut ctx,
-            profile,
-            EventsWaitArgs {
-                after: Some(base2),
-                run: Some("run_target".to_string()),
-                timeout: Some(5),
-            },
-            &waiter,
-        )
-        .await
-    });
+    let join = spawn_wait(&env, profile, base2, Some("run_target"), 5);
     tokio::time::sleep(Duration::from_millis(40)).await;
-    let mut store = env.store();
-    append(
-        &mut store,
+    append_payload(
+        &env,
         profile,
         Some("run_other"),
         &EventPayload::RunWaiting(RunWaitingData {
             reason: PauseKind::Answer,
             cause: None,
         }),
-        &NotifyConfig::default(),
         NOW + 2,
-    )
-    .unwrap();
+    );
     tokio::time::sleep(Duration::from_millis(40)).await;
     let started = Instant::now();
-    let target = append(
-        &mut store,
-        profile,
-        Some("run_target"),
-        &EventPayload::RunDone(RunEventData { next: None }),
-        &NotifyConfig::default(),
-        NOW + 3,
-    )
-    .unwrap();
-    let page = tokio::time::timeout(Duration::from_secs(2), join)
-        .await
-        .expect("run 过滤等待者被唤醒")
-        .unwrap()
-        .unwrap();
+    let target = append_event(&env, profile, Some("run_target"), NOW + 3);
+    let page = join_page(join, "run 过滤等待者被唤醒").await;
     assert!(
         started.elapsed() < Duration::from_millis(300),
         "run 过滤唤醒应 <=300ms"
     );
     assert_eq!(page.events.len(), 1);
-    assert_eq!(page.events[0].seq, target.seq);
+    assert_eq!(page.events[0].seq, target);
     assert_eq!(page.events[0].run_id.as_deref(), Some("run_target"));
     let record: EventRecord = serde_json::from_value(json!(page.events[0])).unwrap();
-    assert_eq!(record.seq, target.seq);
+    assert_eq!(record.seq, target);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -294,16 +252,7 @@ async fn events_wait_isolates_profiles_and_wakes_by_notification() {
     let first_profile = env.create_profile("13800000006");
     let second_profile = env.create_profile("13800000007");
     let cursor = append_event(&env, first_profile, Some("run_base"), NOW);
-
-    let mut ctx = env.context();
-    let args = EventsWaitArgs {
-        after: Some(cursor),
-        run: None,
-        timeout: Some(5),
-    };
-    let waiter = TokioWaiter;
-    let join =
-        tokio::spawn(async move { wait_events_with(&mut ctx, first_profile, args, &waiter).await });
+    let join = spawn_wait(&env, first_profile, cursor, None, 5);
     tokio::time::sleep(Duration::from_millis(40)).await;
 
     let other = append_event(&env, second_profile, Some("run_other"), NOW + 1);
@@ -316,11 +265,7 @@ async fn events_wait_isolates_profiles_and_wakes_by_notification() {
 
     let started = Instant::now();
     let target = append_event(&env, first_profile, Some("run_target"), NOW + 2);
-    let page = tokio::time::timeout(Duration::from_secs(2), join)
-        .await
-        .expect("目标 profile 事件应唤醒等待")
-        .unwrap()
-        .unwrap();
+    let page = join_page(join, "目标 profile 事件应唤醒等待").await;
     let elapsed = started.elapsed();
     assert!(
         elapsed < Duration::from_millis(100),

@@ -1,12 +1,9 @@
-//! 当前 profile 的签到位置：坐标与地址只用于定位签到，不属于事件或 outbox。
-
 use std::fmt;
 
 use rusqlite::{params, OptionalExtension, Row};
 
 use super::{map_write_error, Store, StoreError};
 
-/// 一个 profile 保存的签到位置。`Debug` 故意隐去坐标与地址，避免进入日志或错误。
 #[derive(Clone, PartialEq)]
 pub struct CheckinLocation {
     pub profile_id: i64,
@@ -41,7 +38,6 @@ fn location_row(row: &Row<'_>) -> rusqlite::Result<CheckinLocation> {
 }
 
 impl Store {
-    /// 读取 profile 保存的位置；未保存返回 `None`。
     pub fn checkin_location(&self, profile_id: i64) -> Result<Option<CheckinLocation>, StoreError> {
         Ok(self
             .conn()
@@ -53,7 +49,6 @@ impl Store {
             .optional()?)
     }
 
-    /// 写入或覆盖当前 profile 的签到位置。profile 不存在时由外键与 `Conflict` 拒绝。
     pub fn upsert_checkin_location(
         &mut self,
         profile_id: i64,

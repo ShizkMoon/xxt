@@ -1,17 +1,5 @@
 //! 本地解题循环：发现可领任务 → claim → 工作区 → 驱动 → 校验 → 提交/释放 → 清理。
 
-use std::collections::{HashMap, HashSet};
-use std::future::Future;
-use std::pin::Pin;
-use std::time::Duration;
-
-use serde::{Deserialize, Serialize};
-use xxt_core::contract::v2::{
-    AgentClaim, AssetStatus, Claim, JobStatus, PauseKind, RunState, StudyPending,
-};
-
-use crate::kernel::temp::new_attempt_id;
-
 use super::driver::{
     driver_fingerprint, run_driver, validate_driver, DriverFingerprint, LEASE_MARGIN_SECS,
     PROMPT_MD,
@@ -27,24 +15,25 @@ use super::workspace::{
     write_asset, write_prompt, write_question_set, write_task, write_transcript, AgentTask,
     AGENT_TASK_VERSION,
 };
-
-/// `xxt.agent-pass/v1`。
+use crate::kernel::temp::new_attempt_id;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+use xxt_core::contract::v2::{
+    AgentClaim, AssetStatus, Claim, JobStatus, PauseKind, RunState, StudyPending,
+};
 pub const AGENT_PASS_VERSION: &str = "xxt.agent-pass/v1";
-
-/// 认领租约相对配置值的允许偏差（服务端时钟/取整误差）。
 const MAX_LEASE_SKEW_SECS: i64 = 5;
-/// release 的可重试次数与退避基数（仅对 transient 错误）。
 const RELEASE_MAX_RETRIES: u32 = 2;
 const RELEASE_RETRY_DELAY: Duration = Duration::from_millis(40);
-/// 常驻循环失败后的初始退避与上限下限，避免失败 claim 或瞬时错误形成热循环。
 const FAILURE_BACKOFF_MIN: Duration = Duration::from_millis(200);
 const FAILURE_BACKOFF_MAX_FLOOR: Duration = Duration::from_secs(2);
-
 struct FailureBackoff {
     next: Duration,
     cap: Duration,
 }
-
 impl FailureBackoff {
     fn new(poll_interval: Duration) -> Self {
         Self {
@@ -52,27 +41,21 @@ impl FailureBackoff {
             cap: poll_interval.max(FAILURE_BACKOFF_MAX_FLOOR),
         }
     }
-
     fn reset(&mut self) {
         self.next = FAILURE_BACKOFF_MIN;
     }
-
     fn next_delay(&mut self) -> Duration {
         let delay = self.next;
         self.next = (self.next * 2).min(self.cap);
         delay
     }
 }
-
-/// 一次认领处理的结果类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentOutcome {
     Submitted,
     Failed,
 }
-
-/// stdout 上的一条 NDJSON 事件：只有 profile_id、run_id、outcome、error_code，无答案与令牌。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentPass {
@@ -82,7 +65,6 @@ pub struct AgentPass {
     pub outcome: AgentOutcome,
     pub error_code: Option<String>,
 }
-
 impl AgentPass {
     pub fn submitted(profile_id: i64, run_id: impl Into<String>) -> Self {
         Self {
@@ -93,7 +75,6 @@ impl AgentPass {
             error_code: None,
         }
     }
-
     pub fn failed(
         profile_id: i64,
         run_id: impl Into<String>,
@@ -107,32 +88,22 @@ impl AgentPass {
             error_code: Some(error_code.into()),
         }
     }
-
-    /// 单行 NDJSON（含换行符）。
     pub fn to_ndjson_line(&self) -> String {
         let mut line = serde_json::to_string(self).expect("AgentPass must serialize");
         line.push('\n');
         line
     }
-
-    /// 写入调用方提供的流（CLI 写 stdout；serve 可写日志或丢弃）。
     pub fn write_ndjson(&self, writer: &mut impl std::io::Write) -> std::io::Result<()> {
         writer.write_all(self.to_ndjson_line().as_bytes())?;
         writer.flush()
     }
 }
-
-/// 本地解题执行器；绑定一组选项与一个 [`AgentPort`]。
 pub struct AgentRunner<P> {
     options: AgentOptions,
     port: P,
-    /// 驱动探测结果缓存：记录探测时的可执行文件指纹，替换或运行失败后重新探测。
-    ///
-    /// 探测失败不置位，下次调用仍会重试。
     driver_validated: bool,
     driver_fingerprint: Option<DriverFingerprint>,
 }
-
 impl<P: AgentPort> AgentRunner<P> {
     pub fn new(options: AgentOptions, port: P) -> Self {
         Self {
@@ -142,25 +113,18 @@ impl<P: AgentPort> AgentRunner<P> {
             driver_fingerprint: None,
         }
     }
-
     pub fn options(&self) -> &AgentOptions {
         &self.options
     }
-
     pub fn port(&self) -> &P {
         &self.port
     }
-
     pub fn port_mut(&mut self) -> &mut P {
         &mut self.port
     }
-
     pub fn into_port(self) -> P {
         self.port
     }
-
-    /// 跑一轮：启动校验 driver → `study.pending` → 确认有 claimable 后 `study.claim` →
-    /// 处理至多一个任务。无可领返回 `Ok(None)`，不产生事件。
     pub async fn run_once(&mut self) -> Result<Option<AgentPass>, AgentError> {
         self.options.validate()?;
         let mut cancel = Box::pin(std::future::pending::<()>());
@@ -168,9 +132,6 @@ impl<P: AgentPort> AgentRunner<P> {
         let outcome = self.run_round(&mut cancel).await?;
         Ok(outcome.map(|outcome| outcome.pass))
     }
-
-    /// 常驻循环（`--once = false`）：每个 `AgentPass` 通过 `on_pass` 交给调用方输出；
-    /// `cancel` 完成时停止认领，若正在跑驱动则杀掉子进程树并释放认领。
     pub async fn run<C, F>(&mut self, cancel: C, mut on_pass: F) -> Result<(), AgentError>
     where
         C: Future<Output = ()> + Send,
@@ -186,7 +147,6 @@ impl<P: AgentPort> AgentRunner<P> {
         let mut backoff = FailureBackoff::new(self.options.poll_interval);
         let mut last_transient: Option<String> = None;
         loop {
-            // 驱动被替换或上次运行失败后重新探测；指纹未变时只做一次元数据比较。
             if !self.driver_validated
                 || driver_fingerprint(&self.options) != self.driver_fingerprint
             {
@@ -218,7 +178,6 @@ impl<P: AgentPort> AgentRunner<P> {
                         // 失败 claim（release 后可再次 claimable）必须退避，不能热循环。
                         Some(backoff.next_delay())
                     } else {
-                        // 成功处理完一单立即重查队列，不额外等待 poll_interval。
                         backoff.reset();
                         last_transient = None;
                         None
@@ -246,7 +205,6 @@ impl<P: AgentPort> AgentRunner<P> {
             let Some(sleep_for) = sleep_for else {
                 continue;
             };
-
             tokio::select! {
                 biased;
                 _ = cancel.as_mut() => return Ok(()),
@@ -254,8 +212,6 @@ impl<P: AgentPort> AgentRunner<P> {
             }
         }
     }
-
-    /// 首次调用时探测 driver；成功后缓存，后续 `run_once` / `run` 不再起子进程。
     async fn ensure_driver_validated<C: Future<Output = ()> + Send>(
         &mut self,
         cancel: &mut Pin<Box<C>>,
@@ -269,7 +225,6 @@ impl<P: AgentPort> AgentRunner<P> {
         self.driver_fingerprint = fingerprint;
         Ok(())
     }
-
     async fn run_round<C: Future<Output = ()> + Send>(
         &mut self,
         cancel: &mut Pin<Box<C>>,
@@ -284,7 +239,6 @@ impl<P: AgentPort> AgentRunner<P> {
         if !has_claimable {
             return Ok(None);
         }
-
         let claimed: AgentClaim = cancellable(self.port.claim(None, self.options.lease_s), cancel)
             .await
             .map_err(|err| err.redact_secrets(&[&self.options.profile]))?;
@@ -295,20 +249,14 @@ impl<P: AgentPort> AgentRunner<P> {
         Ok(Some(outcome))
     }
 }
-
 struct ClaimOutcome {
     pass: AgentPass,
     cancelled: bool,
 }
-
-/// 校验服务端返回的租约，返回可用的执行秒数（已扣 30 s 余量）与 `task.json` 的绝对截止时间。
-///
-/// 有效租约受 `options.lease_s` 与允许偏差约束；任何异常值都拒绝，不做无界 `Instant + Duration`。
 struct LeaseInfo {
     exec_secs: u64,
     task_deadline_unix: i64,
 }
-
 fn lease_info(claim: &Claim, configured_lease_s: u32) -> Option<LeaseInfo> {
     if claim.lease == 0 || claim.lease > configured_lease_s {
         return None;
@@ -329,7 +277,6 @@ fn lease_info(claim: &Claim, configured_lease_s: u32) -> Option<LeaseInfo> {
         return None;
     }
     let exec_secs = u64::try_from(remaining).ok()?;
-    // 截止时间也按有效租约截断，避免服务端超大 lease_until 写进 task.json。
     let task_deadline_unix = claim
         .server_time
         .checked_add(effective)?
@@ -339,7 +286,6 @@ fn lease_info(claim: &Claim, configured_lease_s: u32) -> Option<LeaseInfo> {
         task_deadline_unix,
     })
 }
-
 async fn cancellable<F, T, C>(future: F, cancel: &mut Pin<Box<C>>) -> Result<T, AgentError>
 where
     F: Future<Output = Result<T, AgentError>>,
@@ -351,9 +297,13 @@ where
         result = future => result,
     }
 }
-
 /// 尽力释放认领：不静默吞失败，记录脱敏 error_code；仅 transient 错误做有界重试。
-/// 返回值不参与提交结果判定，release 失败不会被误报为成功提交。
+fn failed_outcome(options: &AgentOptions, run_id: String, code: impl Into<String>) -> ClaimOutcome {
+    ClaimOutcome {
+        pass: AgentPass::failed(options.profile_id, run_id, code),
+        cancelled: false,
+    }
+}
 async fn release_best_effort<A: AgentPort>(
     options: &AgentOptions,
     port: &mut A,
@@ -388,7 +338,6 @@ async fn release_best_effort<A: AgentPort>(
         }
     }
 }
-
 async fn process_claim<A: AgentPort, C: Future<Output = ()> + Send>(
     options: &AgentOptions,
     port: &mut A,
@@ -397,38 +346,25 @@ async fn process_claim<A: AgentPort, C: Future<Output = ()> + Send>(
 ) -> ClaimOutcome {
     let run_id = claim.run.clone();
     let secret = claim.claim_token.clone();
-
     let Some(lease) = lease_info(&claim, options.lease_s) else {
         release_best_effort(options, port, &run_id, &secret, "lease-invalid").await;
-        return ClaimOutcome {
-            pass: AgentPass::failed(options.profile_id, run_id, "ClaimExpired"),
-            cancelled: false,
-        };
+        return failed_outcome(options, run_id, "ClaimExpired");
     };
-
     let Some(deadline) =
         tokio::time::Instant::now().checked_add(Duration::from_secs(lease.exec_secs))
     else {
         release_best_effort(options, port, &run_id, &secret, "deadline-overflow").await;
-        return ClaimOutcome {
-            pass: AgentPass::failed(options.profile_id, run_id, "ClaimExpired"),
-            cancelled: false,
-        };
+        return failed_outcome(options, run_id, "ClaimExpired");
     };
-
     let attempt_id = new_attempt_id();
     let (workspace_path, mut guard) =
         match create_workspace(options.profile_id, &run_id, &attempt_id) {
             Ok(created) => created,
             Err(err) => {
                 release_best_effort(options, port, &run_id, &secret, "workspace").await;
-                return ClaimOutcome {
-                    pass: AgentPass::failed(options.profile_id, run_id, err.error_code()),
-                    cancelled: false,
-                };
+                return failed_outcome(options, run_id, err.error_code());
             }
         };
-
     let inner = attempt_claim(
         options,
         port,
@@ -439,7 +375,6 @@ async fn process_claim<A: AgentPort, C: Future<Output = ()> + Send>(
         cancel,
     )
     .await;
-
     let (pass, cancelled, needs_release) = match inner {
         Ok(SubmitStatus::Done) => (
             AgentPass::submitted(options.profile_id, run_id.clone()),
@@ -461,8 +396,6 @@ async fn process_claim<A: AgentPort, C: Future<Output = ()> + Send>(
             )
         }
     };
-
-    // 先显式重试清理工作区，确认没有残留子进程/文件句柄后再释放认领与返回。
     if let Err(err) = guard.cleanup().await {
         let code = err.error_code();
         tracing::error!(
@@ -474,21 +407,16 @@ async fn process_claim<A: AgentPort, C: Future<Output = ()> + Send>(
         eprintln!("xxt agent: run {run_id} 工作区清理失败（{code}）");
     }
     drop(guard);
-
     if needs_release {
-        // `study.answer` 已消费认领时 release 通常会 ClaimExpired；仅诊断，不改变失败结论。
         release_best_effort(options, port, &run_id, &secret, "after-cleanup").await;
     }
     ClaimOutcome { pass, cancelled }
 }
-
 enum SubmitStatus {
     Done,
     NotAccepted(&'static str),
 }
-
 /// 提交后 job-status 必须明确为 `done` 才算成功；failed/dead/cancelled 与各 waiting 原因
-/// 都映射为稳定的非成功错误码，不输出服务端 result/答案/题干。
 fn status_to_submit(status: &JobStatus) -> SubmitStatus {
     match status.state {
         RunState::Done => SubmitStatus::Done,
@@ -506,7 +434,6 @@ fn status_to_submit(status: &JobStatus) -> SubmitStatus {
         }),
     }
 }
-
 #[allow(clippy::too_many_arguments)]
 async fn attempt_claim<A: AgentPort, C: Future<Output = ()> + Send>(
     options: &AgentOptions,
@@ -519,16 +446,13 @@ async fn attempt_claim<A: AgentPort, C: Future<Output = ()> + Send>(
 ) -> Result<SubmitStatus, AgentError> {
     write_question_set(workspace, &claim.question_set)?;
     write_answer_schema(workspace, &claim.answer_schema)?;
-
     let manifest = cancellable(port.files(claim.run.clone()), cancel)
         .await
         .map_err(|err| err.redact_secrets(&[&claim.claim_token]))?;
-
     let audio_indices: HashSet<usize> = select_audio_indices(&claim.question_set, &manifest)
         .into_iter()
         .collect();
     let mut task_assets = Vec::with_capacity(manifest.assets.len());
-    // 本 attempt 内按唯一 sha256 提交一次转写；重复 sha 复用同一结果与 transcripts/<sha>.txt。
     let mut transcript_jobs: Vec<TranscribeJob> = Vec::new();
     let mut transcript_shas: Vec<String> = Vec::new();
     let mut pending_transcripts: Vec<(usize, String)> = Vec::new();
@@ -543,10 +467,7 @@ async fn attempt_claim<A: AgentPort, C: Future<Output = ()> + Send>(
             let task_asset = write_asset(workspace, asset, &bytes, ordinal)?;
             if audio_indices.contains(&index) {
                 if options.transcribe.provider == crate::kernel::config::TranscribeProvider::None {
-                    return Err(AgentError::TranscriptionUnavailable(
-                        "当前题包含听力音频，但未配置音频转写（[agent.transcribe] provider = \"none\"）"
-                            .to_string(),
-                    ));
+                    fail! { AgentError::transcribe_unavailable("当前题包含听力音频，但未配置音频转写（[agent.transcribe] provider = \"none\"）" .to_string(),) };
                 }
                 let sha256 = task_asset.sha256.clone();
                 pending_transcripts.push((ordinal, sha256.clone()));
@@ -580,7 +501,6 @@ async fn attempt_claim<A: AgentPort, C: Future<Output = ()> + Send>(
             }
         }
     }
-
     let task = AgentTask {
         schema_version: AGENT_TASK_VERSION.to_string(),
         run: claim.run.clone(),
@@ -589,11 +509,9 @@ async fn attempt_claim<A: AgentPort, C: Future<Output = ()> + Send>(
         assets: task_assets,
     };
     write_task(workspace, &task)?;
-
     let prompt = prompt_with_transcripts(PROMPT_MD, &task.assets);
     write_prompt(workspace, &prompt)?;
     run_driver(options, workspace, &prompt, deadline, cancel).await?;
-
     let answers = validate_answers_output(workspace, &claim.question_set, &claim.answer_schema)?;
     let status = cancellable(
         port.answer(claim.run.clone(), claim.claim_token.clone(), answers),
@@ -607,7 +525,6 @@ async fn attempt_claim<A: AgentPort, C: Future<Output = ()> + Send>(
 #[cfg(test)]
 mod backoff_tests {
     use super::*;
-
     #[test]
     fn failure_backoff_is_exponential_and_bounded() {
         let mut backoff = FailureBackoff::new(Duration::from_secs(1));
@@ -620,7 +537,6 @@ mod backoff_tests {
         backoff.reset();
         assert_eq!(backoff.next_delay(), Duration::from_millis(200));
     }
-
     #[test]
     fn failure_backoff_cap_not_below_poll_interval() {
         let mut backoff = FailureBackoff::new(Duration::from_secs(5));

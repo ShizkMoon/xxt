@@ -1,15 +1,5 @@
-//! 平台出网包装：每一次 `proto::Transport` 调用都必须先从 `Gate` 取到 `Permit`。
-//!
-//! `GateTransport` 是唯一能构造 `proto::Request` 出网的路径：它按端点 id 归一化 scope、
-//! 从 `proto::class` 取六类节奏，调用 `Gate::reserve` 拿到不可 Clone 的 `Permit`，再与请求
-//! 一起交给 [`AuthorizedTransport`]。因此 packs 只持有 [`crate::chaoxing::Platform`]，拿不到
-//! 裸 HTTP 客户端；单测注入 [`ReplayTransport`]，不访问真实网络。
-//!
-//! Gate 的 `Wait` 是短间隔节奏：包装层在有限时间（<= 5 s）内等待并重试一次；`Backoff`
-//! （风控退避）与超过上限的等待直接映射成 `ProtoError::Risk`，由上层返回 429 / 429 错误或
-//! 让 run 进入等待，绝不在这里空转。
-
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,12 +9,17 @@ use crate::proto::class::{canonical_endpoint_id, class_of, RateClass};
 use crate::proto::error::ProtoError;
 use crate::proto::transport::{
     BinaryRequest, BinaryResponse, HttpTransport, Method, Request, Response, Transport,
+    UploadRequest,
 };
 
-/// 单次请求内允许等待 Gate `Wait` 的上限；超过即立刻返回风控 / 限流错误。
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub const MAX_INLINE_GATE_WAIT_MS: i64 = 5_000;
 
-/// 可被 Gate 授权的底层传输缝。实现方只能收到带 `Permit` 的请求，无法被 packs 直接调用。
 pub trait AuthorizedTransport: Send + Sync {
     fn send<'a>(
         &'a self,
@@ -36,17 +31,28 @@ pub trait AuthorizedTransport: Send + Sync {
         request: AuthorizedRequest<BinaryRequest>,
     ) -> BoxFuture<'a, Result<BinaryResponse, ProtoError>> {
         Box::pin(async move {
-            let (permit, request) = request.into_parts();
-            let url = request.url;
+            let (permit, _request) = request.into_parts();
             drop(permit);
-            Err(ProtoError::Transport(format!(
-                "该 Transport 不支持二进制下载：{url}"
-            )))
+            Err(ProtoError::Transport(
+                "该 Transport 不支持二进制下载".to_string(),
+            ))
+        })
+    }
+
+    fn send_upload<'a>(
+        &'a self,
+        request: AuthorizedRequest<UploadRequest>,
+    ) -> BoxFuture<'a, Result<Response, ProtoError>> {
+        Box::pin(async move {
+            let (permit, _request) = request.into_parts();
+            drop(permit);
+            Err(ProtoError::Transport(
+                "该 Transport 不支持 multipart 上传".to_string(),
+            ))
         })
     }
 }
 
-/// 真实 HTTP 适配器：把已授权的请求交给 `proto::transport::HttpTransport`。
 pub struct HttpAuthorizedTransport {
     inner: HttpTransport,
 }
@@ -59,33 +65,40 @@ impl HttpAuthorizedTransport {
     }
 }
 
+macro_rules! forward_authorized {
+    ($self:ident, $call:ident, $request:expr) => {
+        Box::pin(async move {
+            let (permit, request) = $request.into_parts();
+            let result = <HttpTransport as Transport>::$call(&$self.inner, request).await;
+            drop(permit);
+            result
+        })
+    };
+}
+
 impl AuthorizedTransport for HttpAuthorizedTransport {
     fn send<'a>(
         &'a self,
         request: AuthorizedRequest<Request>,
     ) -> BoxFuture<'a, Result<Response, ProtoError>> {
-        Box::pin(async move {
-            let (permit, request) = request.into_parts();
-            let result = <HttpTransport as Transport>::send(&self.inner, request).await;
-            drop(permit);
-            result
-        })
+        forward_authorized!(self, send, request)
     }
 
     fn fetch_binary<'a>(
         &'a self,
         request: AuthorizedRequest<BinaryRequest>,
     ) -> BoxFuture<'a, Result<BinaryResponse, ProtoError>> {
-        Box::pin(async move {
-            let (permit, request) = request.into_parts();
-            let result = <HttpTransport as Transport>::fetch_binary(&self.inner, request).await;
-            drop(permit);
-            result
-        })
+        forward_authorized!(self, fetch_binary, request)
+    }
+
+    fn send_upload<'a>(
+        &'a self,
+        request: AuthorizedRequest<UploadRequest>,
+    ) -> BoxFuture<'a, Result<Response, ProtoError>> {
+        forward_authorized!(self, send_upload, request)
     }
 }
 
-/// 一次 `ReplayTransport` 调用记录：断言 Gate 发出的 profile / scope / class 与请求形状。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedCall {
     pub profile_id: i64,
@@ -98,14 +111,22 @@ pub struct RecordedCall {
     pub referer: Option<String>,
     pub cookies: Vec<(String, String)>,
     pub binary: bool,
+    pub upload: Option<RecordedUpload>,
 }
 
-/// 脚本里的一个响应。`Error` 用于注入传输 / 风控 / 401 等失败。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedUpload {
+    pub file_field: String,
+    pub file_name: String,
+    pub file_mime: String,
+    pub file_path: PathBuf,
+    pub max_bytes: u64,
+}
+
 #[derive(Debug)]
 pub enum ReplayReply {
     Response(Response),
     Binary(BinaryResponse),
-    /// 二进制响应带正文：`status == 200` 时按请求的 `path` 写入，模拟流式落盘。
     BinaryBody {
         response: BinaryResponse,
         body: Vec<u8>,
@@ -113,53 +134,54 @@ pub enum ReplayReply {
     Error(ProtoError),
 }
 
-/// 离线回放 Transport：按顺序弹出脚本响应并记录每次带 Permit 的调用。
+struct ScriptedReply {
+    delay: Option<Duration>,
+    reply: ReplayReply,
+}
+
 pub struct ReplayTransport {
-    script: Mutex<VecDeque<ReplayReply>>,
+    script: Mutex<VecDeque<ScriptedReply>>,
     calls: Mutex<Vec<RecordedCall>>,
 }
 
 impl ReplayTransport {
     pub fn new(script: Vec<ReplayReply>) -> Self {
         Self {
-            script: Mutex::new(script.into()),
+            script: Mutex::new(
+                script
+                    .into_iter()
+                    .map(|reply| ScriptedReply { delay: None, reply })
+                    .collect(),
+            ),
             calls: Mutex::new(Vec::new()),
         }
     }
 
-    /// 测试中追加后续响应（例如先完成登录，再追加下一次 probe 的响应）。
     pub fn push(&self, reply: ReplayReply) {
-        self.script
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push_back(reply);
+        lock(&self.script).push_back(ScriptedReply { delay: None, reply });
+    }
+
+    pub fn push_delayed(&self, delay: Duration, reply: ReplayReply) {
+        lock(&self.script).push_back(ScriptedReply {
+            delay: Some(delay),
+            reply,
+        });
     }
 
     pub fn calls(&self) -> Vec<RecordedCall> {
-        self.calls
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        lock(&self.calls).clone()
     }
 
     pub fn call_count(&self) -> usize {
-        self.calls
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len()
+        lock(&self.calls).len()
     }
 
     fn record(&self, call: RecordedCall) {
-        self.calls
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(call);
+        lock(&self.calls).push(call);
     }
 
-    fn pop(&self) -> Result<ReplayReply, ProtoError> {
-        self.script
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn pop(&self) -> Result<ScriptedReply, ProtoError> {
+        lock(&self.script)
             .pop_front()
             .ok_or_else(|| ProtoError::Transport("ReplayTransport 脚本已用尽".to_string()))
     }
@@ -182,10 +204,15 @@ impl AuthorizedTransport for ReplayTransport {
                 referer: request.request().referer.clone(),
                 cookies: request.request().cookies.clone(),
                 binary: false,
+                upload: None,
             };
             self.record(call);
             let (permit, _request) = request.into_parts();
-            let result = match self.pop()? {
+            let scripted = self.pop()?;
+            if let Some(delay) = scripted.delay {
+                tokio::time::sleep(delay).await;
+            }
+            let result = match scripted.reply {
                 ReplayReply::Response(response) => Ok(response),
                 ReplayReply::Binary(_) | ReplayReply::BinaryBody { .. } => {
                     Err(ProtoError::Transport(
@@ -215,10 +242,15 @@ impl AuthorizedTransport for ReplayTransport {
                 referer: request.request().referer.clone(),
                 cookies: request.request().cookies.clone(),
                 binary: true,
+                upload: None,
             };
             self.record(call);
             let (permit, request) = request.into_parts();
-            let result = match self.pop()? {
+            let scripted = self.pop()?;
+            if let Some(delay) = scripted.delay {
+                tokio::time::sleep(delay).await;
+            }
+            let result = match scripted.reply {
                 ReplayReply::Binary(response) => Ok(response),
                 ReplayReply::BinaryBody { mut response, body } => {
                     if response.status == 200 && !request.path.as_os_str().is_empty() {
@@ -247,9 +279,53 @@ impl AuthorizedTransport for ReplayTransport {
             result
         })
     }
+
+    fn send_upload<'a>(
+        &'a self,
+        request: AuthorizedRequest<UploadRequest>,
+    ) -> BoxFuture<'a, Result<Response, ProtoError>> {
+        Box::pin(async move {
+            let upload = request.request();
+            let call = RecordedCall {
+                profile_id: request.permit().profile_id(),
+                scope: request.permit().scope().to_string(),
+                class: request.permit().class(),
+                method: Method::Post,
+                url: upload.url.clone(),
+                query: upload.query.clone(),
+                form: upload.fields.clone(),
+                referer: upload.referer.clone(),
+                cookies: upload.cookies.clone(),
+                binary: false,
+                upload: Some(RecordedUpload {
+                    file_field: upload.file_field.clone(),
+                    file_name: upload.file_name.clone(),
+                    file_mime: upload.file_mime.clone(),
+                    file_path: upload.file_path.clone(),
+                    max_bytes: upload.max_bytes,
+                }),
+            };
+            self.record(call);
+            let (permit, _request) = request.into_parts();
+            let scripted = self.pop()?;
+            if let Some(delay) = scripted.delay {
+                tokio::time::sleep(delay).await;
+            }
+            let result = match scripted.reply {
+                ReplayReply::Response(response) => Ok(response),
+                ReplayReply::Binary(_) | ReplayReply::BinaryBody { .. } => {
+                    Err(ProtoError::Transport(
+                        "ReplayTransport 脚本类型不匹配：send_upload 收到二进制响应".to_string(),
+                    ))
+                }
+                ReplayReply::Error(err) => Err(err),
+            };
+            drop(permit);
+            result
+        })
+    }
 }
 
-/// 平台侧 `proto::Transport` 实现：每次 `send` / `fetch_binary` 先取 Gate Permit。
 pub struct GateTransport {
     gate: Arc<Gate>,
     transport: Arc<dyn AuthorizedTransport>,
@@ -293,50 +369,44 @@ impl GateTransport {
     }
 }
 
-impl GateTransport {
-    /// 带显式 Gate scope 的二进制取回：CDN 按 origin 归一个 scope，不把签名路径写进节奏行。
-    pub(crate) async fn fetch_binary_scoped(
-        &self,
-        request: BinaryRequest,
-        scope: &str,
-    ) -> Result<BinaryResponse, ProtoError> {
-        let permit = self.acquire_permit(scope, GateClass::Binary).await?;
-        let response = self
+macro_rules! gate_call {
+    ($self:ident, $request:expr, $scope:expr, $class:expr, $call:ident) => {{
+        let permit = $self.acquire_permit($scope, $class).await?;
+        let response = $self
             .transport
-            .fetch_binary(AuthorizedRequest::new(permit, request))
+            .$call(AuthorizedRequest::new(permit, $request))
             .await?;
         if response.status == 401 {
             return Err(ProtoError::Auth);
         }
         Ok(response)
+    }};
+}
+
+impl GateTransport {
+    pub(crate) async fn fetch_binary_scoped(
+        &self,
+        request: BinaryRequest,
+        scope: &str,
+    ) -> Result<BinaryResponse, ProtoError> {
+        gate_call!(self, request, scope, GateClass::Binary, fetch_binary)
     }
 }
 
 impl Transport for GateTransport {
     async fn send(&self, request: Request) -> Result<Response, ProtoError> {
         let (scope, class) = Self::scope_and_class(&request.url, request.method, false);
-        let permit = self.acquire_permit(&scope, class).await?;
-        let response = self
-            .transport
-            .send(AuthorizedRequest::new(permit, request))
-            .await?;
-        if response.status == 401 {
-            return Err(ProtoError::Auth);
-        }
-        Ok(response)
+        gate_call!(self, request, &scope, class, send)
     }
 
     async fn fetch_binary(&self, request: BinaryRequest) -> Result<BinaryResponse, ProtoError> {
         let (scope, class) = Self::scope_and_class(&request.url, Method::Get, true);
-        let permit = self.acquire_permit(&scope, class).await?;
-        let response = self
-            .transport
-            .fetch_binary(AuthorizedRequest::new(permit, request))
-            .await?;
-        if response.status == 401 {
-            return Err(ProtoError::Auth);
-        }
-        Ok(response)
+        gate_call!(self, request, &scope, class, fetch_binary)
+    }
+
+    async fn send_upload(&self, request: UploadRequest) -> Result<Response, ProtoError> {
+        let (scope, class) = Self::scope_and_class(&request.url, Method::Post, false);
+        gate_call!(self, request, &scope, class, send_upload)
     }
 }
 

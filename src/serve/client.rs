@@ -489,7 +489,17 @@ impl RemoteClient {
             .timeout(Duration::from_secs(BLOB_TIMEOUT_SECS))
             .header("Content-Type", "application/octet-stream")
             .body(bytes.to_vec());
-        self.send_json(builder, "blob put").await
+        let reply: BlobPutReply = self.send_json(builder, "blob put").await?;
+        if reply.schema_version != BLOB_SCHEMA_VERSION {
+            return Err(KernelError::new(
+                ErrorCode::ParseDrift,
+                format!(
+                    "blob put 响应 schema_version 不符：期望 {BLOB_SCHEMA_VERSION}，实际 {}",
+                    reply.schema_version
+                ),
+            ));
+        }
+        Ok(reply)
     }
 }
 

@@ -10,66 +10,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::manifest::PauseKind;
-use super::{ChallengePurpose, EventVersion, EventsVersion, NextStep};
+use super::{wire_enum, ChallengePurpose, EventVersion, EventsVersion, NextStep};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-pub enum EventType {
-    #[serde(rename = "run.waiting")]
-    RunWaiting,
-    #[serde(rename = "run.done")]
-    RunDone,
-    #[serde(rename = "run.failed")]
-    RunFailed,
-    #[serde(rename = "run.dead")]
-    RunDead,
-    #[serde(rename = "run.cancelled")]
-    RunCancelled,
-    #[serde(rename = "challenge.pending")]
-    ChallengePending,
-    #[serde(rename = "challenge.expired")]
-    ChallengeExpired,
-    #[serde(rename = "session.expired")]
-    SessionExpired,
-    #[serde(rename = "question.unsupported")]
-    QuestionUnsupported,
-    #[serde(rename = "study.claim_exhausted")]
-    StudyClaimExhausted,
-}
-
-impl EventType {
-    pub const ALL: [EventType; 10] = [
-        EventType::RunWaiting,
-        EventType::RunDone,
-        EventType::RunFailed,
-        EventType::RunDead,
-        EventType::RunCancelled,
-        EventType::ChallengePending,
-        EventType::ChallengeExpired,
-        EventType::SessionExpired,
-        EventType::QuestionUnsupported,
-        EventType::StudyClaimExhausted,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            EventType::RunWaiting => "run.waiting",
-            EventType::RunDone => "run.done",
-            EventType::RunFailed => "run.failed",
-            EventType::RunDead => "run.dead",
-            EventType::RunCancelled => "run.cancelled",
-            EventType::ChallengePending => "challenge.pending",
-            EventType::ChallengeExpired => "challenge.expired",
-            EventType::SessionExpired => "session.expired",
-            EventType::QuestionUnsupported => "question.unsupported",
-            EventType::StudyClaimExhausted => "study.claim_exhausted",
-        }
+wire_enum!(all_parse
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    pub enum EventType {
+        RunWaiting => "run.waiting", RunDone => "run.done", RunFailed => "run.failed", RunDead => "run.dead", RunCancelled => "run.cancelled",
+        ChallengePending => "challenge.pending", ChallengeExpired => "challenge.expired", SessionExpired => "session.expired",
+        QuestionUnsupported => "question.unsupported", StudyClaimExhausted => "study.claim_exhausted",
     }
-
-    /// 解析线上 / 库里的事件类型名；未知返回 `None`。
-    pub fn parse(raw: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|kind| kind.as_str() == raw)
-    }
-}
+);
 
 /// `xxt.event/v1`：事件日志里的一条事件；HTTP `stream=1` 的 NDJSON 每行也是这个形状。
 ///
@@ -100,13 +50,13 @@ pub struct EventsPage {
     pub next_cursor: i64,
 }
 
-/// `run.waiting` 的可选原因（`rejected` / `reconciled`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum WaitingCause {
-    Rejected,
-    Reconciled,
-}
+wire_enum!(plain
+    /// `run.waiting` 的可选原因（`rejected` / `reconciled`）。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    pub enum WaitingCause {
+        Rejected => "rejected", Reconciled => "reconciled",
+    }
+);
 
 /// `run.waiting` 负载：等待原因与可选 cause。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

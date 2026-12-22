@@ -4,26 +4,14 @@
 //! 令牌桶限流；所有响应附 `X-XXT-Request-Id`；错误统一为 `xxt.error/v1` 信封与 §5.6
 //! 的 HTTP 状态映射。请求 body 不写日志；`/v1/blobs` 上传流式落临时文件后入 CAS。
 
-use std::collections::HashMap;
-use std::convert::Infallible;
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
-use http_body_util::BodyExt as _;
-use hyper::body::Bytes;
-use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::{TokioIo, TokioTimer};
-use serde_json::{json, Value};
-use tokio::net::TcpListener;
-use tokio::sync::{watch, Semaphore};
-
-use xxt_core::contract::v2::manifest::{Manifest, ManifestCommand, Scope};
-use xxt_core::contract::v2::{ErrorCode, EventsPage, EventsVersion, ManifestVersion, NextStep};
-
+macro_rules! ojson {
+    ($($tt:tt)*) => { serde_json::json!({ $($tt)* }) };
+}
+macro_rules! fail {
+    ($e:expr $(,)?) => {
+        return Err($e)
+    };
+}
 use crate::kernel::cas::{Cas, CasLimits};
 use crate::kernel::config::Config;
 use crate::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
@@ -41,14 +29,26 @@ use crate::packs::control::{
 };
 use crate::serve::body::{byte_channel, file_stream, ServeBody};
 use crate::serve::keys::{allows_scope, authenticate_key};
-
-/// 命令 JSON 请求体上限（1 MiB）；blob 上传另按 200 MiB 流式限制。
+use http_body_util::BodyExt as _;
+use hyper::body::Bytes;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
+use tokio::sync::{watch, Semaphore};
+use xxt_core::contract::v2::manifest::{Manifest, ManifestCommand, Scope};
+use xxt_core::contract::v2::{ErrorCode, EventsPage, EventsVersion, ManifestVersion, NextStep};
 pub const MAX_COMMAND_BODY_BYTES: usize = 1024 * 1024;
-/// 事件长轮询的 DB 兜底轮询间隔（毫秒）；正常由共享 `EventNotify` 唤醒。
 const EVENTS_POLL_MILLIS: u64 = 100;
-/// HTTP 停机时等待在途连接的最长时间（秒）。
 const CONNECTION_DRAIN_SECS: u64 = 2;
-/// 同时服务的 HTTP 连接上限；超出返回 503 + Retry-After。
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 /// 读取完整请求头的超时（秒），防慢连接长期占用。
 const HEADER_READ_TIMEOUT_SECS: u64 = 10;
@@ -56,18 +56,46 @@ const HEADER_READ_TIMEOUT_SECS: u64 = 10;
 const COMMAND_BODY_TIMEOUT_SECS: u64 = 15;
 /// blob 上传请求体读取总超时（秒）。
 const UPLOAD_TOTAL_TIMEOUT_SECS: u64 = 300;
-
+fn forbidden(msg: impl Into<String>) -> KernelError {
+    KernelError::new(ErrorCode::Forbidden, msg)
+}
+fn usage(msg: impl Into<String>) -> KernelError {
+    KernelError::new(ErrorCode::Usage, msg)
+}
+fn not_found(msg: impl Into<String>) -> KernelError {
+    KernelError::new(ErrorCode::NotFound, msg)
+}
+fn invalid_arg(msg: impl Into<String>) -> KernelError {
+    KernelError::invalid_args(msg)
+}
+fn transport_err(msg: impl Into<String>) -> KernelError {
+    KernelError::new(ErrorCode::Transport, msg)
+}
+fn internal_err(msg: impl Into<String>) -> KernelError {
+    KernelError::internal(msg)
+}
+fn auth_err(msg: impl Into<String>) -> KernelError {
+    KernelError::new(ErrorCode::Auth, msg)
+}
+fn read_scope_err() -> KernelError {
+    forbidden("API key 缺少 read scope")
+}
+fn require_method(method: &Method, expected: Method, msg: &str) -> Result<(), KernelError> {
+    if method == expected {
+        Ok(())
+    } else {
+        Err(usage(msg))
+    }
+}
 struct Bucket {
     tokens: f64,
     last: Instant,
 }
-
 struct RateLimiter {
     rate_per_min: f64,
     capacity: f64,
     buckets: HashMap<String, Bucket>,
 }
-
 impl RateLimiter {
     fn new(rate_per_min: u32) -> Self {
         let rate = f64::from(rate_per_min.max(1));
@@ -77,8 +105,6 @@ impl RateLimiter {
             buckets: HashMap::new(),
         }
     }
-
-    /// 成功消费一个令牌返回 `Ok(())`；否则返回建议的 `Retry-After` 秒数。
     fn check(&mut self, key_id: &str, now: Instant) -> Result<(), u32> {
         let refill_per_sec = self.rate_per_min / 60.0;
         let bucket = self
@@ -101,8 +127,6 @@ impl RateLimiter {
         }
     }
 }
-
-/// HTTP 层共享状态。
 pub(crate) struct HttpState {
     pub(crate) db_path: PathBuf,
     pub(crate) temp: TempRoot,
@@ -117,7 +141,6 @@ pub(crate) struct HttpState {
     metrics: Arc<Metrics>,
     run_state_counts: Mutex<RunStateCounts>,
 }
-
 impl HttpState {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -149,7 +172,6 @@ impl HttpState {
             run_state_counts: Mutex::new(RunStateCounts::default()),
         }
     }
-
     fn check_rate(&self, key: &ApiKey) -> Result<(), KernelError> {
         let mut limiter = self
             .limiter
@@ -157,17 +179,11 @@ impl HttpState {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Err(after_s) = limiter.check(&key.id, Instant::now()) {
             self.metrics.inc_rate_limited();
-            return Err(
-                KernelError::new(ErrorCode::RateLimited, "请求超过该 API key 的速率上限")
-                    .with_next(NextStep::Retry { after_s })
-                    .with_details(json!({ "retry_after_s": after_s })),
-            );
+            fail! { KernelError::new(ErrorCode::RateLimited, "请求超过该 API key 的速率上限") .with_next(NextStep::Retry {after_s}) .with_details(json!({"retry_after_s": after_s})), };
         }
         Ok(())
     }
 }
-
-/// 启动 HTTP 监听循环；收到 shutdown 后停止接受新连接，短暂等待在途连接后退出。
 pub(crate) async fn run_http_server(
     listener: TcpListener,
     state: Arc<HttpState>,
@@ -240,7 +256,6 @@ pub(crate) async fn run_http_server(
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
         }
     }
-    // 优雅停机：不立刻丢下在途响应，限时等待后中止。
     let wait = Duration::from_secs(CONNECTION_DRAIN_SECS);
     let deadline = tokio::time::Instant::now() + wait;
     loop {
@@ -265,32 +280,23 @@ pub(crate) async fn run_http_server(
     }
     Ok(())
 }
-
 struct ActiveGuard {
     state: Arc<HttpState>,
 }
-
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
         self.state.metrics.connection_closed();
     }
 }
-
-/// 连接数超限时的最小 HTTP/1.1 503 响应（仍带错误信封、Retry-After 与 request id）。
 fn overload_http_response() -> String {
     use crate::kernel::error::NextStep;
     let err = KernelError::new(ErrorCode::Interrupted, "HTTP 连接数已达上限")
         .with_next(NextStep::Retry { after_s: 1 });
     let body = serde_json::to_vec(&err.envelope()).unwrap_or_else(|_| b"{}".to_vec());
-    let mut out = format!(
-        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: 1\r\nX-XXT-Request-Id: {}\r\nConnection: close\r\n\r\n",
-        body.len(),
-        random_hex(16)
-    );
+    let mut out = format! ( "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: 1\r\nX-XXT-Request-Id: {}\r\nConnection: close\r\n\r\n", body.len(), random_hex(16) );
     out.push_str(&String::from_utf8_lossy(&body));
     out
 }
-
 async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
@@ -304,42 +310,21 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
         }
     }
 }
-
 fn route_label(path: &str) -> &'static str {
-    if path == "/healthz" {
-        return "healthz";
+    match path {
+        "/healthz" => "healthz",
+        "/readyz" => "readyz",
+        "/metrics" => "metrics",
+        "/v1/manifest" => "manifest",
+        "/v1/events" => "events",
+        _ if path.starts_with("/v1/schema/") => "schema",
+        _ if path.starts_with("/v1/commands/") => "command",
+        _ if path.starts_with("/v1/runs/") => "run",
+        _ if path.starts_with("/v1/blobs/") => "blob",
+        _ => "other",
     }
-    if path == "/readyz" {
-        return "readyz";
-    }
-    if path == "/metrics" {
-        return "metrics";
-    }
-    if path == "/v1/manifest" {
-        return "manifest";
-    }
-    if path == "/v1/events" {
-        return "events";
-    }
-    if path.starts_with("/v1/schema/") {
-        return "schema";
-    }
-    if path.starts_with("/v1/commands/") {
-        return "command";
-    }
-    if path.starts_with("/v1/runs/") {
-        return "run";
-    }
-    if path.starts_with("/v1/blobs/") {
-        return "blob";
-    }
-    "other"
 }
-
-/// scrape 时读 runs 状态计数的锁等待上限，与 Store 连接配置一致（毫秒）。
 const RUN_STATE_READ_BUSY_TIMEOUT_MS: u64 = 5000;
-
-/// scrape 时读 runs 状态计数；读失败向上传递，由调用方保留上次成功值。
 fn read_run_state_counts(db_path: &Path) -> Result<RunStateCounts, rusqlite::Error> {
     let mut counts = RunStateCounts::default();
     let conn =
@@ -355,7 +340,6 @@ fn read_run_state_counts(db_path: &Path) -> Result<RunStateCounts, rusqlite::Err
     }
     Ok(counts)
 }
-
 /// 读取 runs 状态计数并更新缓存；失败时写安全 warn 并沿用上一次成功值。
 fn cached_run_state_counts(cache: &Mutex<RunStateCounts>, db_path: &Path) -> RunStateCounts {
     match read_run_state_counts(db_path) {
@@ -373,9 +357,6 @@ fn cached_run_state_counts(cache: &Mutex<RunStateCounts>, db_path: &Path) -> Run
         }
     }
 }
-
-/// `/readyz` 的轻量 DB 健康探测：只读打开并检查 `SELECT 1` 与 `user_version`，
-/// 不重跑 `Store::open` 的连接级 PRAGMA/迁移，也不创建缺失的库文件。
 fn check_db_health_readonly(db_path: &Path) -> Result<(), KernelError> {
     const BUSY_TIMEOUT_MS: u64 = 2_000;
     let conn = rusqlite::Connection::open_with_flags(
@@ -391,13 +372,10 @@ fn check_db_health_readonly(db_path: &Path) -> Result<(), KernelError> {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|err| KernelError::internal(format!("读取 schema 版本失败：{err}")))?;
     if version != crate::kernel::store::schema::SCHEMA_VERSION {
-        return Err(KernelError::internal(format!(
-            "数据库 schema 版本不匹配：{version}"
-        )));
+        fail! { KernelError::internal(format! ("数据库 schema 版本不匹配：{version}"),) };
     }
     Ok(())
 }
-
 async fn handle_request(
     state: Arc<HttpState>,
     peer: SocketAddr,
@@ -408,7 +386,6 @@ async fn handle_request(
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
-
     let mut response = match route(&state, req, peer, &method, &path, &query).await {
         Ok(response) => response,
         Err(err) => error_response(&err),
@@ -425,7 +402,6 @@ async fn handle_request(
     }
     Ok(response)
 }
-
 async fn route(
     state: &Arc<HttpState>,
     req: Request<hyper::body::Incoming>,
@@ -444,14 +420,8 @@ async fn route(
         if method != Method::GET {
             return Ok(method_not_allowed());
         }
-        // ready 标志由后台角色监控维护；同时探测 DB 健康，避免进程存活但库不可用时仍报 200。
-        let flag_ready = state.ready.load(Ordering::SeqCst);
-        let db_ready = if flag_ready {
-            check_db_health_readonly(&state.db_path).is_ok()
-        } else {
-            false
-        };
-        let ready = flag_ready && db_ready;
+        let ready =
+            state.ready.load(Ordering::SeqCst) && check_db_health_readonly(&state.db_path).is_ok();
         let status = if ready {
             StatusCode::OK
         } else {
@@ -463,18 +433,16 @@ async fn route(
         return metrics_route(state, &req, peer, method).await;
     }
     if !path.starts_with("/v1/") {
-        return Err(KernelError::new(ErrorCode::NotFound, "未知路径"));
+        return Err(not_found("未知路径"));
     }
-
-    let key = authenticate_request(state, req.headers())?;
+    let (key, mut store) = authenticate_request(state, req.headers())?;
     state.check_rate(&key)?;
-
     if path == "/v1/manifest" {
-        if method != Method::GET {
-            return Err(KernelError::new(ErrorCode::Usage, "manifest 只支持 GET"));
-        }
-        let all = state.dispatcher.registry().manifest();
-        let commands: Vec<ManifestCommand> = all
+        require_method(method, Method::GET, "manifest 只支持 GET")?;
+        let commands: Vec<ManifestCommand> = state
+            .dispatcher
+            .registry()
+            .manifest()
             .commands
             .into_iter()
             .filter(|command| allows_scope(&key, command.scope))
@@ -485,11 +453,8 @@ async fn route(
         };
         return json_response(StatusCode::OK, &manifest);
     }
-
     if let Some(id) = path.strip_prefix("/v1/schema/") {
-        if method != Method::GET {
-            return Err(KernelError::new(ErrorCode::Usage, "schema 只支持 GET"));
-        }
+        require_method(method, Method::GET, "schema 只支持 GET")?;
         if id.is_empty() || id.contains('/') {
             return Err(KernelError::unknown_command(id));
         }
@@ -498,74 +463,58 @@ async fn route(
             return Err(KernelError::unknown_command(id));
         };
         if !allows_scope(&key, spec.meta().scope) {
-            return Err(KernelError::new(
-                ErrorCode::Forbidden,
-                format!("API key 的作用域不能查看命令 {id} 的 schema"),
-            ));
+            fail! { forbidden(format! ("API key 的作用域不能查看命令 {id} 的 schema"),) };
         }
         let doc = registry
             .schema(id)
             .ok_or_else(|| KernelError::unknown_command(id))?;
         return json_response(StatusCode::OK, &doc);
     }
-
     if let Some(id) = path.strip_prefix("/v1/commands/") {
-        if method != Method::POST {
-            return Err(KernelError::new(ErrorCode::Usage, "命令端点只支持 POST"));
-        }
-        return command_route(state, req, &key, id).await;
+        require_method(method, Method::POST, "命令端点只支持 POST")?;
+        return command_route(state, req, &key, id, store).await;
     }
-
     if path == "/v1/events" {
-        if method != Method::GET {
-            return Err(KernelError::new(ErrorCode::Usage, "events 只支持 GET"));
-        }
-        return events_route(state, req, &key, query).await;
+        require_method(method, Method::GET, "events 只支持 GET")?;
+        return events_route(state, req, &key, query, store).await;
     }
-
     if let Some(run_id) = path.strip_prefix("/v1/runs/") {
-        if method != Method::GET {
-            return Err(KernelError::new(ErrorCode::Usage, "runs 只支持 GET"));
-        }
-        return run_route(state, req, &key, run_id);
+        require_method(method, Method::GET, "runs 只支持 GET")?;
+        return run_route(state, req, &key, run_id, &mut store);
     }
-
     if let Some(sha256) = path.strip_prefix("/v1/blobs/") {
         match *method {
-            Method::GET => return blob_get_route(state, req, &key, sha256).await,
-            Method::PUT => return blob_put_route(state, req, &key, sha256).await,
-            _ => return Err(KernelError::new(ErrorCode::Usage, "blobs 只支持 GET / PUT")),
+            Method::GET => return blob_get_route(state, req, &key, sha256, &mut store).await,
+            Method::PUT => return blob_put_route(state, req, &key, sha256, &mut store).await,
+            _ => return Err(usage("blobs 只支持 GET / PUT")),
         }
     }
-
-    Err(KernelError::new(ErrorCode::NotFound, "未知路径"))
+    Err(not_found("未知路径"))
 }
-
 fn authenticate_request(
     state: &HttpState,
     headers: &hyper::HeaderMap,
-) -> Result<ApiKey, KernelError> {
+) -> Result<(ApiKey, Store), KernelError> {
     let raw = headers
         .get("authorization")
-        .ok_or_else(|| KernelError::new(ErrorCode::Auth, "缺少 Authorization: Bearer API key"))?
+        .ok_or_else(|| auth_err("缺少 Authorization: Bearer API key"))?
         .to_str()
-        .map_err(|_| KernelError::new(ErrorCode::Auth, "Authorization 头不是合法 ASCII"))?;
+        .map_err(|_| auth_err("Authorization 头不是合法 ASCII"))?;
     let (scheme, token) = raw
         .split_once(' ')
-        .ok_or_else(|| KernelError::new(ErrorCode::Auth, "Authorization 头格式无效"))?;
+        .ok_or_else(|| auth_err("Authorization 头格式无效"))?;
     if !scheme.eq_ignore_ascii_case("bearer") {
-        return Err(KernelError::new(ErrorCode::Auth, "仅支持 Bearer API key"));
+        return Err(auth_err("仅支持 Bearer API key"));
     }
     let token = token.trim();
     if token.is_empty() {
-        return Err(KernelError::new(ErrorCode::Auth, "Bearer API key 不能为空"));
+        return Err(auth_err("Bearer API key 不能为空"));
     }
     let mut store = Store::open(&state.db_path).map_err(KernelError::from)?;
     let key = authenticate_key(&mut store, token, unix_now())?
-        .ok_or_else(|| KernelError::new(ErrorCode::Auth, "API key 无效或已吊销"))?;
-    Ok(key)
+        .ok_or_else(|| auth_err("API key 无效或已吊销"))?;
+    Ok((key, store))
 }
-
 async fn metrics_route(
     state: &Arc<HttpState>,
     req: &Request<hyper::body::Incoming>,
@@ -573,19 +522,16 @@ async fn metrics_route(
     method: &Method,
 ) -> Result<Response<ServeBody>, KernelError> {
     if !state.metrics_enabled {
-        return Err(KernelError::new(ErrorCode::NotFound, "metrics 已关闭"));
+        return Err(not_found("metrics 已关闭"));
     }
     if method != Method::GET {
         return Ok(method_not_allowed());
     }
     if !peer.ip().is_loopback() {
-        let key = authenticate_request(state, req.headers())?;
+        let (key, _store) = authenticate_request(state, req.headers())?;
         state.check_rate(&key)?;
         if !key.scopes.contains(&ApiScope::Admin) {
-            return Err(KernelError::new(
-                ErrorCode::Forbidden,
-                "metrics 需要 admin key 或本机回环访问",
-            ));
+            return Err(forbidden("metrics 需要 admin key 或本机回环访问"));
         }
     }
     let ready = state.ready.load(Ordering::SeqCst);
@@ -595,14 +541,13 @@ async fn metrics_route(
         .status(StatusCode::OK)
         .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
         .body(ServeBody::full(text))
-        .map_err(|err| KernelError::internal(format!("构造 metrics 响应失败：{err}")))?;
+        .map_err(|err| internal_err(format!("构造 metrics 响应失败：{err}")))?;
     response.headers_mut().insert(
         "cache-control",
         hyper::header::HeaderValue::from_static("no-store"),
     );
     Ok(response)
 }
-
 fn profile_header(req: &Request<hyper::body::Incoming>) -> Result<Option<String>, KernelError> {
     let Some(value) = req.headers().get("x-xxt-profile") else {
         return Ok(None);
@@ -616,16 +561,12 @@ fn profile_header(req: &Request<hyper::body::Incoming>) -> Result<Option<String>
     }
     Ok(Some(raw.to_string()))
 }
-
 fn resolve_profile_ref(store: &Store, raw: &str) -> Result<i64, KernelError> {
     if let Ok(id) = raw.parse::<i64>() {
         if id > 0 && store.profile(id).map_err(KernelError::from)?.is_some() {
             return Ok(id);
         }
-        return Err(KernelError::new(
-            ErrorCode::NotFound,
-            format!("找不到 profile：{raw}"),
-        ));
+        return Err(not_found(format!("找不到 profile：{raw}")));
     }
     let profiles = store.list_profiles().map_err(KernelError::from)?;
     let matches: Vec<i64> = profiles
@@ -635,17 +576,13 @@ fn resolve_profile_ref(store: &Store, raw: &str) -> Result<i64, KernelError> {
         .collect();
     match matches.as_slice() {
         [id] => Ok(*id),
-        [] => Err(KernelError::new(
-            ErrorCode::NotFound,
-            format!("找不到 profile：{raw}"),
-        )),
+        [] => Err(not_found(format!("找不到 profile：{raw}"))),
         _ => Err(KernelError::new(
             ErrorCode::AmbiguousTarget,
             format!("profile 名称不唯一：{raw}"),
         )),
     }
 }
-
 fn resolve_profile(
     store: &Store,
     key: &ApiKey,
@@ -657,20 +594,12 @@ fn resolve_profile(
         let profile = store
             .profile(bound_id)
             .map_err(KernelError::from)?
-            .ok_or_else(|| {
-                KernelError::new(
-                    ErrorCode::NotFound,
-                    format!("API key 绑定的 profile 不存在：{bound_id}"),
-                )
-            })?;
+            .ok_or_else(|| not_found(format!("API key 绑定的 profile 不存在：{bound_id}")))?;
         if let Some(raw) = header {
             let matches =
                 raw == bound_id.to_string() || (!profile.name.is_empty() && raw == profile.name);
             if !matches {
-                return Err(KernelError::new(
-                    ErrorCode::Forbidden,
-                    "API key 绑定的 profile 与 X-XXT-Profile 不一致",
-                ));
+                return Err(forbidden("API key 绑定的 profile 与 X-XXT-Profile 不一致"));
             }
         }
         return Ok(Some(bound_id));
@@ -681,164 +610,66 @@ fn resolve_profile(
         None => Ok(None),
     }
 }
-
-/// 只读短连接解析 profile：在读取慢 body 前完成错误顺序与 profile 校验，随后立即释放连接。
-fn resolve_profile_readonly(
-    db_path: &Path,
+fn require_profile(
+    store: &Store,
     key: &ApiKey,
-    header: Option<&str>,
-    required: bool,
+    req: &Request<hyper::body::Incoming>,
     command_id: &str,
-) -> Result<Option<i64>, KernelError> {
-    use rusqlite::OptionalExtension as _;
-    // 不依赖数据库即可确定的 profile 错误直接返回，不打开任何连接。
-    if key.profile_id.is_none() && header.is_none() {
-        return if required {
-            Err(KernelError::profile_required(command_id))
-        } else {
-            Ok(None)
-        };
-    }
-    if let (Some(bound), Some(raw)) = (key.profile_id, header) {
-        if let Ok(parsed) = raw.parse::<i64>() {
-            if parsed != bound {
-                return Err(KernelError::new(
-                    ErrorCode::Forbidden,
-                    "API key 绑定的 profile 与 X-XXT-Profile 不一致",
-                ));
-            }
-        }
-    }
-    const BUSY_TIMEOUT_MS: u64 = 2_000;
-    let conn = rusqlite::Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|err| KernelError::internal(format!("打开数据库失败：{err}")))?;
-    conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
-        .map_err(|err| KernelError::internal(format!("设置 busy_timeout 失败：{err}")))?;
-    let profile_name = |id: i64| -> Result<Option<String>, KernelError> {
-        conn.query_row(
-            "SELECT name FROM profiles WHERE id = ?1",
-            rusqlite::params![id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(|err| KernelError::internal(format!("数据库错误：{err}")))
-    };
-    if let Some(bound_id) = key.profile_id {
-        let name = profile_name(bound_id)?.ok_or_else(|| {
-            KernelError::new(
-                ErrorCode::NotFound,
-                format!("API key 绑定的 profile 不存在：{bound_id}"),
-            )
-        })?;
-        if let Some(raw) = header {
-            let matches = raw == bound_id.to_string() || (!name.is_empty() && raw == name);
-            if !matches {
-                return Err(KernelError::new(
-                    ErrorCode::Forbidden,
-                    "API key 绑定的 profile 与 X-XXT-Profile 不一致",
-                ));
-            }
-        }
-        return Ok(Some(bound_id));
-    }
-    let Some(raw) = header else {
-        return if required {
-            Err(KernelError::profile_required(command_id))
-        } else {
-            Ok(None)
-        };
-    };
-    if let Ok(id) = raw.parse::<i64>() {
-        if id > 0 && profile_name(id)?.is_some() {
-            return Ok(Some(id));
-        }
-        return Err(KernelError::new(
-            ErrorCode::NotFound,
-            format!("找不到 profile：{raw}"),
-        ));
-    }
-    let mut stmt = conn
-        .prepare("SELECT id FROM profiles WHERE name <> '' AND name = ?1 ORDER BY id ASC")
-        .map_err(|err| KernelError::internal(format!("数据库错误：{err}")))?;
-    let rows = stmt
-        .query_map(rusqlite::params![raw], |row| row.get::<_, i64>(0))
-        .map_err(|err| KernelError::internal(format!("数据库错误：{err}")))?;
-    let mut matches = Vec::new();
-    for row in rows {
-        matches.push(row.map_err(|err| KernelError::internal(format!("数据库错误：{err}")))?);
-    }
-    match matches.as_slice() {
-        [id] => Ok(Some(*id)),
-        [] => Err(KernelError::new(
-            ErrorCode::NotFound,
-            format!("找不到 profile：{raw}"),
-        )),
-        _ => Err(KernelError::new(
-            ErrorCode::AmbiguousTarget,
-            format!("profile 名称不唯一：{raw}"),
-        )),
-    }
+) -> Result<i64, KernelError> {
+    let header = profile_header(req)?;
+    resolve_profile(store, key, header.as_deref(), true, command_id)?
+        .ok_or_else(|| KernelError::profile_required(command_id))
 }
-
+fn drained_error(
+    req: Request<hyper::body::Incoming>,
+    err: KernelError,
+) -> Result<Response<ServeBody>, KernelError> {
+    drain_body_in_background(req.into_body());
+    Err(err)
+}
 async fn command_route(
     state: &Arc<HttpState>,
     req: Request<hyper::body::Incoming>,
     key: &ApiKey,
     id: &str,
+    store: Store,
 ) -> Result<Response<ServeBody>, KernelError> {
+    macro_rules! drained {
+        ($result:expr) => {
+            match $result {
+                Ok(value) => value,
+                Err(err) => return drained_error(req, err),
+            }
+        };
+    }
     if id.is_empty() || id.contains('/') {
-        return Err(KernelError::unknown_command(id));
+        return drained_error(req, KernelError::unknown_command(id));
     }
     let registry = state.dispatcher.registry();
     let Some(spec) = registry.lookup(id) else {
-        return Err(KernelError::unknown_command(id));
+        return drained_error(req, KernelError::unknown_command(id));
     };
     let command_scope = spec.meta().scope;
     if command_scope == Scope::Admin {
-        return Err(KernelError::new(
-            ErrorCode::Forbidden,
-            "admin 命令默认不通过 HTTP 开放",
-        ));
+        return drained_error(req, forbidden("admin 命令默认不通过 HTTP 开放"));
     }
     if !allows_scope(key, command_scope) {
-        return Err(KernelError::new(
-            ErrorCode::Forbidden,
-            format!("API key 的作用域不能执行命令 {id}"),
-        ));
+        return drained_error(req, forbidden(format!("API key 的作用域不能执行命令 {id}")));
     }
     // account.login / temp.clean 的 HTTP 调用必须解析出 profile：未绑定 key 必须给
     // X-XXT-Profile（不能借 HTTP 登录任意已有 profile 或全局清 TempRoot）。
     let requires_profile =
         spec.meta().requires_profile || matches!(id, "account.login" | "temp.clean");
-    let header = profile_header(&req)?;
-    // 先用短生命周期只读连接完成全部 profile 校验并立即释放，profile 错误顺序与旧逻辑一致；
-    // 再读取受限请求体，最后才打开执行用可写连接，慢 body 不会占用 SQLite 连接。
-    let profile_id = match resolve_profile_readonly(
-        &state.db_path,
-        key,
-        header.as_deref(),
-        requires_profile,
-        id,
-    ) {
-        Ok(profile_id) => profile_id,
-        Err(err) => {
-            // 保持 profile 错误先于 body 错误返回；后台排空请求体，避免 HTTP/1 连接在
-            // 响应写出前因未消费 body 被重置（不阻塞响应，也不持有任何 DB 连接）。
-            drain_body_in_background(req.into_body());
-            return Err(err);
-        }
-    };
+    let header = drained! { profile_header(&req) };
+    // profile 错误必须先于 body 错误返回；后台排空请求体，避免 HTTP/1 连接在响应写出前
+    let profile_id =
+        drained! { resolve_profile(&store, key, header.as_deref(), requires_profile, id ) };
     let body = read_body_limited(req.into_body(), MAX_COMMAND_BODY_BYTES).await?;
-    let store = Store::open(&state.db_path).map_err(KernelError::from)?;
-
     let args: Value = if body.is_empty() {
         json!({})
     } else {
         serde_json::from_slice(&body)
-            .map_err(|err| KernelError::invalid_args(format!("请求体不是合法 JSON：{err}")))?
+            .map_err(|err| invalid_arg(format!("请求体不是合法 JSON：{err}")))?
     };
     state.metrics.inc_command();
     let mut ctx = Context::new(
@@ -855,12 +686,10 @@ async fn command_route(
         source: InvocationSource::Http,
     };
     let outcome = state.dispatcher.invoke(&mut ctx, request).await;
-    // 无论成功失败都唤醒事件等待者，让其回库确认是否有新事件。
     state.events.notify();
     let value = outcome?;
     json_response(StatusCode::OK, &value)
 }
-
 fn drain_body_in_background(mut body: hyper::body::Incoming) {
     tokio::spawn(async move {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(COMMAND_BODY_TIMEOUT_SECS);
@@ -876,7 +705,6 @@ fn drain_body_in_background(mut body: hyper::body::Incoming) {
         }
     });
 }
-
 async fn read_body_limited(
     mut body: hyper::body::Incoming,
     limit: usize,
@@ -886,35 +714,31 @@ async fn read_body_limited(
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err(KernelError::new(ErrorCode::Transport, "读取请求体超时"));
+            return Err(transport_err("读取请求体超时"));
         }
         let next = tokio::time::timeout(remaining, body.frame())
             .await
-            .map_err(|_| KernelError::new(ErrorCode::Transport, "读取请求体超时"))?;
+            .map_err(|_| transport_err("读取请求体超时"))?;
         let Some(frame) = next else {
             break;
         };
-        let frame = frame.map_err(|_| KernelError::new(ErrorCode::Transport, "读取请求体失败"))?;
+        let frame = frame.map_err(|_| transport_err("读取请求体失败"))?;
         let Ok(data) = frame.into_data() else {
             continue;
         };
         if collected.len().saturating_add(data.len()) > limit {
-            return Err(KernelError::invalid_args(format!(
-                "请求体超过上限 {limit} 字节"
-            )));
+            return Err(invalid_arg(format!("请求体超过上限 {limit} 字节")));
         }
         collected.extend_from_slice(&data);
     }
     Ok(Bytes::from(collected))
 }
-
 struct EventsParams {
     after: Option<i64>,
     run: Option<String>,
     wait: u32,
     stream: bool,
 }
-
 fn parse_events_query(query: &str) -> Result<EventsParams, KernelError> {
     let mut after: Option<i64> = None;
     let mut run: Option<String> = None;
@@ -928,33 +752,28 @@ fn parse_events_query(query: &str) -> Result<EventsParams, KernelError> {
             "after" => {
                 let parsed: i64 = value
                     .parse()
-                    .map_err(|_| KernelError::invalid_args("after 必须是非负整数游标"))?;
-                if parsed < 0 {
-                    return Err(KernelError::invalid_args("after 必须是非负整数游标"));
-                }
+                    .ok()
+                    .filter(|parsed| *parsed >= 0)
+                    .ok_or_else(|| invalid_arg("after 必须是非负整数游标"))?;
                 after = Some(parsed);
             }
             "run" => {
                 let trimmed = value.trim();
                 if trimmed.is_empty() {
-                    return Err(KernelError::invalid_args("run 不能为空"));
+                    return Err(invalid_arg("run 不能为空"));
                 }
                 run = Some(trimmed.to_string());
             }
             "wait" => {
                 let parsed: u32 = value
                     .parse()
-                    .map_err(|_| KernelError::invalid_args("wait 必须是整数秒"))?;
+                    .map_err(|_| invalid_arg("wait 必须是整数秒"))?;
                 if parsed > EVENTS_WAIT_MAX_SECS {
-                    return Err(KernelError::invalid_args(format!(
-                        "wait 不能超过 {EVENTS_WAIT_MAX_SECS} 秒"
-                    )));
+                    fail! { invalid_arg(format! ("wait 不能超过 {EVENTS_WAIT_MAX_SECS} 秒"),) };
                 }
                 wait = Some(parsed);
             }
-            "stream" => {
-                stream = matches!(value.as_str(), "1" | "true");
-            }
+            "stream" => stream = matches!(value.as_str(), "1" | "true"),
             _ => {}
         }
     }
@@ -965,7 +784,6 @@ fn parse_events_query(query: &str) -> Result<EventsParams, KernelError> {
         stream,
     })
 }
-
 fn percent_decode(raw: &str) -> Result<String, KernelError> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -973,23 +791,18 @@ fn percent_decode(raw: &str) -> Result<String, KernelError> {
     while index < bytes.len() {
         match bytes[index] {
             b'%' => {
-                if index + 2 >= bytes.len() {
-                    return Err(KernelError::invalid_args(
-                        "查询参数 percent-encoding 不完整",
-                    ));
-                }
-                let hex = |byte: u8| -> Option<u8> {
-                    match byte {
-                        b'0'..=b'9' => Some(byte - b'0'),
-                        b'a'..=b'f' => Some(byte - b'a' + 10),
-                        b'A'..=b'F' => Some(byte - b'A' + 10),
-                        _ => None,
-                    }
+                let hex = |byte: u8| match byte {
+                    b'0'..=b'9' => Some(byte - b'0'),
+                    b'a'..=b'f' => Some(byte - b'a' + 10),
+                    b'A'..=b'F' => Some(byte - b'A' + 10),
+                    _ => None,
                 };
-                let high = hex(bytes[index + 1])
-                    .ok_or_else(|| KernelError::invalid_args("查询参数 percent-encoding 非法"))?;
-                let low = hex(bytes[index + 2])
-                    .ok_or_else(|| KernelError::invalid_args("查询参数 percent-encoding 非法"))?;
+                let (Some(&hi), Some(&lo)) = (bytes.get(index + 1), bytes.get(index + 2)) else {
+                    return Err(invalid_arg("查询参数 percent-encoding 不完整"));
+                };
+                let (Some(high), Some(low)) = (hex(hi), hex(lo)) else {
+                    return Err(invalid_arg("查询参数 percent-encoding 非法"));
+                };
                 out.push((high << 4) | low);
                 index += 3;
             }
@@ -1003,9 +816,8 @@ fn percent_decode(raw: &str) -> Result<String, KernelError> {
             }
         }
     }
-    String::from_utf8(out).map_err(|_| KernelError::invalid_args("查询参数不是合法 UTF-8"))
+    String::from_utf8(out).map_err(|_| invalid_arg("查询参数不是合法 UTF-8"))
 }
-
 fn check_events_not_truncated(
     store: &Store,
     profile_id: i64,
@@ -1026,20 +838,13 @@ fn check_events_not_truncated(
         .map_err(KernelError::from)?;
     Err(KernelError::new(
         ErrorCode::EventsTruncated,
-        format!(
-            "事件游标 {after} 早于保留窗口（{EVENTS_RETENTION_DAYS} 天或 {EVENTS_RETENTION_ROWS} 行）；最新游标 {latest}"
-        ),
+        format! ( "事件游标 {after} 早于保留窗口（{EVENTS_RETENTION_DAYS} 天或 {EVENTS_RETENTION_ROWS} 行）；最新游标 {latest}" ),
     )
     .with_next(NextStep::Fix {
         hint: format!("用 after={latest} 从最新游标重新开始"),
     })
-    .with_details(json!({
-        "latest_cursor": latest,
-        "retention_secs": EVENTS_RETENTION_SECS,
-        "retention_rows": EVENTS_RETENTION_ROWS,
-    })))
+    .with_details(ojson! ( "latest_cursor": latest, "retention_secs": EVENTS_RETENTION_SECS, "retention_rows": EVENTS_RETENTION_ROWS, )))
 }
-
 fn initial_events_cursor(
     store: &Store,
     profile_id: i64,
@@ -1060,25 +865,18 @@ fn initial_events_cursor(
         (None, None) => Ok(latest),
     }
 }
-
 async fn events_route(
     state: &Arc<HttpState>,
     req: Request<hyper::body::Incoming>,
     key: &ApiKey,
     query: &str,
+    store: Store,
 ) -> Result<Response<ServeBody>, KernelError> {
     if !allows_scope(key, Scope::Read) {
-        return Err(KernelError::new(
-            ErrorCode::Forbidden,
-            "API key 缺少 read scope",
-        ));
+        return Err(read_scope_err());
     }
     let params = parse_events_query(query)?;
-    let header = profile_header(&req)?;
-    let store = Store::open(&state.db_path).map_err(KernelError::from)?;
-    let profile_id = resolve_profile(&store, key, header.as_deref(), true, "events.wait")?
-        .ok_or_else(|| KernelError::profile_required("events.wait"))?;
-    // 首次回库前订阅：cursor 查询与首次等待之间写入的事件不会丢掉唤醒。
+    let profile_id = require_profile(&store, key, &req, "events.wait")?;
     let events_rx = state.events.subscribe();
     let now = unix_now();
     let cutoff = now.saturating_sub(EVENTS_RETENTION_SECS);
@@ -1092,7 +890,6 @@ async fn events_route(
         params.run.as_deref(),
         cutoff,
     )?;
-
     if params.stream {
         let (tx, body) = byte_channel();
         let run = params.run.clone();
@@ -1161,7 +958,6 @@ async fn events_route(
                     if send_failed {
                         break;
                     }
-                    // wait=0：继续分页取完剩余事件再结束；wait>0：继续等待后续事件。
                     continue;
                 }
                 if replay_only {
@@ -1196,7 +992,6 @@ async fn events_route(
         );
         return Ok(response);
     }
-
     let deadline = tokio::time::Instant::now() + Duration::from_secs(u64::from(params.wait));
     let mut rx = events_rx;
     loop {
@@ -1250,32 +1045,25 @@ async fn events_route(
         }
     }
 }
-
 fn run_route(
     state: &Arc<HttpState>,
     req: Request<hyper::body::Incoming>,
     key: &ApiKey,
     run_id: &str,
+    store: &mut Store,
 ) -> Result<Response<ServeBody>, KernelError> {
     if !allows_scope(key, Scope::Read) {
-        return Err(KernelError::new(
-            ErrorCode::Forbidden,
-            "API key 缺少 read scope",
-        ));
+        return Err(read_scope_err());
     }
     if run_id.is_empty() || run_id.contains('/') {
-        return Err(KernelError::new(ErrorCode::NotFound, "找不到 run"));
+        return Err(not_found("找不到 run"));
     }
-    let header = profile_header(&req)?;
-    let mut store = Store::open(&state.db_path).map_err(KernelError::from)?;
-    let profile_id = resolve_profile(&store, key, header.as_deref(), true, "run.status")?
-        .ok_or_else(|| KernelError::profile_required("run.status"))?;
-    let status = Runs::new(&mut store, &state.config.notify)
+    let profile_id = require_profile(store, key, &req, "run.status")?;
+    let status = Runs::new(store, &state.config.notify)
         .job_status(profile_id, run_id)
         .map_err(KernelError::from)?;
     json_response(StatusCode::OK, &status)
 }
-
 fn validate_sha(raw: &str) -> Result<(), KernelError> {
     let valid = raw.len() == 64
         && raw
@@ -1290,12 +1078,10 @@ fn validate_sha(raw: &str) -> Result<(), KernelError> {
         ))
     }
 }
-
 enum RangeError {
     Invalid,
     Unsatisfiable,
 }
-
 fn parse_range(raw: &str, total: u64) -> Result<(u64, u64), RangeError> {
     let spec = raw
         .strip_prefix("bytes=")
@@ -1328,7 +1114,6 @@ fn parse_range(raw: &str, total: u64) -> Result<(u64, u64), RangeError> {
     };
     Ok((start, end))
 }
-
 fn range_not_satisfiable(total: u64) -> Response<ServeBody> {
     Response::builder()
         .status(StatusCode::RANGE_NOT_SATISFIABLE)
@@ -1337,27 +1122,21 @@ fn range_not_satisfiable(total: u64) -> Response<ServeBody> {
         .body(ServeBody::full("请求的 Range 不满足"))
         .unwrap_or_else(|_| Response::new(ServeBody::empty()))
 }
-
 async fn blob_get_route(
     state: &Arc<HttpState>,
     req: Request<hyper::body::Incoming>,
     key: &ApiKey,
     sha256: &str,
+    store: &mut Store,
 ) -> Result<Response<ServeBody>, KernelError> {
     if !allows_scope(key, Scope::Read) {
-        return Err(KernelError::new(
-            ErrorCode::Forbidden,
-            "API key 缺少 read scope",
-        ));
+        return Err(read_scope_err());
     }
     if sha256.is_empty() || sha256.contains('/') {
-        return Err(KernelError::new(ErrorCode::InvalidArgs, "非法 blob sha256"));
+        return Err(invalid_arg("非法 blob sha256"));
     }
     validate_sha(sha256)?;
-    let header = profile_header(&req)?;
-    let store = Store::open(&state.db_path).map_err(KernelError::from)?;
-    let profile_id = resolve_profile(&store, key, header.as_deref(), true, "blob.get")?
-        .ok_or_else(|| KernelError::profile_required("blob.get"))?;
+    let profile_id = require_profile(store, key, &req, "blob.get")?;
     let cas = state.cas.clone();
     let expected = sha256.to_string();
     let (blob, file) = tokio::task::spawn_blocking(move || {
@@ -1386,9 +1165,7 @@ async fn blob_get_route(
                 Some(format!("bytes {start}-{end}/{}", blob.bytes)),
             ),
             Err(RangeError::Unsatisfiable) => return Ok(range_not_satisfiable(blob.bytes)),
-            Err(RangeError::Invalid) => {
-                return Err(KernelError::invalid_args("Range 头格式无效"));
-            }
+            Err(RangeError::Invalid) => return Err(invalid_arg("Range 头格式无效")),
         },
     };
     let body = file_stream(file, offset, Some(length));
@@ -1405,17 +1182,14 @@ async fn blob_get_route(
         .body(body)
         .map_err(|err| KernelError::internal(format!("构造 blob 响应失败：{err}")))
 }
-
 struct UploadGuard {
     path: PathBuf,
 }
-
 impl Drop for UploadGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
 }
-
 #[derive(serde::Serialize)]
 struct BlobInfo {
     schema_version: &'static str,
@@ -1424,54 +1198,64 @@ struct BlobInfo {
     mime: String,
     reused: bool,
 }
-
+fn validate_blob_put(
+    state: &HttpState,
+    req: &Request<hyper::body::Incoming>,
+    key: &ApiKey,
+    sha256: &str,
+    store: &Store,
+) -> Result<i64, KernelError> {
+    if !allows_scope(key, Scope::Act) {
+        return Err(forbidden("API key 缺少 act scope"));
+    }
+    if sha256.is_empty() || sha256.contains('/') {
+        return Err(invalid_arg("非法 blob sha256"));
+    }
+    validate_sha(sha256)?;
+    let profile_id = require_profile(store, key, req, "blob.put")?;
+    let max_blob = state.cas.limits().max_blob_bytes;
+    let too_large = req
+        .headers()
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .is_some_and(|length| length > max_blob);
+    if too_large {
+        fail! { KernelError::new(ErrorCode::BlobTooLarge, format!("blob 超过单文件上限 {max_blob} 字节"),) };
+    }
+    Ok(profile_id)
+}
 async fn blob_put_route(
     state: &Arc<HttpState>,
     req: Request<hyper::body::Incoming>,
     key: &ApiKey,
     sha256: &str,
+    store: &mut Store,
 ) -> Result<Response<ServeBody>, KernelError> {
-    if !allows_scope(key, Scope::Act) {
-        return Err(KernelError::new(
-            ErrorCode::Forbidden,
-            "API key 缺少 act scope",
-        ));
-    }
-    if sha256.is_empty() || sha256.contains('/') {
-        return Err(KernelError::new(ErrorCode::InvalidArgs, "非法 blob sha256"));
-    }
-    validate_sha(sha256)?;
-    let header = profile_header(&req)?;
-    let store = Store::open(&state.db_path).map_err(KernelError::from)?;
-    let profile_id = resolve_profile(&store, key, header.as_deref(), true, "blob.put")?
-        .ok_or_else(|| KernelError::profile_required("blob.put"))?;
-
+    let profile_id = match validate_blob_put(state, &req, key, sha256, store) {
+        Ok(profile_id) => profile_id,
+        Err(err) => return drained_error(req, err),
+    };
     let max_blob = state.cas.limits().max_blob_bytes;
-    if let Some(content_length) = req.headers().get("content-length") {
-        if let Ok(raw) = content_length.to_str() {
-            if let Ok(length) = raw.trim().parse::<u64>() {
-                if length > max_blob {
-                    return Err(KernelError::new(
-                        ErrorCode::BlobTooLarge,
-                        format!("blob 超过单文件上限 {max_blob} 字节"),
-                    ));
-                }
-            }
-        }
-    }
-
     let name = format!("upload-{}.part", random_hex(12));
-    let temp_path = state
-        .temp
-        .staging_path(profile_id, &name)
-        .map_err(|err| KernelError::internal(format!("准备上传暂存路径失败：{err}")))?;
+    let temp_path = match state.temp.staging_path(profile_id, &name) {
+        Ok(path) => path,
+        Err(err) => {
+            return drained_error(
+                req,
+                internal_err(format!("准备上传暂存路径失败（{}）", err.summary())),
+            );
+        }
+    };
     let mut file = {
         let mut opened = None;
         for attempt in 0..4 {
-            state
-                .temp
-                .staging_scope_dir(profile_id)
-                .map_err(|err| KernelError::internal(format!("准备上传暂存目录失败：{err}")))?;
+            if let Err(err) = state.temp.staging_scope_dir(profile_id) {
+                return drained_error(
+                    req,
+                    internal_err(format!("准备上传暂存目录失败（{}）", err.summary())),
+                );
+            }
             match tokio::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1482,23 +1266,25 @@ async fn blob_put_route(
                     opened = Some(file);
                     break;
                 }
-                // GC 清理空目录与创建文件竞争：重建目录后重试。
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound && attempt < 3 => {
                     tokio::task::yield_now().await;
                 }
                 Err(err) => {
-                    return Err(KernelError::internal(format!(
-                        "创建上传暂存文件失败：{err}"
-                    )))
+                    return drained_error(
+                        req,
+                        internal_err(format!("创建上传暂存文件失败：{err}")),
+                    );
                 }
             }
         }
-        opened.ok_or_else(|| KernelError::internal("创建上传暂存文件失败"))?
+        match opened {
+            Some(file) => file,
+            None => return drained_error(req, internal_err("创建上传暂存文件失败")),
+        }
     };
     let guard = UploadGuard {
         path: temp_path.clone(),
     };
-
     let upload_deadline =
         tokio::time::Instant::now() + Duration::from_secs(UPLOAD_TOTAL_TIMEOUT_SECS);
     let mut body = req.into_body();
@@ -1506,17 +1292,16 @@ async fn blob_put_route(
     loop {
         let remaining = upload_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err(KernelError::new(ErrorCode::Transport, "上传请求体超时"));
+            return Err(transport_err("上传请求体超时"));
         }
         let next = match tokio::time::timeout(remaining, body.frame()).await {
             Ok(next) => next,
-            Err(_) => return Err(KernelError::new(ErrorCode::Transport, "上传请求体超时")),
+            Err(_) => return Err(transport_err("上传请求体超时")),
         };
         let Some(frame) = next else {
             break;
         };
-        let frame =
-            frame.map_err(|_| KernelError::new(ErrorCode::Transport, "读取上传请求体失败"))?;
+        let frame = frame.map_err(|_| transport_err("读取上传请求体失败"))?;
         let Ok(data) = frame.into_data() else {
             continue;
         };
@@ -1525,10 +1310,7 @@ async fn blob_put_route(
         }
         total = total.saturating_add(data.len() as u64);
         if total > max_blob {
-            return Err(KernelError::new(
-                ErrorCode::BlobTooLarge,
-                format!("blob 超过单文件上限 {max_blob} 字节"),
-            ));
+            fail! { KernelError::new(ErrorCode::BlobTooLarge, format!("blob 超过单文件上限 {max_blob} 字节"),) };
         }
         use tokio::io::AsyncWriteExt as _;
         file.write_all(&data)
@@ -1540,18 +1322,17 @@ async fn blob_put_route(
         .await
         .map_err(|err| KernelError::internal(format!("刷新上传暂存失败：{err}")))?;
     drop(file);
-
     let cas = state.cas.clone();
     let expected = sha256.to_string();
     let upload_path = temp_path.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         let upload = std::fs::File::open(&upload_path)
-            .map_err(|err| KernelError::internal(format!("打开上传暂存失败：{err}")))?;
+            .map_err(|err| internal_err(format!("打开上传暂存失败：{err}")))?;
         cas.put_reader(Some(profile_id), upload, Some(&expected))
             .map_err(KernelError::from)
     })
     .await
-    .map_err(|err| KernelError::internal(format!("上传校验任务失败：{err}")))?;
+    .map_err(|err| internal_err(format!("上传校验任务失败：{err}")))?;
     drop(guard);
     let outcome = outcome?;
     let info = BlobInfo {
@@ -1563,20 +1344,18 @@ async fn blob_put_route(
     };
     json_response(StatusCode::OK, &info)
 }
-
 fn json_response<T: serde::Serialize>(
     status: StatusCode,
     value: &T,
 ) -> Result<Response<ServeBody>, KernelError> {
-    let bytes = serde_json::to_vec(value)
-        .map_err(|err| KernelError::internal(format!("序列化响应失败：{err}")))?;
+    let bytes =
+        serde_json::to_vec(value).map_err(|err| internal_err(format!("序列化响应失败：{err}")))?;
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
         .body(ServeBody::full(bytes))
-        .map_err(|err| KernelError::internal(format!("构造 HTTP 响应失败：{err}")))
+        .map_err(|err| internal_err(format!("构造 HTTP 响应失败：{err}")))
 }
-
 fn error_response(err: &KernelError) -> Response<ServeBody> {
     let status =
         StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -1591,7 +1370,6 @@ fn error_response(err: &KernelError) -> Response<ServeBody> {
         .body(ServeBody::full(body))
         .unwrap_or_else(|_| Response::new(ServeBody::empty()))
 }
-
 fn method_not_allowed() -> Response<ServeBody> {
     Response::builder()
         .status(StatusCode::METHOD_NOT_ALLOWED)
@@ -1605,7 +1383,6 @@ fn method_not_allowed() -> Response<ServeBody> {
 mod tests {
     use super::*;
     use crate::kernel::store::{NewProfile, NewRun, RunKind, Store};
-
     #[test]
     fn run_state_counts_failure_keeps_last_successful_gauge() {
         let dir = std::env::temp_dir().join(format!("xxt-http-run-counts-{}", std::process::id()));
@@ -1642,7 +1419,6 @@ mod tests {
         let cache = Mutex::new(RunStateCounts::default());
         let first = cached_run_state_counts(&cache, &db);
         assert_eq!(first.running, 1);
-
         let missing = dir.join("missing").join("xxt.db");
         let second = cached_run_state_counts(&cache, &missing);
         assert_eq!(second, first, "读取失败时沿用上次成功值");

@@ -1,18 +1,14 @@
 //! 通知中心（`notice/pc/notice/getNoticeList`）解析。
-//!
-//! 列表接口的 `content` 就是正文全文，因此没有「取详情」这一步。`sendTime` 有三形态：
-//! 标准字符串、毫秒时间戳（整数）、数字字符串——统一归一成 `YYYY-MM-DD HH:MM`，
-//! 旧读侧 `_notice_time` 干的就是这件事（`xuexitong_mcp/cli.py:745-757`）。
 
 use serde_json::Value;
 
+use super::json;
 use crate::proto::endpoints;
 use crate::proto::error::ProtoError;
 use crate::proto::model::{DateTime, Notice, NoticePage};
 
 pub fn parse_notice_page(body: &str) -> Result<NoticePage, ProtoError> {
-    let root: Value = serde_json::from_str(body)
-        .map_err(|_| ProtoError::drift(endpoints::NOTICE_LIST.id, "响应不是 JSON"))?;
+    let root = json::parse(body, endpoints::NOTICE_LIST.id, "响应不是 JSON")?;
     if root.get("status").and_then(Value::as_bool) != Some(true) {
         let message = root
             .get("msg")
@@ -22,7 +18,7 @@ pub fn parse_notice_page(body: &str) -> Result<NoticePage, ProtoError> {
     }
     let page = root
         .get("notices")
-        .filter(|v| v.is_object())
+        .filter(|value| value.is_object())
         .ok_or_else(|| ProtoError::drift(endpoints::NOTICE_LIST.id, "缺 notices 对象"))?;
     let notices = page
         .get("list")
@@ -31,7 +27,7 @@ pub fn parse_notice_page(body: &str) -> Result<NoticePage, ProtoError> {
         .unwrap_or_default();
     Ok(NoticePage {
         notices,
-        last_id: text_field(page, "lastGetId"),
+        last_id: json::text(page.get("lastGetId")),
         last_page: page
             .get("lastPage")
             .and_then(Value::as_bool)
@@ -40,22 +36,20 @@ pub fn parse_notice_page(body: &str) -> Result<NoticePage, ProtoError> {
 }
 
 fn parse_notice(raw: &Value) -> Notice {
+    let sender = json::text(raw.get("createrName"));
     Notice {
-        title: text_field(raw, "title").trim().to_owned(),
-        sender: match text_field(raw, "createrName") {
-            sender if !sender.is_empty() => sender,
-            _ => text_field(raw, "sender"),
+        title: json::text(raw.get("title")).trim().to_owned(),
+        sender: if sender.is_empty() {
+            json::text(raw.get("sender"))
+        } else {
+            sender
         },
         time: notice_time(raw.get("sendTime")),
-        // `isread` 缺省按已读（`"1"`）处理：列表里只有明确写 `"0"` 的才算未读，
-        // 反过来的默认会让 `--unread` 把整页都算成未读。
-        unread: text_field(raw, "isread") == "0",
-        content: text_field(raw, "content"),
+        unread: json::text(raw.get("isread")) == "0",
+        content: json::text(raw.get("content")),
     }
 }
 
-/// `sendTime` 归一成 `YYYY-MM-DD HH:MM`：毫秒时间戳（整数或数字串）转本地时间，
-/// 字符串形态直接截到分钟。
 fn notice_time(value: Option<&Value>) -> String {
     match value {
         Some(Value::Number(number)) => number
@@ -79,12 +73,4 @@ fn notice_time(value: Option<&Value>) -> String {
 
 fn from_millis(millis: i64) -> String {
     DateTime::from_unix_secs(millis.div_euclid(1000)).iso_minute()
-}
-
-fn text_field(raw: &Value, key: &str) -> String {
-    match raw.get(key) {
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Number(number)) => number.to_string(),
-        _ => String::new(),
-    }
 }

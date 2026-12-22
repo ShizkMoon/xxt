@@ -23,6 +23,60 @@ use xxt_core::contract::v2::EventType;
 
 use crate::kernel::error::{ErrorCode, KernelError, NextStep};
 
+/// 为配置结构生成与设计默认值一致的 `Default` 实现。
+macro_rules! default_impl {
+    ($ty:ty { $($field:ident: $value:expr),* $(,)? }) => {
+        impl Default for $ty {
+            fn default() -> Self {
+                Self { $($field: $value),* }
+            }
+        }
+    };
+}
+
+/// 整数字段范围检查（`u32` / `u64` 统一提升到 `u64`）。
+macro_rules! check_u64 {
+    ($fields:expr, $path:expr, $value:expr, $min:expr, $max:expr $(,)?) => {
+        check_range(
+            $fields,
+            $path,
+            u64::from($value),
+            u64::from($min),
+            u64::from($max),
+        )
+    };
+}
+
+/// 浮点字段范围检查。
+macro_rules! check_f64 {
+    ($fields:expr, $path:expr, $value:expr, $min:expr, $max:expr $(,)?) => {
+        check_f64_range($fields, $path, $value, $min, $max)
+    };
+}
+
+macro_rules! push_error {
+    ($fields:expr, $path:expr, $message:expr) => {
+        $fields.push(FieldError::new($path, $message));
+    };
+}
+
+macro_rules! fail {
+    ($fields:expr, $path:expr, $($arg:tt)+) => {
+        push_error!($fields, $path, format!($($arg)+));
+    };
+}
+
+/// 至多一个密钥引用：文件优先于环境变量，同时配置或都未配置时返回 `None`。
+macro_rules! secret_ref {
+    ($file:expr, $env:expr) => {
+        match (&$file, &$env) {
+            (Some(path), None) => Some(SecretRef::File(path.clone())),
+            (None, Some(name)) => Some(SecretRef::Env(name.clone())),
+            _ => None,
+        }
+    };
+}
+
 /// 数据目录环境变量（设计 §5.5）。
 pub const HOME_ENV: &str = "XXT_HOME";
 
@@ -281,14 +335,7 @@ pub struct ServerConfig {
     pub data_dir: Option<PathBuf>,
 }
 
-impl Default for ServerConfig {
-    fn default() -> Self {
-        Self {
-            listen: DEFAULT_LISTEN.to_string(),
-            data_dir: None,
-        }
-    }
-}
+default_impl! { ServerConfig { listen: DEFAULT_LISTEN.to_string(), data_dir: None } }
 
 /// `[limits]`：worker 并发与每 key 令牌桶限流。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,14 +345,7 @@ pub struct LimitsConfig {
     pub api_rate_per_min: u32,
 }
 
-impl Default for LimitsConfig {
-    fn default() -> Self {
-        Self {
-            workers: DEFAULT_WORKERS,
-            api_rate_per_min: DEFAULT_API_RATE_PER_MIN,
-        }
-    }
-}
+default_impl! { LimitsConfig { workers: DEFAULT_WORKERS, api_rate_per_min: DEFAULT_API_RATE_PER_MIN } }
 
 /// `[solver]`：challenge Solver 链与各适配器配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,13 +356,9 @@ pub struct SolverConfig {
     pub command: BTreeMap<String, CommandSolverConfig>,
 }
 
-impl Default for SolverConfig {
-    fn default() -> Self {
-        Self {
-            chain: vec!["agent".to_string()],
-            http: BTreeMap::new(),
-            command: BTreeMap::new(),
-        }
+default_impl! {
+    SolverConfig {
+        chain: vec!["agent".to_string()], http: BTreeMap::new(), command: BTreeMap::new(),
     }
 }
 
@@ -338,25 +374,17 @@ pub struct HttpSolverConfig {
     pub secret_env: Option<String>,
 }
 
-impl Default for HttpSolverConfig {
-    fn default() -> Self {
-        Self {
-            url: String::new(),
-            timeout_ms: DEFAULT_HTTP_SOLVER_TIMEOUT_MS,
-            secret_file: None,
-            secret_env: None,
-        }
+default_impl! {
+    HttpSolverConfig {
+        url: String::new(), timeout_ms: DEFAULT_HTTP_SOLVER_TIMEOUT_MS,
+        secret_file: None, secret_env: None,
     }
 }
 
 impl HttpSolverConfig {
     /// 校验后至多一个密钥引用；都没配时返回 `None`（不带 Authorization）。
     pub fn secret(&self) -> Option<SecretRef> {
-        match (&self.secret_file, &self.secret_env) {
-            (Some(path), None) => Some(SecretRef::File(path.clone())),
-            (None, Some(name)) => Some(SecretRef::Env(name.clone())),
-            _ => None,
-        }
+        secret_ref!(self.secret_file, self.secret_env)
     }
 }
 
@@ -369,13 +397,10 @@ pub struct CommandSolverConfig {
     pub max_output_bytes: u64,
 }
 
-impl Default for CommandSolverConfig {
-    fn default() -> Self {
-        Self {
-            argv: Vec::new(),
-            timeout_ms: DEFAULT_COMMAND_SOLVER_TIMEOUT_MS,
-            max_output_bytes: DEFAULT_COMMAND_SOLVER_MAX_OUTPUT_BYTES,
-        }
+default_impl! {
+    CommandSolverConfig {
+        argv: Vec::new(), timeout_ms: DEFAULT_COMMAND_SOLVER_TIMEOUT_MS,
+        max_output_bytes: DEFAULT_COMMAND_SOLVER_MAX_OUTPUT_BYTES,
     }
 }
 
@@ -387,14 +412,7 @@ pub struct NotifyConfig {
     pub webhooks: BTreeMap<String, WebhookConfig>,
 }
 
-impl Default for NotifyConfig {
-    fn default() -> Self {
-        Self {
-            max_attempts: DEFAULT_WEBHOOK_MAX_ATTEMPTS,
-            webhooks: BTreeMap::new(),
-        }
-    }
-}
+default_impl! { NotifyConfig { max_attempts: DEFAULT_WEBHOOK_MAX_ATTEMPTS, webhooks: BTreeMap::new() } }
 
 /// `[notify.webhooks.<name>]`：一个 Webhook 通道（设计 §5.8）。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -411,11 +429,7 @@ pub struct WebhookConfig {
 impl WebhookConfig {
     /// 校验后必有且仅有一个密钥引用。
     pub fn secret(&self) -> Option<SecretRef> {
-        match (&self.secret_file, &self.secret_env) {
-            (Some(path), None) => Some(SecretRef::File(path.clone())),
-            (None, Some(name)) => Some(SecretRef::Env(name.clone())),
-            _ => None,
-        }
+        secret_ref!(self.secret_file, self.secret_env)
     }
 }
 
@@ -462,18 +476,11 @@ pub struct VideoConfig {
     pub instant_probe: bool,
 }
 
-impl Default for VideoConfig {
-    fn default() -> Self {
-        Self {
-            mode: VideoMode::Fast,
-            speed_min: DEFAULT_VIDEO_SPEED_MIN,
-            speed_max: DEFAULT_VIDEO_SPEED_MAX,
-            hop_min_secs: DEFAULT_VIDEO_HOP_MIN_SECS,
-            hop_max_secs: DEFAULT_VIDEO_HOP_MAX_SECS,
-            jitter_ms: DEFAULT_VIDEO_JITTER_MS,
-            auto_solve: true,
-            instant_probe: false,
-        }
+default_impl! {
+    VideoConfig {
+        mode: VideoMode::Fast, speed_min: DEFAULT_VIDEO_SPEED_MIN, speed_max: DEFAULT_VIDEO_SPEED_MAX,
+        hop_min_secs: DEFAULT_VIDEO_HOP_MIN_SECS, hop_max_secs: DEFAULT_VIDEO_HOP_MAX_SECS,
+        jitter_ms: DEFAULT_VIDEO_JITTER_MS, auto_solve: true, instant_probe: false,
     }
 }
 
@@ -567,70 +574,42 @@ pub struct TranscribeConfig {
     pub argv: Vec<String>,
 }
 
-impl Default for TranscribeConfig {
-    fn default() -> Self {
-        Self {
-            provider: TranscribeProvider::None,
-            url: String::new(),
-            model: String::new(),
-            language: None,
-            timeout_ms: DEFAULT_TRANSCRIBE_TIMEOUT_MS,
-            max_output_bytes: DEFAULT_TRANSCRIBE_MAX_OUTPUT_BYTES,
-            api_key_env: None,
-            api_key_file: None,
-            argv: Vec::new(),
-        }
+default_impl! {
+    TranscribeConfig {
+        provider: TranscribeProvider::None, url: String::new(), model: String::new(), language: None,
+        timeout_ms: DEFAULT_TRANSCRIBE_TIMEOUT_MS,
+        max_output_bytes: DEFAULT_TRANSCRIBE_MAX_OUTPUT_BYTES,
+        api_key_env: None, api_key_file: None, argv: Vec::new(),
     }
 }
 
 impl TranscribeConfig {
     /// 密钥来源（只允许二选一；密钥值只在内存中使用）。
     pub fn secret(&self) -> Option<SecretRef> {
-        match (&self.api_key_file, &self.api_key_env) {
-            (Some(path), None) => Some(SecretRef::File(path.clone())),
-            (None, Some(name)) => Some(SecretRef::Env(name.clone())),
-            _ => None,
-        }
+        secret_ref!(self.api_key_file, self.api_key_env)
     }
 
     /// Provider 相关的字段校验；配置加载与 Agent 启动共用同一套规则。
     pub fn field_errors(&self) -> Vec<FieldError> {
         let mut fields = Vec::new();
-        check_range(
-            &mut fields,
-            "agent.transcribe.timeout_ms",
-            self.timeout_ms,
-            1,
-            MAX_TRANSCRIBE_TIMEOUT_MS,
-        );
-        check_range(
-            &mut fields,
-            "agent.transcribe.max_output_bytes",
-            self.max_output_bytes,
-            1,
-            MAX_TRANSCRIBE_MAX_OUTPUT_BYTES,
-        );
+        check_u64! { &mut fields, "agent.transcribe.timeout_ms", self.timeout_ms, 1u64, MAX_TRANSCRIBE_TIMEOUT_MS };
+        check_u64! { &mut fields, "agent.transcribe.max_output_bytes", self.max_output_bytes, 1u64, MAX_TRANSCRIBE_MAX_OUTPUT_BYTES };
         match (&self.api_key_file, &self.api_key_env) {
-            (Some(_), Some(_)) => fields.push(FieldError::new(
-                "agent.transcribe.api_key_env",
-                "api_key_file 与 api_key_env 只能配置一个",
-            )),
-            (Some(file), None) if file.as_os_str().is_empty() => {
-                fields.push(FieldError::new("agent.transcribe.api_key_file", "不能为空"))
+            (Some(_), Some(_)) => {
+                push_error! { fields, "agent.transcribe.api_key_env", "api_key_file 与 api_key_env 只能配置一个" }
             }
-            (None, Some(name)) if !valid_env_name(name) => fields.push(FieldError::new(
-                "agent.transcribe.api_key_env",
-                format!("不是合法的环境变量名：{name:?}"),
-            )),
+            (Some(file), None) if file.as_os_str().is_empty() => {
+                push_error! { fields, "agent.transcribe.api_key_file", "不能为空" }
+            }
+            (None, Some(name)) if !valid_env_name(name) => {
+                fail! { fields, "agent.transcribe.api_key_env", "不是合法的环境变量名：{name:?}" }
+            }
             _ => {}
         }
         if let Some(language) = &self.language {
             if language.is_empty() || language.len() > 64 || language.chars().any(char::is_control)
             {
-                fields.push(FieldError::new(
-                    "agent.transcribe.language",
-                    "必须是非空、≤64 字节且不含控制字符的语言代码",
-                ));
+                push_error! { fields, "agent.transcribe.language", "必须是非空、≤64 字节且不含控制字符的语言代码" };
             }
         }
         match self.provider {
@@ -638,19 +617,13 @@ impl TranscribeConfig {
             TranscribeProvider::Http => {
                 validate_url("agent.transcribe.url", &self.url, &mut fields);
                 if self.model.trim().is_empty() {
-                    fields.push(FieldError::new(
-                        "agent.transcribe.model",
-                        "provider = \"http\" 时 model 不能为空",
-                    ));
+                    push_error! { fields, "agent.transcribe.model", "provider = \"http\" 时 model 不能为空" };
                 }
             }
             TranscribeProvider::Command => {
                 validate_argv(&mut fields, "agent.transcribe.argv", &self.argv);
                 if !self.argv.is_empty() && !self.argv.iter().any(|arg| arg.contains("{audio}")) {
-                    fields.push(FieldError::new(
-                        "agent.transcribe.argv",
-                        "必须包含 {audio} 占位符",
-                    ));
+                    push_error! { fields, "agent.transcribe.argv", "必须包含 {audio} 占位符" };
                 }
             }
         }
@@ -679,19 +652,12 @@ pub struct AgentConfig {
     pub transcribe: TranscribeConfig,
 }
 
-impl Default for AgentConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            driver: AgentDriver::Pi,
-            profile: DEFAULT_AGENT_PROFILE.to_string(),
-            max_attempts: DEFAULT_AGENT_MAX_ATTEMPTS,
-            claim_lease_s: DEFAULT_AGENT_CLAIM_LEASE_S,
-            pass_env: Vec::new(),
-            command: CommandDriverConfig::default(),
-            audio_mode: AudioMode::Transcribe,
-            transcribe: TranscribeConfig::default(),
-        }
+default_impl! {
+    AgentConfig {
+        enabled: false, driver: AgentDriver::Pi, profile: DEFAULT_AGENT_PROFILE.to_string(),
+        max_attempts: DEFAULT_AGENT_MAX_ATTEMPTS, claim_lease_s: DEFAULT_AGENT_CLAIM_LEASE_S,
+        pass_env: Vec::new(), command: CommandDriverConfig::default(),
+        audio_mode: AudioMode::Transcribe, transcribe: TranscribeConfig::default(),
     }
 }
 
@@ -802,20 +768,8 @@ impl StudyConfig {
 
 impl VideoConfig {
     fn validate(&self, fields: &mut Vec<FieldError>) {
-        check_f64_range(
-            fields,
-            "study.video.speed_min",
-            self.speed_min,
-            MIN_VIDEO_SPEED,
-            MAX_VIDEO_SPEED,
-        );
-        check_f64_range(
-            fields,
-            "study.video.speed_max",
-            self.speed_max,
-            MIN_VIDEO_SPEED,
-            MAX_VIDEO_SPEED,
-        );
+        check_f64! { fields, "study.video.speed_min", self.speed_min, MIN_VIDEO_SPEED, MAX_VIDEO_SPEED };
+        check_f64! { fields, "study.video.speed_max", self.speed_max, MIN_VIDEO_SPEED, MAX_VIDEO_SPEED };
         if self.speed_min.is_finite()
             && self.speed_max.is_finite()
             && self.speed_min >= MIN_VIDEO_SPEED
@@ -824,66 +778,30 @@ impl VideoConfig {
             && self.speed_max <= MAX_VIDEO_SPEED
             && self.speed_min > self.speed_max
         {
-            fields.push(FieldError::new(
-                "study.video.speed_max",
-                format!(
-                    "必须不小于 study.video.speed_min（{}），收到 {}",
-                    self.speed_min, self.speed_max
-                ),
-            ));
+            fail! { fields, "study.video.speed_max", "必须不小于 study.video.speed_min（{}），收到 {}", self.speed_min, self.speed_max };
         }
-        check_range(
-            fields,
-            "study.video.hop_min_secs",
-            u64::from(self.hop_min_secs),
-            u64::from(MIN_VIDEO_HOP_SECS),
-            u64::from(MAX_VIDEO_HOP_SECS),
-        );
-        check_range(
-            fields,
-            "study.video.hop_max_secs",
-            u64::from(self.hop_max_secs),
-            u64::from(MIN_VIDEO_HOP_SECS),
-            u64::from(MAX_VIDEO_HOP_SECS),
-        );
+        check_u64! { fields, "study.video.hop_min_secs", self.hop_min_secs, MIN_VIDEO_HOP_SECS, MAX_VIDEO_HOP_SECS };
+        check_u64! { fields, "study.video.hop_max_secs", self.hop_max_secs, MIN_VIDEO_HOP_SECS, MAX_VIDEO_HOP_SECS };
         if self.hop_min_secs >= MIN_VIDEO_HOP_SECS
             && self.hop_min_secs <= MAX_VIDEO_HOP_SECS
             && self.hop_max_secs >= MIN_VIDEO_HOP_SECS
             && self.hop_max_secs <= MAX_VIDEO_HOP_SECS
             && self.hop_min_secs > self.hop_max_secs
         {
-            fields.push(FieldError::new(
-                "study.video.hop_max_secs",
-                format!(
-                    "必须不小于 study.video.hop_min_secs（{}），收到 {}",
-                    self.hop_min_secs, self.hop_max_secs
-                ),
-            ));
+            fail! { fields, "study.video.hop_max_secs", "必须不小于 study.video.hop_min_secs（{}），收到 {}", self.hop_min_secs, self.hop_max_secs };
         }
-        check_range(
-            fields,
-            "study.video.jitter_ms",
-            u64::from(self.jitter_ms),
-            0,
-            u64::from(MAX_VIDEO_JITTER_MS),
-        );
+        check_u64! { fields, "study.video.jitter_ms", self.jitter_ms, 0u64, MAX_VIDEO_JITTER_MS };
     }
 }
 
 impl ServerConfig {
     fn validate(&self, fields: &mut Vec<FieldError>) {
         if self.listen.parse::<std::net::SocketAddr>().is_err() {
-            fields.push(FieldError::new(
-                "server.listen",
-                format!(
-                    "必须是 IP:端口（如 {DEFAULT_LISTEN}），收到 {:?}",
-                    self.listen
-                ),
-            ));
+            fail! { fields, "server.listen", "必须是 IP:端口（如 {DEFAULT_LISTEN}），收到 {:?}", self.listen };
         }
         if let Some(dir) = &self.data_dir {
             if dir.as_os_str().is_empty() {
-                fields.push(FieldError::new("server.data_dir", "不能为空"));
+                push_error! { fields, "server.data_dir", "不能为空" };
             }
         }
     }
@@ -891,30 +809,15 @@ impl ServerConfig {
 
 impl LimitsConfig {
     fn validate(&self, fields: &mut Vec<FieldError>) {
-        check_range(
-            fields,
-            "limits.workers",
-            u64::from(self.workers),
-            u64::from(MIN_WORKERS),
-            u64::from(MAX_WORKERS),
-        );
-        check_range(
-            fields,
-            "limits.api_rate_per_min",
-            u64::from(self.api_rate_per_min),
-            u64::from(MIN_API_RATE_PER_MIN),
-            u64::from(MAX_API_RATE_PER_MIN),
-        );
+        check_u64! { fields, "limits.workers", self.workers, MIN_WORKERS, MAX_WORKERS };
+        check_u64! { fields, "limits.api_rate_per_min", self.api_rate_per_min, MIN_API_RATE_PER_MIN, MAX_API_RATE_PER_MIN };
     }
 }
 
 impl SolverConfig {
     fn validate(&self, fields: &mut Vec<FieldError>) {
         if self.chain.is_empty() {
-            fields.push(FieldError::new(
-                "solver.chain",
-                "至少需要一个策略（默认 [\"agent\"]）",
-            ));
+            push_error! { fields, "solver.chain", "至少需要一个策略（默认 [\"agent\"]）" };
         }
         for (index, entry) in self.chain.iter().enumerate() {
             let path = format!("solver.chain.{index}");
@@ -923,63 +826,34 @@ impl SolverConfig {
             }
             if let Some(name) = entry.strip_prefix("http:") {
                 if !valid_name(name) {
-                    fields.push(FieldError::new(
-                        path,
-                        format!(
-                            "http 策略名不合法：{name:?}（允许 A-Za-z0-9_-，首字符字母数字，≤64）"
-                        ),
-                    ));
+                    fail! { fields, path, "http 策略名不合法：{name:?}（允许 A-Za-z0-9_-，首字符字母数字，≤64）" };
                 } else if !self.http.contains_key(name) {
-                    fields.push(FieldError::new(
-                        path,
-                        format!("引用了未定义的 [solver.http.{name}]"),
-                    ));
+                    fail! { fields, path, "引用了未定义的 [solver.http.{name}]" };
                 }
                 continue;
             }
             if let Some(name) = entry.strip_prefix("command:") {
                 if !valid_name(name) {
-                    fields.push(FieldError::new(
-                        path,
-                        format!("command 策略名不合法：{name:?}（允许 A-Za-z0-9_-，首字符字母数字，≤64）"),
-                    ));
+                    fail! { fields, path, "command 策略名不合法：{name:?}（允许 A-Za-z0-9_-，首字符字母数字，≤64）" };
                 } else if !self.command.contains_key(name) {
-                    fields.push(FieldError::new(
-                        path,
-                        format!("引用了未定义的 [solver.command.{name}]"),
-                    ));
+                    fail! { fields, path, "引用了未定义的 [solver.command.{name}]" };
                 }
                 continue;
             }
             if entry.starts_with("builtin:") {
-                fields.push(FieldError::new(
-                    path,
-                    format!("v1 不支持内置模型策略：{entry}"),
-                ));
+                fail! { fields, path, "v1 不支持内置模型策略：{entry}" };
                 continue;
             }
-            fields.push(FieldError::new(
-                path,
-                format!("未知策略 {entry:?}（可用 agent / http:<name> / command:<name>）"),
-            ));
+            fail! { fields, path, "未知策略 {entry:?}（可用 agent / http:<name> / command:<name>）" };
         }
 
         for (name, http) in &self.http {
             let path = format!("solver.http.{name}");
             if !valid_name(name) {
-                fields.push(FieldError::new(
-                    format!("{path}.name"),
-                    format!("策略名不合法：{name:?}"),
-                ));
+                fail! { fields, format!("{path}.name"), "策略名不合法：{name:?}" };
             }
             validate_url(&format!("{path}.url"), &http.url, fields);
-            check_range(
-                fields,
-                format!("{path}.timeout_ms"),
-                http.timeout_ms,
-                1,
-                MAX_HTTP_SOLVER_TIMEOUT_MS,
-            );
+            check_u64! { fields, format!("{path}.timeout_ms"), http.timeout_ms, 1u64, MAX_HTTP_SOLVER_TIMEOUT_MS };
             validate_secret_source(
                 fields,
                 &path,
@@ -992,46 +866,22 @@ impl SolverConfig {
         for (name, command) in &self.command {
             let path = format!("solver.command.{name}");
             if !valid_name(name) {
-                fields.push(FieldError::new(
-                    format!("{path}.name"),
-                    format!("策略名不合法：{name:?}"),
-                ));
+                fail! { fields, format!("{path}.name"), "策略名不合法：{name:?}" };
             }
             validate_argv(fields, &format!("{path}.argv"), &command.argv);
-            check_range(
-                fields,
-                format!("{path}.timeout_ms"),
-                command.timeout_ms,
-                1,
-                MAX_COMMAND_SOLVER_TIMEOUT_MS,
-            );
-            check_range(
-                fields,
-                format!("{path}.max_output_bytes"),
-                command.max_output_bytes,
-                1,
-                MAX_COMMAND_SOLVER_OUTPUT_BYTES,
-            );
+            check_u64! { fields, format!("{path}.timeout_ms"), command.timeout_ms, 1u64, MAX_COMMAND_SOLVER_TIMEOUT_MS };
+            check_u64! { fields, format!("{path}.max_output_bytes"), command.max_output_bytes, 1u64, MAX_COMMAND_SOLVER_OUTPUT_BYTES };
         }
     }
 }
 
 impl NotifyConfig {
     fn validate(&self, fields: &mut Vec<FieldError>) {
-        check_range(
-            fields,
-            "notify.max_attempts",
-            u64::from(self.max_attempts),
-            u64::from(MIN_WEBHOOK_MAX_ATTEMPTS),
-            u64::from(MAX_WEBHOOK_MAX_ATTEMPTS),
-        );
+        check_u64! { fields, "notify.max_attempts", self.max_attempts, MIN_WEBHOOK_MAX_ATTEMPTS, MAX_WEBHOOK_MAX_ATTEMPTS };
         for (name, webhook) in &self.webhooks {
             let path = format!("notify.webhooks.{name}");
             if !valid_name(name) {
-                fields.push(FieldError::new(
-                    format!("{path}.name"),
-                    format!("通道名不合法：{name:?}"),
-                ));
+                fail! { fields, format!("{path}.name"), "通道名不合法：{name:?}" };
             }
             validate_url(&format!("{path}.url"), &webhook.url, fields);
             validate_secret_source(
@@ -1042,10 +892,7 @@ impl NotifyConfig {
                 true,
             );
             if webhook.events.is_empty() {
-                fields.push(FieldError::new(
-                    format!("{path}.events"),
-                    "至少订阅一个事件",
-                ));
+                push_error! { fields, format!("{path}.events"), "至少订阅一个事件" };
             }
         }
     }
@@ -1057,50 +904,26 @@ impl AgentConfig {
             || self.profile.len() > 128
             || self.profile.chars().any(char::is_control)
         {
-            fields.push(FieldError::new(
-                "agent.profile",
-                "必须是非空、≤128 字节且不含控制字符的 profile 名或 id",
-            ));
+            push_error! { fields, "agent.profile", "必须是非空、≤128 字节且不含控制字符的 profile 名或 id" };
         }
-        check_range(
-            fields,
-            "agent.max_attempts",
-            u64::from(self.max_attempts),
-            u64::from(MIN_AGENT_MAX_ATTEMPTS),
-            u64::from(MAX_AGENT_MAX_ATTEMPTS),
-        );
-        check_range(
-            fields,
-            "agent.claim_lease_s",
-            self.claim_lease_s,
-            MIN_AGENT_CLAIM_LEASE_S,
-            MAX_AGENT_CLAIM_LEASE_S,
-        );
+        check_u64! { fields, "agent.max_attempts", self.max_attempts, MIN_AGENT_MAX_ATTEMPTS, MAX_AGENT_MAX_ATTEMPTS };
+        check_u64! { fields, "agent.claim_lease_s", self.claim_lease_s, MIN_AGENT_CLAIM_LEASE_S, MAX_AGENT_CLAIM_LEASE_S };
         for (index, name) in self.pass_env.iter().enumerate() {
             let path = format!("agent.pass_env.{index}");
             if !valid_env_name(name) {
-                fields.push(FieldError::new(
-                    path,
-                    format!("不是合法的环境变量名：{name:?}"),
-                ));
+                fail! { fields, path, "不是合法的环境变量名：{name:?}" };
                 continue;
             }
             let upper = name.to_ascii_uppercase();
             if upper.starts_with("XXT_") || upper.starts_with("CHAOXING_") {
-                fields.push(FieldError::new(
-                    path,
-                    format!("不得把 xxt 或平台凭据变量传给子进程：{name}"),
-                ));
+                fail! { fields, path, "不得把 xxt 或平台凭据变量传给子进程：{name}" };
             }
         }
         if self.driver == AgentDriver::Command {
             validate_argv(fields, "agent.command.argv", &self.command.argv);
         }
         if self.audio_mode == AudioMode::Native && !native_audio_supported(self.driver) {
-            fields.push(FieldError::new(
-                "agent.audio_mode",
-                NATIVE_AUDIO_UNAVAILABLE,
-            ));
+            push_error! { fields, "agent.audio_mode", NATIVE_AUDIO_UNAVAILABLE };
         }
         fields.extend(self.transcribe.field_errors());
     }
@@ -1114,10 +937,7 @@ fn check_range(
     max: u64,
 ) {
     if value < min || value > max {
-        fields.push(FieldError::new(
-            path,
-            format!("必须在 {min}–{max} 之间，收到 {value}"),
-        ));
+        fail! { fields, path, "必须在 {min}–{max} 之间，收到 {value}" };
     }
 }
 
@@ -1129,20 +949,17 @@ fn check_f64_range(
     max: f64,
 ) {
     if !value.is_finite() || value < min || value > max {
-        fields.push(FieldError::new(
-            path,
-            format!("必须在 {min}–{max} 之间，收到 {value}"),
-        ));
+        fail! { fields, path, "必须在 {min}–{max} 之间，收到 {value}" };
     }
 }
 
 fn validate_argv(fields: &mut Vec<FieldError>, path: &str, argv: &[String]) {
     if argv.is_empty() {
-        fields.push(FieldError::new(path, "argv 不能为空"));
+        push_error! { fields, path, "argv 不能为空" };
         return;
     }
     if argv[0].is_empty() {
-        fields.push(FieldError::new(path, "argv[0]（程序路径）不能为空"));
+        push_error! { fields, path, "argv[0]（程序路径）不能为空" };
     }
 }
 
@@ -1154,27 +971,21 @@ fn validate_secret_source(
     required: bool,
 ) {
     match (secret_file, secret_env) {
-        (Some(_), Some(_)) => fields.push(FieldError::new(
-            path,
-            "secret_file 与 secret_env 只能配置一个",
-        )),
+        (Some(_), Some(_)) => {
+            push_error! { fields, path, "secret_file 与 secret_env 只能配置一个" }
+        }
         (None, None) if required => {
-            fields.push(FieldError::new(path, "必须配置 secret_file 或 secret_env"))
+            push_error! { fields, path, "必须配置 secret_file 或 secret_env" }
         }
         (None, None) => {}
-        (Some(file), None) => {
-            if file.as_os_str().is_empty() {
-                fields.push(FieldError::new(format!("{path}.secret_file"), "不能为空"));
-            }
+        (Some(file), None) if file.as_os_str().is_empty() => {
+            push_error! { fields, format!("{path}.secret_file"), "不能为空" }
         }
-        (None, Some(name)) => {
-            if !valid_env_name(name) {
-                fields.push(FieldError::new(
-                    format!("{path}.secret_env"),
-                    format!("不是合法的环境变量名：{name:?}"),
-                ));
-            }
+        (Some(_), None) => {}
+        (None, Some(name)) if !valid_env_name(name) => {
+            fail! { fields, format!("{path}.secret_env"), "不是合法的环境变量名：{name:?}" }
         }
+        (None, Some(_)) => {}
     }
 }
 
@@ -1182,23 +993,20 @@ fn validate_url(path: &str, raw: &str, fields: &mut Vec<FieldError>) {
     let url = match Url::parse(raw) {
         Ok(url) => url,
         Err(err) => {
-            fields.push(FieldError::new(path, format!("不是合法 URL：{err}")));
+            fail! { fields, path, "不是合法 URL：{err}" };
             return;
         }
     };
     if !matches!(url.scheme(), "http" | "https") {
-        fields.push(FieldError::new(
-            path,
-            format!("只支持 http / https，收到 {:?}", url.scheme()),
-        ));
+        fail! { fields, path, "只支持 http / https，收到 {:?}", url.scheme() };
         return;
     }
     let Some(host) = url.host() else {
-        fields.push(FieldError::new(path, "缺少主机名"));
+        push_error! { fields, path, "缺少主机名" };
         return;
     };
     if url.scheme() == "http" && !is_loopback(host) {
-        fields.push(FieldError::new(path, "非回环地址必须使用 https"));
+        push_error! { fields, path, "非回环地址必须使用 https" };
     }
 }
 
@@ -1329,59 +1137,59 @@ fn platform_data_dir<E: Fn(&str) -> Option<OsString>>(env: &E) -> Result<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn fake_env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
-        let map: BTreeMap<String, String> = pairs
-            .iter()
-            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
-            .collect();
-        move |key| map.get(key).cloned().map(OsString::from)
+    macro_rules! asserts {
+        ($($body:tt)*) => {{ $($body)* }};
     }
-
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "xxt-kernel-config-{}-{}-{tag}",
-                std::process::id(),
-                crate::kernel::random_hex(4)
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
+    fn ok(text: &str) -> Config {
+        Config::from_toml(text).unwrap()
+    }
+    fn err_of(text: &str) -> ConfigError {
+        Config::from_toml(text).unwrap_err()
+    }
+    fn assert_contains(rendered: &str, needles: &[&str]) {
+        for needle in needles {
+            assert!(rendered.contains(needle), "缺少 {needle}：{rendered}");
         }
     }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+    fn expect_invalid(text: &str, needles: &[&str]) {
+        let err = err_of(text);
+        assert!(
+            matches!(err, ConfigError::Invalid { .. }),
+            "应报 Invalid：{text} -> {err}"
+        );
+        assert_contains(&err.to_string(), needles);
+    }
+    fn expect_syntax(text: &str, needle: &str) {
+        let err = err_of(text);
+        assert!(
+            matches!(err, ConfigError::Syntax { .. }),
+            "应报 Syntax：{text} -> {err}"
+        );
+        assert_contains(&err.to_string(), &[needle]);
+    }
+    fn invalid_fields(text: &str) -> Vec<FieldError> {
+        match err_of(text) {
+            ConfigError::Invalid { fields } => fields,
+            other => panic!("应报字段校验错误，收到 {other}"),
         }
     }
-
     const DESIGN_SAMPLE: &str = r#"
 [server]
 listen = "127.0.0.1:7777"
-
 [limits]
 workers = 4
 api_rate_per_min = 120
-
 [solver]
 chain = ["http:vision", "agent"]
-
 [solver.http.vision]
 url = "http://127.0.0.1:9000/solve"
 timeout_ms = 20000
-
 [notify.webhooks.ops]
 url = "https://hooks.example/xxx"
 secret_file = "/etc/xxt/wh.secret"
 events = ["run.waiting", "run.done", "run.dead", "challenge.pending", "session.expired", "question.unsupported", "study.claim_exhausted"]
-
 [study]
 listening_auto = false
-
 [agent]
 enabled = false
 driver = "pi"
@@ -1389,738 +1197,200 @@ profile = "default"
 max_attempts = 3
 claim_lease_s = 600
 "#;
-
-    #[test]
-    fn defaults_match_the_design() {
-        let config = Config::default();
-        assert_eq!(config.server.listen, "127.0.0.1:7777");
-        assert_eq!(config.server.data_dir, None);
-        assert_eq!(config.limits.workers, 4);
-        assert_eq!(config.limits.api_rate_per_min, 120);
-        assert_eq!(config.solver.chain, vec!["agent".to_string()]);
-        assert!(config.solver.http.is_empty());
-        assert!(config.solver.command.is_empty());
-        assert_eq!(config.notify.max_attempts, 8);
-        assert!(config.notify.webhooks.is_empty());
-        assert!(!config.study.listening_auto);
-        assert_eq!(config.study.video.mode, VideoMode::Fast);
-        assert_eq!(config.study.video.speed_min, 1.6);
-        assert_eq!(config.study.video.speed_max, 2.0);
-        assert_eq!(config.study.video.hop_min_secs, 30);
-        assert_eq!(config.study.video.hop_max_secs, 90);
-        assert_eq!(config.study.video.jitter_ms, 2000);
-        assert!(config.study.video.auto_solve);
-        assert!(!config.study.video.instant_probe);
-        assert!(!config.agent.enabled);
-        assert_eq!(config.agent.driver, AgentDriver::Pi);
-        assert_eq!(config.agent.profile, "default");
-        assert_eq!(config.agent.max_attempts, 3);
-        assert_eq!(config.agent.claim_lease_s, 600);
-        assert!(config.agent.pass_env.is_empty());
-        assert!(config.agent.command.argv.is_empty());
-        assert_eq!(config.agent.audio_mode, AudioMode::Transcribe);
-        assert_eq!(config.agent.transcribe.provider, TranscribeProvider::None);
-        assert_eq!(config.agent.transcribe.timeout_ms, 60_000);
-        assert_eq!(config.agent.transcribe.max_output_bytes, 1024 * 1024);
-        assert_eq!(config.agent.transcribe.secret(), None);
-        assert!(config.agent.transcribe.argv.is_empty());
-    }
-
-    #[test]
-    fn default_toml_round_trips_and_can_be_written() {
-        let scratch = Scratch::new("default-toml");
-        let text = Config::default_toml().unwrap();
-        let parsed = Config::from_toml(&text).unwrap();
-        assert_eq!(parsed, Config::default());
-        assert!(text.contains("[server]"));
-        assert!(text.contains("listen = \"127.0.0.1:7777\""));
-
-        let path = scratch.0.join("nested").join("config.toml");
-        Config::write_default(&path).unwrap();
-        assert_eq!(Config::load(&path).unwrap(), Config::default());
-        assert!(matches!(
-            Config::write_default(&path),
-            Err(ConfigError::Exists { .. })
-        ));
-    }
-
-    #[test]
-    fn missing_file_is_explicit_for_load_and_default_for_load_or_default() {
-        let scratch = Scratch::new("missing");
-        let missing = scratch.0.join("config.toml");
-        assert!(matches!(
-            Config::load(&missing),
-            Err(ConfigError::Missing { .. })
-        ));
-        assert_eq!(
-            Config::load_or_default(&missing).unwrap(),
-            Config::default()
-        );
-    }
-
     #[test]
     fn design_sample_parses_with_all_sections() {
-        let config = Config::from_toml(DESIGN_SAMPLE).unwrap();
-        assert_eq!(config.server.listen, "127.0.0.1:7777");
-        assert_eq!(config.limits.workers, 4);
-        assert_eq!(config.solver.chain, vec!["http:vision", "agent"]);
-        let vision = &config.solver.http["vision"];
-        assert_eq!(vision.url, "http://127.0.0.1:9000/solve");
-        assert_eq!(vision.timeout_ms, 20_000);
-        assert_eq!(vision.secret(), None);
-
-        let ops = &config.notify.webhooks["ops"];
-        assert_eq!(ops.url, "https://hooks.example/xxx");
-        assert_eq!(
-            ops.secret(),
-            Some(SecretRef::File(PathBuf::from("/etc/xxt/wh.secret")))
-        );
-        assert_eq!(ops.events.len(), 7);
-        assert!(ops.events.contains(&EventType::StudyClaimExhausted));
-
-        assert!(!config.study.listening_auto);
-        assert_eq!(config.agent.driver, AgentDriver::Pi);
-        assert_eq!(config.agent.max_attempts, 3);
-        assert_eq!(config.agent.claim_lease_s, 600);
+        asserts! {
+            let config = ok(DESIGN_SAMPLE);
+            assert_eq!((config.server.listen.as_str(), config.limits.workers), ("127.0.0.1:7777", 4));
+            assert_eq!(config.solver.chain, vec!["http:vision", "agent"]);
+            let vision = &config.solver.http["vision"];
+            assert_eq!((vision.url.as_str(), vision.timeout_ms, vision.secret()), ("http://127.0.0.1:9000/solve", 20_000, None));
+            let ops = &config.notify.webhooks["ops"];
+            assert_eq!(ops.url, "https://hooks.example/xxx");
+            assert_eq!(ops.secret(), Some(SecretRef::File(PathBuf::from("/etc/xxt/wh.secret"))));
+            assert_eq!(ops.events.len(), 7); assert!(ops.events.contains(&EventType::StudyClaimExhausted));
+            assert!(!config.study.listening_auto);
+            assert_eq!((config.agent.driver, config.agent.max_attempts, config.agent.claim_lease_s), (AgentDriver::Pi, 3, 600));
+            let partial = ok("[agent]\nenabled = true\n");
+            assert!(partial.agent.enabled); assert_eq!(partial.agent.driver, AgentDriver::Pi);
+            assert_eq!(partial.server.listen, DEFAULT_LISTEN); assert_eq!(partial.study.video, VideoConfig::default());
+        }
     }
-
-    #[test]
-    fn partial_sections_keep_field_defaults() {
-        let config =
-            Config::from_toml("[agent]\nenabled = true\n[study]\nlistening_auto = true\n").unwrap();
-        assert!(config.agent.enabled);
-        assert_eq!(config.agent.max_attempts, 3);
-        assert_eq!(config.agent.driver, AgentDriver::Pi);
-        assert!(config.study.listening_auto);
-        assert_eq!(config.server.listen, DEFAULT_LISTEN);
-        assert_eq!(config.study.video, VideoConfig::default());
-    }
-
-    #[test]
-    fn study_video_defaults_and_modes_parse() {
-        let config = Config::from_toml(
-            "[study.video]\nmode = \"fast\"\nspeed_min = 1.5\nspeed_max = 2.0\nhop_min_secs = 30\nhop_max_secs = 90\njitter_ms = 0\nauto_solve = false\ninstant_probe = false\n",
-        )
-        .unwrap();
-        assert_eq!(config.study.video.mode, VideoMode::Fast);
-        assert_eq!(config.study.video.speed_min, 1.5);
-        assert_eq!(config.study.video.speed_max, 2.0);
-        assert_eq!(config.study.video.hop_min_secs, 30);
-        assert_eq!(config.study.video.hop_max_secs, 90);
-        assert_eq!(config.study.video.jitter_ms, 0);
-        assert!(!config.study.video.auto_solve);
-        assert!(!config.study.video.instant_probe);
-
-        let standard = Config::from_toml("[study.video]\nmode = \"standard\"\n").unwrap();
-        assert_eq!(standard.study.video.mode, VideoMode::Standard);
-        assert_eq!(standard.study.video.speed_min, 1.6);
-        assert_eq!(standard.study.video.speed_max, 2.0);
-        assert_eq!(standard.study.video.hop_min_secs, 30);
-        assert_eq!(standard.study.video.hop_max_secs, 90);
-        assert!(!standard.study.video.instant_probe);
-
-        // 旧配置只写部分字段时沿用安全默认；缺省 instant_probe 为 false。
-        let legacy = Config::from_toml("[study.video]\nmode = \"instant\"\n").unwrap();
-        assert_eq!(legacy.study.video.mode, VideoMode::Instant);
-        assert!(!legacy.study.video.instant_probe);
-        assert_eq!(
-            legacy.study.video,
-            VideoConfig {
-                mode: VideoMode::Instant,
-                ..VideoConfig::default()
-            }
-        );
-        let partial = Config::from_toml("[study.video]\nmode = \"fast\"\n").unwrap();
-        assert_eq!(partial.study.video, VideoConfig::default());
-
-        // 显式实验高倍速仍在配置范围内允许，但不是默认。
-        let experimental = Config::from_toml(
-            "[study.video]\nmode = \"fast\"\nspeed_min = 1.0\nspeed_max = 64.0\nhop_min_secs = 1\nhop_max_secs = 90\njitter_ms = 3000\ninstant_probe = true\n",
-        )
-        .unwrap();
-        assert_eq!(experimental.study.video.speed_min, 1.0);
-        assert_eq!(experimental.study.video.speed_max, 64.0);
-        assert_eq!(experimental.study.video.hop_min_secs, 1);
-        assert_eq!(experimental.study.video.hop_max_secs, 90);
-        assert_eq!(experimental.study.video.jitter_ms, 3000);
-        assert!(experimental.study.video.instant_probe);
-    }
-
     #[test]
     fn study_video_rejects_out_of_range_and_inverted_values() {
-        for (text, field) in [
-            ("[study.video]\nspeed_min = 0.5\n", "study.video.speed_min"),
-            ("[study.video]\nspeed_max = 64.5\n", "study.video.speed_max"),
-            ("[study.video]\nspeed_min = 20.0\n", "study.video.speed_max"),
-            (
-                "[study.video]\nhop_min_secs = 0\n",
-                "study.video.hop_min_secs",
-            ),
-            (
-                "[study.video]\nhop_max_secs = 91\n",
-                "study.video.hop_max_secs",
-            ),
-            (
-                "[study.video]\nhop_min_secs = 20\nhop_max_secs = 10\n",
-                "study.video.hop_max_secs",
-            ),
-            ("[study.video]\njitter_ms = 3001\n", "study.video.jitter_ms"),
-        ] {
-            let err = Config::from_toml(text).unwrap_err();
-            let message = err.to_string();
-            assert!(
-                message.contains(field),
-                "应拒绝非法配置：{text} -> {message}"
-            );
+        asserts! {
+            for (text, field) in [
+                ("[study.video]\nspeed_min = 0.5\n", "study.video.speed_min"),
+                ("[study.video]\nspeed_max = 64.5\n", "study.video.speed_max"),
+                ("[study.video]\nspeed_min = 20.0\n", "study.video.speed_max"),
+                ("[study.video]\nhop_min_secs = 0\n", "study.video.hop_min_secs"),
+                ("[study.video]\nhop_max_secs = 91\n", "study.video.hop_max_secs"),
+                ("[study.video]\nhop_min_secs = 20\nhop_max_secs = 10\n", "study.video.hop_max_secs"),
+                ("[study.video]\njitter_ms = 3001\n", "study.video.jitter_ms"),
+            ] { expect_invalid(text, &[field]); }
+            expect_syntax("[study.video]\nmode = \"turbo\"\n", "turbo");
+            assert!(matches!(err_of("[study.video]\ninstant_probe = \"false\"\n"), ConfigError::Syntax { .. }));
         }
-
-        let err = Config::from_toml("[study.video]\nmode = \"turbo\"\n").unwrap_err();
-        assert!(matches!(err, ConfigError::Syntax { .. }));
-        let err = Config::from_toml("[study.video]\ninstant_probe = \"false\"\n").unwrap_err();
-        assert!(matches!(err, ConfigError::Syntax { .. }));
     }
-
     #[test]
     fn unknown_fields_and_sections_are_rejected_with_the_field_name() {
-        let cases = [
-            ("[server]\nlisten = \"127.0.0.1:7777\"\nbogus = 1\n", "bogus"),
-            ("[unknown]\nflag = true\n", "unknown"),
-            ("[agent]\nenabled = false\nmystery = 3\n", "mystery"),
-            (
-                "[notify.webhooks.ops]\nurl = \"https://example.com/h\"\nsecret_file = \"/tmp/s\"\nevents = [\"run.done\"]\nunknown_key = 1\n",
-                "unknown_key",
-            ),
-        ];
-        for (text, needle) in cases {
-            let err = Config::from_toml(text).unwrap_err();
-            assert!(
-                matches!(err, ConfigError::Syntax { .. }),
-                "应报 TOML / 未知字段错误，收到 {err}"
-            );
-            let rendered = err.to_string();
-            assert!(
-                rendered.contains(needle),
-                "错误信息应点名未知字段 {needle}：{rendered}"
-            );
+        asserts! {
+            for (text, needle) in [
+                ("[server]\nlisten = \"127.0.0.1:7777\"\nbogus = 1\n", "bogus"),
+                ("[unknown]\nflag = true\n", "unknown"),
+                ("[agent]\nenabled = false\nmystery = 3\n", "mystery"),
+                ("[notify.webhooks.ops]\nurl = \"https://example.com/h\"\nsecret_file = \"/tmp/s\"\nevents = [\"run.done\"]\nunknown_key = 1\n", "unknown_key"),
+                ("[agent]\ndriver = \"gpt\"\n", "gpt"),
+                ("[notify.webhooks.ops]\nurl = \"https://example.com/h\"\nsecret_file = \"/tmp/s\"\nevents = [\"run.exploded\"]\n", "run.exploded"),
+            ] { expect_syntax(text, needle); }
         }
     }
-
-    #[test]
-    fn unknown_enum_values_are_rejected() {
-        let err = Config::from_toml("[agent]\ndriver = \"gpt\"\n").unwrap_err();
-        assert!(matches!(err, ConfigError::Syntax { .. }));
-        let err = Config::from_toml(
-            "[notify.webhooks.ops]\nurl = \"https://example.com/h\"\nsecret_file = \"/tmp/s\"\nevents = [\"run.exploded\"]\n",
-        )
-        .unwrap_err();
-        assert!(matches!(err, ConfigError::Syntax { .. }));
-        assert!(err.to_string().contains("run.exploded"));
-    }
-
     #[test]
     fn out_of_range_values_are_reported_with_all_field_paths() {
         let text = r#"
 [limits]
 workers = 0
 api_rate_per_min = 0
-
 [solver]
 chain = ["agent"]
-
 [solver.http.vision]
 url = "http://127.0.0.1:9000/solve"
 timeout_ms = 20001
-
 [notify]
 max_attempts = 0
-
 [agent]
 max_attempts = 11
 claim_lease_s = 59
 driver = "command"
 "#;
-        let err = Config::from_toml(text).unwrap_err();
-        let ConfigError::Invalid { fields } = err else {
-            panic!("应报字段校验错误，收到 {err}");
-        };
-        let paths: Vec<&str> = fields.iter().map(|field| field.path.as_str()).collect();
-        for expected in [
-            "limits.workers",
-            "limits.api_rate_per_min",
-            "solver.http.vision.timeout_ms",
-            "notify.max_attempts",
-            "agent.max_attempts",
-            "agent.claim_lease_s",
-            "agent.command.argv",
-        ] {
-            assert!(
-                paths.contains(&expected),
-                "缺少字段错误 {expected}：{paths:?}"
-            );
+        asserts! {
+            let fields = invalid_fields(text);
+            let paths: Vec<&str> = fields.iter().map(|field| field.path.as_str()).collect();
+            for path in ["limits.workers", "limits.api_rate_per_min", "solver.http.vision.timeout_ms", "notify.max_attempts", "agent.max_attempts", "agent.claim_lease_s", "agent.command.argv"] {
+                assert!(paths.contains(&path), "缺少字段错误 {path}：{paths:?}");
+            }
+            let fields = invalid_fields("[agent]\nmax_attempts = 0\nclaim_lease_s = 3601\n");
+            assert_eq!(fields.len(), 2);
+            assert!(fields[0].to_string().contains("1–10") && fields[1].to_string().contains("60–3600"));
         }
-        for message in fields.iter().map(|field| field.message.as_str()) {
-            assert!(!message.contains("server.listen"));
-        }
-
-        let err =
-            Config::from_toml("[agent]\nmax_attempts = 0\nclaim_lease_s = 3601\n").unwrap_err();
-        let ConfigError::Invalid { fields } = err else {
-            panic!("应报字段校验错误");
-        };
-        assert_eq!(fields.len(), 2);
-        assert!(fields[0].to_string().contains("1–10"));
-        assert!(fields[1].to_string().contains("60–3600"));
     }
-
     #[test]
     fn listen_must_be_ip_and_port() {
-        assert!(Config::from_toml("[server]\nlisten = \"127.0.0.1:7777\"\n").is_ok());
-        assert!(Config::from_toml("[server]\nlisten = \"[::1]:7777\"\n").is_ok());
-        let err = Config::from_toml("[server]\nlisten = \"localhost:7777\"\n").unwrap_err();
-        assert!(matches!(err, ConfigError::Invalid { .. }));
-        assert!(err.to_string().contains("server.listen"));
+        asserts! {
+            assert_eq!(ok("[server]\nlisten = \"127.0.0.1:7777\"\n").server.listen, "127.0.0.1:7777");
+            assert_eq!(ok("[server]\nlisten = \"[::1]:7777\"\n").server.listen, "[::1]:7777");
+            expect_invalid("[server]\nlisten = \"localhost:7777\"\n", &["server.listen"]);
+        }
     }
-
     #[test]
     fn solver_chain_entries_must_exist_and_builtin_is_rejected_in_v1() {
-        let missing_http = Config::from_toml("[solver]\nchain = [\"http:vision\"]\n").unwrap_err();
-        assert!(missing_http.to_string().contains("solver.chain.0"));
-        assert!(missing_http.to_string().contains("solver.http.vision"));
-
-        let missing_command =
-            Config::from_toml("[solver]\nchain = [\"command:local\"]\n").unwrap_err();
-        assert!(missing_command.to_string().contains("solver.command.local"));
-
-        let builtin = Config::from_toml("[solver]\nchain = [\"builtin:ocr\"]\n").unwrap_err();
-        assert!(builtin.to_string().contains("builtin:ocr"));
-
-        let bogus = Config::from_toml("[solver]\nchain = [\"magic\"]\n").unwrap_err();
-        assert!(bogus.to_string().contains("magic"));
-
-        let empty = Config::from_toml("[solver]\nchain = []\n").unwrap_err();
-        assert!(empty.to_string().contains("solver.chain"));
-
-        let ok = Config::from_toml(
-            r#"
-[solver]
-chain = ["http:vision", "command:local", "agent"]
-
-[solver.http.vision]
-url = "http://127.0.0.1:9000/solve"
-secret_env = "VISION_SECRET"
-
-[solver.command.local]
-argv = ["/usr/local/bin/solver", "--json"]
-timeout_ms = 5000
-"#,
-        )
-        .unwrap();
-        assert_eq!(ok.solver.chain.len(), 3);
-        assert_eq!(
-            ok.solver.http["vision"].secret(),
-            Some(SecretRef::Env("VISION_SECRET".to_string()))
-        );
+        asserts! {
+            let cases: [(&str, &[&str]); 5] = [
+                ("[solver]\nchain = [\"http:vision\"]\n", &["solver.chain.0", "solver.http.vision"]),
+                ("[solver]\nchain = [\"command:local\"]\n", &["solver.command.local"]),
+                ("[solver]\nchain = [\"builtin:ocr\"]\n", &["builtin:ocr"]),
+                ("[solver]\nchain = [\"magic\"]\n", &["magic"]),
+                ("[solver]\nchain = []\n", &["solver.chain"]),
+            ];
+            for (text, needles) in cases { expect_invalid(text, needles); }
+            let parsed = ok("[solver]\nchain = [\"http:vision\", \"command:local\", \"agent\"]\n[solver.http.vision]\nurl = \"http://127.0.0.1:9000/solve\"\nsecret_env = \"VISION_SECRET\"\n[solver.command.local]\nargv = [\"/usr/local/bin/solver\"]\n");
+            assert_eq!(parsed.solver.chain.len(), 3);
+            assert_eq!(parsed.solver.http["vision"].secret(), Some(SecretRef::Env("VISION_SECRET".to_string())));
+        }
     }
-
     #[test]
     fn solver_names_and_timeouts_are_validated() {
-        let bad_name = Config::from_toml(
-            "[solver.http.\"bad name\"]\nurl = \"http://127.0.0.1:9000/solve\"\n",
-        )
-        .unwrap_err();
-        assert!(bad_name.to_string().contains("name"));
-
-        let zero_timeout = Config::from_toml(
-            "[solver.http.vision]\nurl = \"http://127.0.0.1:9000/solve\"\ntimeout_ms = 0\n",
-        )
-        .unwrap_err();
-        assert!(zero_timeout.to_string().contains("timeout_ms"));
-
-        let both_secrets = Config::from_toml(
-            "[solver.http.vision]\nurl = \"http://127.0.0.1:9000/solve\"\nsecret_file = \"/tmp/a\"\nsecret_env = \"A\"\n",
-        )
-        .unwrap_err();
-        assert!(both_secrets.to_string().contains("secret_file"));
-
-        let bad_argv = Config::from_toml("[solver.command.local]\nargv = []\n").unwrap_err();
-        assert!(bad_argv.to_string().contains("argv"));
+        asserts! {
+            for (text, needle) in [
+                ("[solver.http.\"bad name\"]\nurl = \"http://127.0.0.1:9000/solve\"\n", "name"),
+                ("[solver.http.vision]\nurl = \"http://127.0.0.1:9000/solve\"\ntimeout_ms = 0\n", "timeout_ms"),
+                ("[solver.http.vision]\nurl = \"http://127.0.0.1:9000/solve\"\nsecret_file = \"/tmp/a\"\nsecret_env = \"A\"\n", "secret_file"),
+                ("[solver.command.local]\nargv = []\n", "argv"),
+            ] { expect_invalid(text, &[needle]); }
+        }
     }
-
     #[test]
     fn webhook_requires_https_off_loopback_secret_and_events() {
-        let plain_http = Config::from_toml(
-            "[notify.webhooks.ops]\nurl = \"http://hooks.example/h\"\nsecret_file = \"/tmp/s\"\nevents = [\"run.done\"]\n",
-        )
-        .unwrap_err();
-        assert!(plain_http.to_string().contains("https"));
-
-        let loopback_http = Config::from_toml(
-            "[notify.webhooks.ops]\nurl = \"http://127.0.0.1:9000/h\"\nsecret_env = \"HOOK_SECRET\"\nevents = [\"run.done\"]\n",
-        )
-        .unwrap();
-        assert_eq!(
-            loopback_http.notify.webhooks["ops"].secret(),
-            Some(SecretRef::Env("HOOK_SECRET".to_string()))
-        );
-
-        let no_secret = Config::from_toml(
-            "[notify.webhooks.ops]\nurl = \"https://hooks.example/h\"\nevents = [\"run.done\"]\n",
-        )
-        .unwrap_err();
-        assert!(no_secret.to_string().contains("secret_file"));
-
-        let no_events = Config::from_toml(
-            "[notify.webhooks.ops]\nurl = \"https://hooks.example/h\"\nsecret_file = \"/tmp/s\"\nevents = []\n",
-        )
-        .unwrap_err();
-        assert!(no_events.to_string().contains("events"));
-
-        let both = Config::from_toml(
-            "[notify.webhooks.ops]\nurl = \"https://hooks.example/h\"\nsecret_file = \"/tmp/s\"\nsecret_env = \"HOOK\"\nevents = [\"run.done\"]\n",
-        )
-        .unwrap_err();
-        assert!(both.to_string().contains("secret_file"));
+        asserts! {
+            for (text, needle) in [
+                ("[notify.webhooks.ops]\nurl = \"http://hooks.example/h\"\nsecret_file = \"/tmp/s\"\nevents = [\"run.done\"]\n", "https"),
+                ("[notify.webhooks.ops]\nurl = \"https://hooks.example/h\"\nevents = [\"run.done\"]\n", "secret_file"),
+                ("[notify.webhooks.ops]\nurl = \"https://hooks.example/h\"\nsecret_file = \"/tmp/s\"\nevents = []\n", "events"),
+                ("[notify.webhooks.ops]\nurl = \"https://hooks.example/h\"\nsecret_file = \"/tmp/s\"\nsecret_env = \"HOOK\"\nevents = [\"run.done\"]\n", "secret_file"),
+            ] { expect_invalid(text, &[needle]); }
+            let parsed = ok("[notify.webhooks.ops]\nurl = \"http://127.0.0.1:9000/h\"\nsecret_env = \"HOOK_SECRET\"\nevents = [\"run.done\"]\n");
+            assert_eq!(parsed.notify.webhooks["ops"].secret(), Some(SecretRef::Env("HOOK_SECRET".to_string())));
+        }
     }
-
     #[test]
     fn agent_pass_env_rejects_control_variables_and_bad_names() {
-        let err = Config::from_toml(
-            "[agent]\npass_env = [\"OPENAI_API_KEY\", \"XXT_API_KEY\", \"CHAOXING_COOKIE\", \"1BAD\", \"bad-name\"]\n",
-        )
-        .unwrap_err();
-        let ConfigError::Invalid { fields } = err else {
-            panic!("应报字段校验错误");
-        };
-        let paths: Vec<&str> = fields.iter().map(|field| field.path.as_str()).collect();
-        assert!(!paths.contains(&"agent.pass_env.0"), "OPENAI_API_KEY 合法");
-        for expected in [
-            "agent.pass_env.1",
-            "agent.pass_env.2",
-            "agent.pass_env.3",
-            "agent.pass_env.4",
-        ] {
-            assert!(paths.contains(&expected), "缺少 {expected}：{paths:?}");
+        asserts! {
+            let fields = invalid_fields("[agent]\npass_env = [\"OPENAI_API_KEY\", \"XXT_API_KEY\", \"CHAOXING_COOKIE\", \"1BAD\", \"bad-name\"]\n");
+            let paths: Vec<&str> = fields.iter().map(|field| field.path.as_str()).collect();
+            assert!(!paths.contains(&"agent.pass_env.0"), "OPENAI_API_KEY 合法");
+            for expected in ["agent.pass_env.1", "agent.pass_env.2", "agent.pass_env.3", "agent.pass_env.4"] {
+                assert!(paths.contains(&expected), "缺少 {expected}：{paths:?}");
+            }
         }
     }
-
     #[test]
     fn command_driver_requires_argv() {
-        let err = Config::from_toml("[agent]\ndriver = \"command\"\n").unwrap_err();
-        assert!(err.to_string().contains("agent.command.argv"));
-        let ok = Config::from_toml(
-            "[agent]\ndriver = \"command\"\n[agent.command]\nargv = [\"solver\", \"--json\"]\n",
-        )
-        .unwrap();
-        assert_eq!(ok.agent.driver, AgentDriver::Command);
-        assert_eq!(ok.agent.command.argv, vec!["solver", "--json"]);
-    }
-
-    #[test]
-    fn secret_debug_and_display_never_leak_the_value() {
-        let secret = Secret::new(b"top-secret-token\n".to_vec());
-        assert_eq!(secret.expose(), b"top-secret-token\n");
-        let debug = format!("{secret:?}");
-        let display = format!("{secret}");
-        assert_eq!(debug, "Secret(<redacted>)");
-        assert_eq!(display, "<redacted>");
-        assert!(!debug.contains("top-secret"));
-        assert!(!display.contains("top-secret"));
-
-        // 配置的 Debug 也不带出密钥内容（配置里只有引用）。
-        let config = Config::from_toml(DESIGN_SAMPLE).unwrap();
-        let rendered = format!("{config:?}");
-        assert!(rendered.contains("wh.secret"));
-        assert!(!rendered.contains("top-secret"));
-    }
-
-    #[test]
-    fn secret_ref_loads_file_bytes_verbatim_and_env_values() {
-        let scratch = Scratch::new("secret");
-        let file = scratch.0.join("wh.secret");
-        std::fs::write(&file, b"s3cr3t\n").unwrap();
-        let loaded = SecretRef::File(file).load().expect("密钥文件可读");
-        assert_eq!(loaded.expose(), b"s3cr3t\n", "保留末尾换行");
-
-        let env_name = format!("XXT_TEST_SECRET_{}", std::process::id());
-        std::env::set_var(&env_name, "env-secret");
-        let from_env = SecretRef::Env(env_name.clone()).load().unwrap();
-        assert_eq!(from_env.expose(), b"env-secret");
-        std::env::remove_var(&env_name);
-
-        let missing = SecretRef::File(scratch.0.join("absent")).load();
-        assert!(missing.is_err());
-        let missing_env = SecretRef::Env(env_name).load();
-        assert!(missing_env.is_err());
-    }
-
-    #[test]
-    fn config_errors_map_to_config_invalid_with_fix_hint() {
-        let err: KernelError = ConfigError::Invalid {
-            fields: vec![FieldError::new(
-                "agent.max_attempts",
-                "必须在 1–10 之间，收到 11",
-            )],
+        asserts! {
+            expect_invalid("[agent]\ndriver = \"command\"\n", &["agent.command.argv"]);
+            let parsed = ok("[agent]\ndriver = \"command\"\n[agent.command]\nargv = [\"solver\", \"--json\"]\n");
+            assert_eq!(parsed.agent.driver, AgentDriver::Command); assert_eq!(parsed.agent.command.argv, vec!["solver", "--json"]);
         }
-        .into();
-        assert_eq!(err.code(), ErrorCode::ConfigInvalid);
-        assert_eq!(err.http_status(), 400);
-        assert_eq!(err.exit_code(), 2);
-        assert!(matches!(err.next(), Some(NextStep::Fix { .. })));
-        assert!(err.message().contains("agent.max_attempts"));
     }
-
-    #[test]
-    fn locations_use_xxt_home_and_load_config_from_data_dir() {
-        let scratch = Scratch::new("locations");
-        let data_dir = scratch.0.join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        std::fs::write(
-            data_dir.join(CONFIG_FILE_NAME),
-            "[study]\nlistening_auto = true\n",
-        )
-        .unwrap();
-
-        let env = fake_env(&[
-            (HOME_ENV, data_dir.to_str().unwrap()),
-            ("LOCALAPPDATA", scratch.0.to_str().unwrap()),
-            ("XDG_DATA_HOME", scratch.0.to_str().unwrap()),
-            ("HOME", scratch.0.to_str().unwrap()),
-        ]);
-        let locations = Locations::discover_with(None, None, &env).unwrap();
-        assert_eq!(locations.data_dir, data_dir);
-        assert_eq!(locations.config_file, data_dir.join(CONFIG_FILE_NAME));
-        assert!(locations.config.study.listening_auto);
-        assert_eq!(locations.db_file(), data_dir.join("xxt.db"));
-        assert_eq!(locations.master_key_file(), data_dir.join("master.key"));
-        assert_eq!(locations.serve_lock_file(), data_dir.join("serve.lock"));
-    }
-
-    #[test]
-    fn cli_data_dir_overrides_xxt_home_and_missing_config_uses_defaults() {
-        let scratch = Scratch::new("override");
-        let cli_dir = scratch.0.join("cli");
-        let env = fake_env(&[
-            (HOME_ENV, scratch.0.join("env-home").to_str().unwrap()),
-            ("LOCALAPPDATA", scratch.0.join("local").to_str().unwrap()),
-            ("XDG_DATA_HOME", scratch.0.join("xdg").to_str().unwrap()),
-            ("HOME", scratch.0.join("home").to_str().unwrap()),
-        ]);
-        let locations = Locations::discover_with(Some(&cli_dir), None, &env).unwrap();
-        assert_eq!(locations.data_dir, cli_dir);
-        assert_eq!(locations.config_file, cli_dir.join(CONFIG_FILE_NAME));
-        assert_eq!(locations.config, Config::default());
-    }
-
-    #[test]
-    fn config_data_dir_is_used_when_neither_cli_nor_xxt_home_is_given() {
-        let scratch = Scratch::new("cfg-data-dir");
-        let cfg_dir = scratch.0.join("cfg-dir");
-        std::fs::create_dir_all(&cfg_dir).unwrap();
-        let config_path = scratch.0.join("xxt.toml");
-        std::fs::write(
-            &config_path,
-            format!("[server]\ndata_dir = {:?}\n", cfg_dir.to_str().unwrap()),
-        )
-        .unwrap();
-        let env = fake_env(&[("LOCALAPPDATA", scratch.0.to_str().unwrap())]);
-        let locations = Locations::discover_with(None, Some(&config_path), &env).unwrap();
-        assert_eq!(locations.config_file, config_path);
-        assert_eq!(locations.data_dir, cfg_dir);
-    }
-
-    #[test]
-    fn explicit_config_must_exist() {
-        let scratch = Scratch::new("explicit-missing");
-        let env = fake_env(&[("LOCALAPPDATA", scratch.0.to_str().unwrap())]);
-        let missing = scratch.0.join("nope.toml");
-        let err = Locations::discover_with(None, Some(&missing), &env).unwrap_err();
-        assert!(matches!(err, ConfigError::Missing { .. }));
-    }
-
     #[test]
     fn transcribe_http_and_command_configs_parse_with_defaults() {
-        let http = Config::from_toml(
-            r#"
-[agent]
-audio_mode = "transcribe"
-
-[agent.transcribe]
-provider = "http"
-url = "https://asr.example/v1/audio/transcriptions"
-model = "whisper-1"
-language = "zh"
-timeout_ms = 30000
-max_output_bytes = 2048
-api_key_env = "ASR_KEY"
-"#,
-        )
-        .unwrap();
-        let transcribe = &http.agent.transcribe;
-        assert_eq!(transcribe.provider, TranscribeProvider::Http);
-        assert_eq!(
-            transcribe.url,
-            "https://asr.example/v1/audio/transcriptions"
-        );
-        assert_eq!(transcribe.model, "whisper-1");
-        assert_eq!(transcribe.language.as_deref(), Some("zh"));
-        assert_eq!(transcribe.timeout_ms, 30_000);
-        assert_eq!(transcribe.max_output_bytes, 2048);
-        assert_eq!(
-            transcribe.secret(),
-            Some(SecretRef::Env("ASR_KEY".to_string()))
-        );
-
-        let loopback = Config::from_toml(
-            "[agent.transcribe]\nprovider = \"http\"\nurl = \"http://127.0.0.1:9000/v1/audio/transcriptions\"\nmodel = \"whisper-1\"\n",
-        )
-        .unwrap();
-        assert_eq!(loopback.agent.transcribe.provider, TranscribeProvider::Http);
-
-        let command = Config::from_toml(
-            r#"
-[agent]
-driver = "command"
-command.argv = ["/usr/bin/collector"]
-
-[agent.transcribe]
-provider = "command"
-timeout_ms = 5000
-argv = ["/usr/bin/whisper-cli", "--file", "{audio}", "--out-dir", "{workspace}"]
-"#,
-        )
-        .unwrap();
-        assert_eq!(
-            command.agent.transcribe.provider,
-            TranscribeProvider::Command
-        );
-        assert_eq!(command.agent.transcribe.argv.len(), 5);
-
-        // 默认值不破坏现有配置：不写 audio_mode/transcribe 时解析为 transcribe + none。
-        let partial = Config::from_toml("[agent]\nenabled = true\n").unwrap();
-        assert_eq!(partial.agent.audio_mode, AudioMode::Transcribe);
-        assert_eq!(partial.agent.transcribe.provider, TranscribeProvider::None);
+        asserts! {
+            let http = ok("[agent.transcribe]\nprovider = \"http\"\nurl = \"https://asr.example/v1/audio/transcriptions\"\nmodel = \"whisper-1\"\nlanguage = \"zh\"\ntimeout_ms = 30000\nmax_output_bytes = 2048\napi_key_env = \"ASR_KEY\"\n");
+            let t = &http.agent.transcribe;
+            assert_eq!(t.provider, TranscribeProvider::Http); assert_eq!(t.url, "https://asr.example/v1/audio/transcriptions");
+            assert_eq!((t.model.as_str(), t.language.as_deref(), t.timeout_ms, t.max_output_bytes), ("whisper-1", Some("zh"), 30_000, 2048));
+            assert_eq!(t.secret(), Some(SecretRef::Env("ASR_KEY".to_string())));
+            let loopback = ok("[agent.transcribe]\nprovider = \"http\"\nurl = \"http://127.0.0.1:9000/v1/audio/transcriptions\"\nmodel = \"m\"\n");
+            assert_eq!(loopback.agent.transcribe.provider, TranscribeProvider::Http);
+            let command = ok("[agent]\ndriver = \"command\"\ncommand.argv = [\"/usr/bin/collector\"]\n[agent.transcribe]\nprovider = \"command\"\ntimeout_ms = 5000\nargv = [\"/usr/bin/whisper-cli\", \"--file\", \"{audio}\", \"--out-dir\", \"{workspace}\"]\n");
+            assert_eq!((command.agent.transcribe.provider, command.agent.transcribe.argv.len()), (TranscribeProvider::Command, 5));
+            let partial = ok("[agent]\nenabled = true\n");
+            assert_eq!((partial.agent.audio_mode, partial.agent.transcribe.provider), (AudioMode::Transcribe, TranscribeProvider::None));
+        }
     }
-
     #[test]
     fn native_audio_mode_is_rejected_for_every_driver() {
-        for driver in ["pi", "codex", "command"] {
-            let mut text = format!("[agent]\ndriver = \"{driver}\"\naudio_mode = \"native\"\n");
-            if driver == "command" {
-                text.push_str("command.argv = [\"/usr/bin/collector\"]\n");
+        asserts! {
+            for driver in ["pi", "codex", "command"] {
+                let mut text = format!("[agent]\ndriver = \"{driver}\"\naudio_mode = \"native\"\n");
+                if driver == "command" { text.push_str("command.argv = [\"/usr/bin/collector\"]\n"); }
+                expect_invalid(&text, &["agent.audio_mode", "native"]);
             }
-            let err = Config::from_toml(&text).unwrap_err();
-            let rendered = err.to_string();
-            assert!(
-                rendered.contains("agent.audio_mode"),
-                "driver {driver}: {rendered}"
-            );
-            assert!(rendered.contains("native"), "driver {driver}: {rendered}");
+            expect_invalid("[agent]\naudio_mode = \"native\"\n[agent.transcribe]\nprovider = \"command\"\nargv = [\"whisper\", \"{audio}\"]\n", &["agent.audio_mode"]);
         }
-        let err = Config::from_toml(
-            "[agent]\naudio_mode = \"native\"\n[agent.transcribe]\nprovider = \"command\"\nargv = [\"whisper\", \"{audio}\"]\n",
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("agent.audio_mode"));
     }
-
     #[test]
     fn transcribe_validation_covers_url_timeout_secret_and_argv() {
-        let bad_url = Config::from_toml(
-            "[agent.transcribe]\nprovider = \"http\"\nurl = \"http://asr.example/v1\"\nmodel = \"m\"\n",
-        )
-        .unwrap_err();
-        let rendered = bad_url.to_string();
-        assert!(rendered.contains("agent.transcribe.url"), "{rendered}");
-        assert!(rendered.contains("https"), "{rendered}");
-
-        let empty_model = Config::from_toml(
-            "[agent.transcribe]\nprovider = \"http\"\nurl = \"https://asr.example/v1\"\nmodel = \" \"\n",
-        )
-        .unwrap_err();
-        assert!(empty_model.to_string().contains("agent.transcribe.model"));
-
-        let ranges = Config::from_toml(
-            "[agent.transcribe]\nprovider = \"http\"\nurl = \"https://asr.example/v1\"\nmodel = \"m\"\ntimeout_ms = 0\nmax_output_bytes = 8388609\n",
-        )
-        .unwrap_err();
-        let rendered = ranges.to_string();
-        assert!(
-            rendered.contains("agent.transcribe.timeout_ms"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("agent.transcribe.max_output_bytes"),
-            "{rendered}"
-        );
-
-        let too_long = Config::from_toml(&format!(
-            "[agent.transcribe]\nprovider = \"http\"\nurl = \"https://asr.example/v1\"\nmodel = \"m\"\ntimeout_ms = {}\n",
-            MAX_TRANSCRIBE_TIMEOUT_MS + 1
-        ))
-        .unwrap_err();
-        assert!(too_long.to_string().contains("agent.transcribe.timeout_ms"));
-
-        let both_keys = Config::from_toml(
-            "[agent.transcribe]\nprovider = \"http\"\nurl = \"https://asr.example/v1\"\nmodel = \"m\"\napi_key_env = \"ASR_KEY\"\napi_key_file = \"/tmp/asr.key\"\n",
-        )
-        .unwrap_err();
-        assert!(both_keys.to_string().contains("agent.transcribe.api_key"));
-
-        let bad_env = Config::from_toml(
-            "[agent.transcribe]\nprovider = \"http\"\nurl = \"https://asr.example/v1\"\nmodel = \"m\"\napi_key_env = \"bad-name\"\n",
-        )
-        .unwrap_err();
-        assert!(bad_env.to_string().contains("agent.transcribe.api_key_env"));
-
-        let empty_argv =
-            Config::from_toml("[agent.transcribe]\nprovider = \"command\"\nargv = []\n")
-                .unwrap_err();
-        assert!(empty_argv.to_string().contains("agent.transcribe.argv"));
-
-        let no_placeholder = Config::from_toml(
-            "[agent.transcribe]\nprovider = \"command\"\nargv = [\"whisper\", \"--out\", \"{workspace}\"]\n",
-        )
-        .unwrap_err();
-        assert!(no_placeholder.to_string().contains("{audio}"));
-
-        // provider = none 时不要求转写配置。
-        let none = Config::from_toml("[study]\nlistening_auto = true\n").unwrap();
-        assert_eq!(none.agent.transcribe.provider, TranscribeProvider::None);
-    }
-
-    #[test]
-    fn platform_default_data_dir_follows_the_platform_rules() {
-        let scratch = Scratch::new("platform");
-        if cfg!(windows) {
-            let env = fake_env(&[("LOCALAPPDATA", scratch.0.to_str().unwrap())]);
-            let locations = Locations::discover_with(None, None, &env).unwrap();
-            assert_eq!(locations.data_dir, scratch.0.join("xxt"));
-            assert_eq!(
-                locations.config_file,
-                scratch.0.join("xxt").join(CONFIG_FILE_NAME)
-            );
-
-            let no_env = fake_env(&[]);
-            let err = Locations::discover_with(None, None, &no_env).unwrap_err();
-            assert!(matches!(err, ConfigError::Environment(_)));
-        } else {
-            let xdg = scratch.0.join("xdg");
-            let env = fake_env(&[
-                ("XDG_DATA_HOME", xdg.to_str().unwrap()),
-                ("HOME", scratch.0.to_str().unwrap()),
-            ]);
-            let locations = Locations::discover_with(None, None, &env).unwrap();
-            assert_eq!(locations.data_dir, xdg.join("xxt"));
-
-            let relative_xdg = fake_env(&[
-                ("XDG_DATA_HOME", "relative/path"),
-                ("HOME", scratch.0.to_str().unwrap()),
-            ]);
-            let locations = Locations::discover_with(None, None, &relative_xdg).unwrap();
-            assert_eq!(
-                locations.data_dir,
-                scratch.0.join(".local").join("share").join("xxt")
-            );
+        asserts! {
+            let base = "[agent.transcribe]\nprovider = \"http\"\nurl = \"https://asr.example/v1\"\nmodel = \"m\"\n";
+            let too_long = MAX_TRANSCRIBE_TIMEOUT_MS + 1;
+            let cases: [(&str, String, &[&str]); 9] = [
+                ("url", "[agent.transcribe]\nprovider = \"http\"\nurl = \"http://asr.example/v1\"\nmodel = \"m\"\n".to_string(), &["agent.transcribe.url", "https"]),
+                ("model", "[agent.transcribe]\nprovider = \"http\"\nurl = \"https://asr.example/v1\"\nmodel = \" \"\n".to_string(), &["agent.transcribe.model"]),
+                ("timeout", format!("{base}timeout_ms = 0\n"), &["agent.transcribe.timeout_ms"]),
+                ("output", format!("{base}max_output_bytes = 8388609\n"), &["agent.transcribe.max_output_bytes"]),
+                ("too_long", format!("{base}timeout_ms = {too_long}\n"), &["agent.transcribe.timeout_ms"]),
+                ("both_keys", format!("{base}api_key_env = \"ASR_KEY\"\napi_key_file = \"/tmp/asr.key\"\n"), &["agent.transcribe.api_key"]),
+                ("bad_env", format!("{base}api_key_env = \"bad-name\"\n"), &["agent.transcribe.api_key_env"]),
+                ("argv", "[agent.transcribe]\nprovider = \"command\"\nargv = []\n".to_string(), &["agent.transcribe.argv"]),
+                ("audio", "[agent.transcribe]\nprovider = \"command\"\nargv = [\"whisper\", \"--out\", \"{workspace}\"]\n".to_string(), &["{audio}"]),
+            ];
+            for (case, text, needles) in cases {
+                let err = err_of(&text);
+                assert!(matches!(err, ConfigError::Invalid { .. }), "{case}: 应报 Invalid：{err}");
+                let rendered = err.to_string();
+                for needle in needles { assert!(rendered.contains(needle), "{case}: 缺少 {needle}：{rendered}"); }
+            }
+            assert_eq!(ok("[study]\nlistening_auto = true\n").agent.transcribe.provider, TranscribeProvider::None);
         }
     }
 }

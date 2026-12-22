@@ -1,14 +1,25 @@
 //! 命令树到 30 条 Agent 命令 id/args 的映射与分发（本机 / 远程）。
 
-use serde_json::{Map, Value};
-
 use crate::cli::input::read_json_input;
 use crate::cli::{Cli, CliError, Command};
-use crate::kernel::error::KernelError;
-
+use crate::kernel::error::{ErrorCode, KernelError};
+use serde_json::{Map, Value};
 pub async fn run(cli: &Cli) -> Result<(), CliError> {
     if cli.server.is_none() && cli.key_file.is_some() {
         return Err(KernelError::invalid_args("--key-file 需要配合 --server 使用").into());
+    }
+    if let Command::Login {
+        phone,
+        cookie_file: Some(path),
+        replace,
+    } = &cli.command
+    {
+        if cli.server.is_some() {
+            fail! { KernelError::new(ErrorCode::Forbidden, "cookie 导入只允许在本机执行，不能与 --server 同时使用",) .into() };
+        }
+        let value =
+            crate::cli::cookie_import::import(cli, path, phone.as_deref(), *replace).await?;
+        return emit(&value);
     }
     match &cli.command {
         Command::Mcp => crate::mcp::run(cli).await,
@@ -49,18 +60,15 @@ pub async fn run(cli: &Cli) -> Result<(), CliError> {
         }
     }
 }
-
 fn emit(value: &Value) -> Result<(), CliError> {
     crate::cli::output::emit(value)
         .map_err(|err| CliError::Kernel(KernelError::internal(format!("写 stdout 失败：{err}"))))
 }
-
 fn put<T: Into<Value>>(map: &mut Map<String, Value>, key: &str, value: Option<T>) {
     if let Some(value) = value {
         map.insert(key.to_string(), value.into());
     }
 }
-
 fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
     use crate::cli::{
         CaptchaCommand, CheckinCommand, CourseCommand, EventsCommand, HomeworkCommand, RunCommand,
@@ -68,20 +76,33 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
     };
     let mut map = Map::new();
     let id = match command {
-        Command::Login { phone } => {
+        Command::Login {
+            phone,
+            cookie_file,
+            replace,
+        } => {
+            if cookie_file.is_some() {
+                return Err(KernelError::internal("cookie 导入应在进入命令映射前处理"));
+            }
+            if *replace {
+                fail! { KernelError::invalid_args("--replace 只能与 --cookie-file 一起使用",) };
+            }
+            let phone = phone
+                .as_deref()
+                .ok_or_else(|| KernelError::invalid_args("手机号不能为空"))?;
             let password = crate::cli::input::read_password()?;
-            map.insert("phone".to_string(), Value::String(phone.clone()));
-            map.insert("password".to_string(), Value::String(password));
+            map.insert("phone".into(), phone.to_string().into());
+            map.insert("password".into(), password.into());
             "account.login"
         }
         Command::Account { command } => match command {
             crate::cli::AccountCommand::Status { probe } => {
-                map.insert("probe".to_string(), Value::Bool(*probe));
+                map.insert("probe".into(), (*probe).into());
                 "account.status"
             }
         },
         Command::Doctor { probe } => {
-            map.insert("probe".to_string(), Value::Bool(*probe));
+            map.insert("probe".into(), (*probe).into());
             "account.doctor"
         }
         Command::Course { command } => match command {
@@ -90,13 +111,13 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
                 cursor,
                 limit,
             } => {
-                map.insert("view".to_string(), Value::String(view.as_str().to_string()));
+                map.insert("view".into(), view.as_str().to_string().into());
                 put(&mut map, "cursor", cursor.clone());
                 put(&mut map, "limit", *limit);
                 "course.list"
             }
             CourseCommand::Show { course, clazzid } => {
-                map.insert("course".to_string(), Value::String(course.clone()));
+                map.insert("course".into(), course.clone().into());
                 put(&mut map, "clazzid", clazzid.clone());
                 "course.show"
             }
@@ -107,9 +128,9 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
                 cursor,
                 limit,
             } => {
-                map.insert("course".to_string(), Value::String(course.clone()));
+                map.insert("course".into(), course.clone().into());
                 put(&mut map, "clazzid", clazzid.clone());
-                map.insert("view".to_string(), Value::String(view.as_str().to_string()));
+                map.insert("view".into(), view.as_str().to_string().into());
                 put(&mut map, "cursor", cursor.clone());
                 put(&mut map, "limit", *limit);
                 "course.materials"
@@ -121,11 +142,11 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
                 material_id,
                 detach,
             } => {
-                map.insert("course".to_string(), Value::String(course.clone()));
+                map.insert("course".into(), course.clone().into());
                 put(&mut map, "clazzid", clazzid.clone());
                 put(&mut map, "material", *material);
                 put(&mut map, "material_id", *material_id);
-                map.insert("detach".to_string(), Value::Bool(*detach));
+                map.insert("detach".into(), (*detach).into());
                 "course.download"
             }
         },
@@ -138,32 +159,32 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
                 cursor,
                 limit,
             } => {
-                map.insert("course".to_string(), Value::String(course.clone()));
+                map.insert("course".into(), course.clone().into());
                 put(&mut map, "clazzid", clazzid.clone());
                 map.insert(
                     "include_finished".to_string(),
                     Value::Bool(*include_finished),
                 );
-                map.insert("view".to_string(), Value::String(view.as_str().to_string()));
+                map.insert("view".into(), view.as_str().to_string().into());
                 put(&mut map, "cursor", cursor.clone());
                 put(&mut map, "limit", *limit);
                 "homework.list"
             }
             HomeworkCommand::Show { course, n, clazzid } => {
-                map.insert("course".to_string(), Value::String(course.clone()));
-                map.insert("n".to_string(), Value::from(*n));
+                map.insert("course".into(), course.clone().into());
+                map.insert("n".into(), (*n).into());
                 put(&mut map, "clazzid", clazzid.clone());
                 "homework.show"
             }
             HomeworkCommand::Result { course, n, clazzid } => {
-                map.insert("course".to_string(), Value::String(course.clone()));
-                map.insert("n".to_string(), Value::from(*n));
+                map.insert("course".into(), course.clone().into());
+                map.insert("n".into(), (*n).into());
                 put(&mut map, "clazzid", clazzid.clone());
                 "homework.result"
             }
             HomeworkCommand::Questions { course, n, clazzid } => {
-                map.insert("course".to_string(), Value::String(course.clone()));
-                map.insert("n".to_string(), Value::from(*n));
+                map.insert("course".into(), course.clone().into());
+                map.insert("n".into(), (*n).into());
                 put(&mut map, "clazzid", clazzid.clone());
                 "homework.questions"
             }
@@ -173,10 +194,10 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
                 clazzid,
                 detach,
             } => {
-                map.insert("course".to_string(), Value::String(course.clone()));
-                map.insert("n".to_string(), Value::from(*n));
+                map.insert("course".into(), course.clone().into());
+                map.insert("n".into(), (*n).into());
                 put(&mut map, "clazzid", clazzid.clone());
-                map.insert("detach".to_string(), Value::Bool(*detach));
+                map.insert("detach".into(), (*detach).into());
                 "homework.files"
             }
             HomeworkCommand::Submit {
@@ -187,16 +208,14 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
                 yes,
             } => {
                 if *dry_run && *yes {
-                    return Err(KernelError::invalid_args(
-                        "dry_run 与 yes 互斥：只预览用 --dry-run，确认提交用 --yes",
-                    ));
+                    fail! { KernelError::invalid_args("dry_run 与 yes 互斥：只预览用 --dry-run，确认提交用 --yes",) };
                 }
                 let answers = read_json_input(input)?;
-                map.insert("course".to_string(), Value::String(course.clone()));
-                map.insert("n".to_string(), Value::from(*n));
-                map.insert("answers".to_string(), answers);
-                map.insert("dry_run".to_string(), Value::Bool(*dry_run));
-                map.insert("yes".to_string(), Value::Bool(*yes));
+                map.insert("course".into(), course.clone().into());
+                map.insert("n".into(), (*n).into());
+                map.insert("answers".into(), answers);
+                map.insert("dry_run".into(), (*dry_run).into());
+                map.insert("yes".into(), (*yes).into());
                 "homework.submit"
             }
         },
@@ -209,17 +228,15 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
                 detach,
             } => {
                 if input.is_some() && *detach {
-                    return Err(KernelError::invalid_args(
-                        "--input 与 --detach 互斥，不能同时给出",
-                    ));
+                    fail! { KernelError::invalid_args("--input 与 --detach 互斥，不能同时给出",) };
                 }
                 put(&mut map, "course", course.clone());
                 put(&mut map, "course_id", course_id.clone());
                 put(&mut map, "clazzid", clazzid.clone());
                 if let Some(input) = input {
-                    map.insert("answers".to_string(), read_json_input(input)?);
+                    map.insert("answers".into(), read_json_input(input)?);
                 }
-                map.insert("detach".to_string(), Value::Bool(*detach));
+                map.insert("detach".into(), (*detach).into());
                 "study.start"
             }
             StudyCommand::Pending => "study.pending",
@@ -239,31 +256,27 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
                 claim_token,
             } => {
                 let answers = read_json_input(input)?;
-                map.insert("run".to_string(), Value::String(run.clone()));
-                map.insert("answers".to_string(), answers);
+                map.insert("run".into(), run.clone().into());
+                map.insert("answers".into(), answers);
                 put(&mut map, "claim_token", claim_token.clone());
                 "study.answer"
             }
             StudyCommand::Files { run } => {
-                map.insert("run".to_string(), Value::String(run.clone()));
+                map.insert("run".into(), run.clone().into());
                 "study.files"
             }
             StudyCommand::Pause { run, reason } => {
                 let reason = match reason.as_deref() {
                     Some("manual") => "manual",
                     Some(other) => {
-                        return Err(KernelError::invalid_args(format!(
-                            "study.pause 只接受 --reason manual，收到：{other}"
-                        )))
+                        fail! { KernelError::invalid_args(format! ("study.pause 只接受 --reason manual，收到：{other}"),) }
                     }
                     None => {
-                        return Err(KernelError::invalid_args(
-                            "study.pause 需要 --reason manual",
-                        ))
+                        fail! { KernelError::invalid_args("study.pause 需要 --reason manual",) }
                     }
                 };
                 put(&mut map, "run", run.clone());
-                map.insert("reason".to_string(), Value::String(reason.to_string()));
+                map.insert("reason".into(), reason.to_string().into());
                 "study.pause"
             }
         },
@@ -275,7 +288,7 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
                 "run.status"
             }
             RunCommand::Resume { run } => {
-                map.insert("run".to_string(), Value::String(run.clone()));
+                map.insert("run".into(), run.clone().into());
                 "run.resume"
             }
         },
@@ -298,8 +311,8 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
             }
             CaptchaCommand::Answer { id, input } => {
                 let answer = read_json_input(input)?;
-                map.insert("id".to_string(), Value::String(id.clone()));
-                map.insert("input".to_string(), answer);
+                map.insert("id".into(), id.clone().into());
+                map.insert("input".into(), answer);
                 "captcha.answer"
             }
         },
@@ -308,8 +321,8 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
                 course_id,
                 class_id,
             } => {
-                map.insert("course_id".to_string(), Value::String(course_id.clone()));
-                map.insert("class_id".to_string(), Value::String(class_id.clone()));
+                map.insert("course_id".into(), course_id.clone().into());
+                map.insert("class_id".into(), class_id.clone().into());
                 "checkin.list"
             }
             CheckinCommand::Answer {
@@ -317,9 +330,9 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
                 class_id,
                 active_id,
             } => {
-                map.insert("course_id".to_string(), Value::String(course_id.clone()));
-                map.insert("class_id".to_string(), Value::String(class_id.clone()));
-                map.insert("active_id".to_string(), Value::String(active_id.clone()));
+                map.insert("course_id".into(), course_id.clone().into());
+                map.insert("class_id".into(), class_id.clone().into());
+                map.insert("active_id".into(), active_id.clone().into());
                 "checkin.answer"
             }
             CheckinCommand::Location {
@@ -339,7 +352,7 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
                 dry_run,
             } => {
                 put(&mut map, "older_than", older_than.clone());
-                map.insert("dry_run".to_string(), Value::Bool(*dry_run));
+                map.insert("dry_run".into(), (*dry_run).into());
                 "temp.clean"
             }
         },
@@ -362,7 +375,6 @@ mod tests {
     use super::build_args;
     use crate::cli::{CheckinCommand, Command, StudyCommand};
     use serde_json::json;
-
     #[test]
     fn study_start_maps_course_selector_flags_to_contract_args() {
         let (id, args) = build_args(&Command::Study {
@@ -378,14 +390,8 @@ mod tests {
         assert_eq!(id, "study.start");
         assert_eq!(
             args,
-            json!({
-                "course": "重复课程",
-                "course_id": "1002",
-                "clazzid": "2002",
-                "detach": true
-            })
+            ojson! {"course": "重复课程", "course_id": "1002", "clazzid": "2002", "detach": true}
         );
-
         let (_, args) = build_args(&Command::Study {
             command: StudyCommand::Start {
                 course: None,
@@ -398,7 +404,6 @@ mod tests {
         .unwrap();
         assert_eq!(args, json!({"clazzid": "2001", "detach": true}));
     }
-
     #[test]
     fn checkin_commands_map_to_stable_ids_and_args() {
         let (id, args) = build_args(&Command::Checkin {
@@ -413,7 +418,6 @@ mod tests {
             args,
             json!({"course_id": "23456789", "class_id": "1122334"})
         );
-
         let (id, args) = build_args(&Command::Checkin {
             command: CheckinCommand::Answer {
                 course_id: "23456789".to_string(),
@@ -425,13 +429,8 @@ mod tests {
         assert_eq!(id, "checkin.answer");
         assert_eq!(
             args,
-            json!({
-                "course_id": "23456789",
-                "class_id": "1122334",
-                "active_id": "900100001"
-            })
+            ojson! {"course_id": "23456789", "class_id": "1122334", "active_id": "900100001"}
         );
-
         let (id, args) = build_args(&Command::Checkin {
             command: CheckinCommand::Location {
                 latitude: None,
@@ -442,7 +441,6 @@ mod tests {
         .unwrap();
         assert_eq!(id, "checkin.location");
         assert_eq!(args, json!({}));
-
         let (id, args) = build_args(&Command::Checkin {
             command: CheckinCommand::Location {
                 latitude: Some(31.25),
@@ -454,11 +452,7 @@ mod tests {
         assert_eq!(id, "checkin.location");
         assert_eq!(
             args,
-            json!({
-                "latitude": 31.25,
-                "longitude": 121.5,
-                "address": "合成地址"
-            })
+            ojson! {"latitude": 31.25, "longitude": 121.5, "address": "合成地址"}
         );
     }
 }

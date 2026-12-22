@@ -9,25 +9,22 @@ use serde::{Deserialize, Serialize};
 
 use super::job::JobStatus;
 use super::question_set::AssetRole;
-use super::AssetManifestVersion;
+use super::{wire_enum, AssetManifestVersion};
 
-/// 素材来源种类（只给种类，不给 objectid 或 URL）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-pub enum ManifestSource {
-    #[serde(rename = "objectid")]
-    ObjectId,
-    #[serde(rename = "direct_url")]
-    DirectUrl,
-    #[serde(rename = "material")]
-    Material,
-}
+wire_enum!(plain
+    /// 素材来源种类（只给种类，不给 objectid 或 URL）。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    pub enum ManifestSource {
+        ObjectId => "objectid", DirectUrl => "direct_url", Material => "material",
+    }
+);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum AssetStatus {
-    Materialized,
-    Failed,
-}
+wire_enum!(plain
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    pub enum AssetStatus {
+        Materialized => "materialized", Failed => "failed",
+    }
+);
 
 /// 一条已物化或失败的资产。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

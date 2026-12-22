@@ -1,8 +1,3 @@
-//! 签到平台调用：列表、预定签到、签到信息与两类允许的服务端提交。
-//!
-//! 提交只走 `Session::send_once`，不重放；任何超时、5xx 或无法确认的响应都归
-//! `WriteUnknown`。错误消息只带固定文案与端点名，不回显平台原文、位置、uid、fid 或 cookie。
-
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -22,6 +17,7 @@ use crate::proto::parse::checkin::{
 use crate::proto::transport::{is_antispider_response, is_login_page, Method, Request, Response};
 
 use super::platform::Platform;
+use super::require_profile;
 
 const ACTION_LIST: &str = "读取签到活动";
 const ACTION_PRE_SIGN: &str = "读取签到预检";
@@ -127,17 +123,14 @@ fn device_code(uid: &str, fid: &str) -> String {
 
 fn presign_query(uid: &str, active_id: &str, course_id: &str, class_id: &str) -> String {
     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-    serializer.append_pair("general", "1");
-    serializer.append_pair("sys", "1");
-    serializer.append_pair("ls", "1");
-    serializer.append_pair("appType", "15");
-    serializer.append_pair("tid", "");
-    serializer.append_pair("ut", "s");
-    serializer.append_pair("uid", uid);
-    serializer.append_pair("activePrimaryId", active_id);
-    serializer.append_pair("activeId", active_id);
-    serializer.append_pair("courseId", course_id);
-    serializer.append_pair("classId", class_id);
+    let params = pairs! {
+        "general" => "1", "sys" => "1", "ls" => "1", "appType" => "15", "tid" => "",
+        "ut" => "s", "uid" => uid, "activePrimaryId" => active_id, "activeId" => active_id,
+        "courseId" => course_id, "classId" => class_id,
+    };
+    for (key, value) in params {
+        serializer.append_pair(&key, &value);
+    }
     serializer.finish()
 }
 
@@ -170,7 +163,6 @@ fn submit_response(response: Response, action: &str) -> Result<SignOutcome, Kern
 }
 
 impl Platform {
-    /// 实时拉取进行中的签到活动；不缓存，不落盘。
     pub async fn checkin_activities(
         &self,
         store: &mut Store,
@@ -179,23 +171,15 @@ impl Platform {
         class_id: &str,
         now_ms: i64,
     ) -> Result<Vec<CheckinActivity>, KernelError> {
-        let fid = store
-            .profile(profile_id)?
-            .ok_or_else(|| {
-                KernelError::new(ErrorCode::NotFound, format!("找不到 profile：{profile_id}"))
-            })?
-            .fid;
+        let fid = require_profile(store, profile_id)?.fid;
         let course_id = course_id.to_owned();
         let class_id = class_id.to_owned();
         self.with_session(store, profile_id, ACTION_LIST, move |session, _phone| {
             Box::pin(async move {
-                let params = vec![
-                    ("fid".to_string(), fid),
-                    ("courseId".to_string(), course_id),
-                    ("classId".to_string(), class_id),
-                    ("showNotStartedActive".to_string(), "0".to_string()),
-                    ("_".to_string(), now_ms.to_string()),
-                ];
+                let params = pairs! {
+                    "fid" => fid, "courseId" => course_id, "classId" => class_id,
+                    "showNotStartedActive" => "0", "_" => now_ms,
+                };
                 let response = session
                     .call(&endpoints::CHECKIN_ACTIVELIST, params)
                     .await
@@ -209,7 +193,6 @@ impl Platform {
         .await
     }
 
-    /// 读取签到预检状态；新接口 404/405 时回退旧接口。
     pub async fn checkin_pre_sign(
         &self,
         store: &mut Store,
@@ -219,12 +202,7 @@ impl Platform {
         active_id: &str,
         kind: CheckinKind,
     ) -> Result<PreSignState, KernelError> {
-        let uid = store
-            .profile(profile_id)?
-            .ok_or_else(|| {
-                KernelError::new(ErrorCode::NotFound, format!("找不到 profile：{profile_id}"))
-            })?
-            .uid;
+        let uid = require_profile(store, profile_id)?.uid;
         let course_id = course_id.to_owned();
         let class_id = class_id.to_owned();
         let active_id = active_id.to_owned();
@@ -234,37 +212,21 @@ impl Platform {
             ACTION_PRE_SIGN,
             move |session, _phone| {
                 Box::pin(async move {
-                    let new_params = vec![
-                        ("general".to_string(), "1".to_string()),
-                        ("sys".to_string(), "1".to_string()),
-                        ("ls".to_string(), "1".to_string()),
-                        ("appType".to_string(), "15".to_string()),
-                        ("tid".to_string(), String::new()),
-                        ("ut".to_string(), "s".to_string()),
-                        ("uid".to_string(), uid.clone()),
-                        ("activePrimaryId".to_string(), active_id.clone()),
-                        ("activeId".to_string(), active_id.clone()),
-                        ("courseId".to_string(), course_id.clone()),
-                        ("classId".to_string(), class_id.clone()),
-                    ];
+                    let new_params = pairs! {
+                        "general" => "1", "sys" => "1", "ls" => "1", "appType" => "15", "tid" => "",
+                        "ut" => "s", "uid" => uid, "activePrimaryId" => active_id, "activeId" => active_id,
+                        "courseId" => course_id, "classId" => class_id,
+                    };
                     let response = session
                         .call(&endpoints::CHECKIN_PRE_SIGN, new_params)
                         .await
                         .map_err(|err| read_failure(err, ACTION_PRE_SIGN))?;
                     let (endpoint, response) = if response.status == 404 || response.status == 405 {
-                        let old_params = vec![
-                            ("activeId".to_string(), active_id),
-                            ("code".to_string(), String::new()),
-                            ("uid".to_string(), uid),
-                            ("courseId".to_string(), course_id),
-                            ("classId".to_string(), class_id),
-                            ("general".to_string(), "0".to_string()),
-                            ("chatId".to_string(), "0".to_string()),
-                            ("appType".to_string(), "0".to_string()),
-                            ("tid".to_string(), "null".to_string()),
-                            ("atype".to_string(), "null".to_string()),
-                            ("sys".to_string(), "0".to_string()),
-                        ];
+                        let old_params = pairs! {
+                            "activeId" => active_id, "code" => "", "uid" => uid, "courseId" => course_id,
+                            "classId" => class_id, "general" => "0", "chatId" => "0", "appType" => "0",
+                            "tid" => "null", "atype" => "null", "sys" => "0",
+                        };
                         let fallback = session
                             .call(&endpoints::CHECKIN_PRE_SIGN_OLD, old_params)
                             .await
@@ -285,7 +247,6 @@ impl Platform {
         .await
     }
 
-    /// 读取签到信息；只有响应明确 `ifphoto == 0` 才返回 `DirectClick`，其余一律手机专属。
     pub async fn checkin_sign_info(
         &self,
         store: &mut Store,
@@ -302,7 +263,7 @@ impl Platform {
                     let request = Request {
                         method: Method::Get,
                         url: endpoints::CHECKIN_SIGN_INFO.url.to_owned(),
-                        query: vec![("activeId".to_string(), active_id)],
+                        query: pairs! { "activeId" => active_id },
                         form: Vec::new(),
                         referer: None,
                         cookies: Vec::new(),
@@ -337,7 +298,6 @@ impl Platform {
         .await
     }
 
-    /// 提交平台确认无需拍照的点击签到；单发不重放。
     pub async fn checkin_submit_click(
         &self,
         store: &mut Store,
@@ -346,12 +306,8 @@ impl Platform {
         class_id: &str,
         active_id: &str,
     ) -> Result<SignOutcome, KernelError> {
-        let profile = store.profile(profile_id)?.ok_or_else(|| {
-            KernelError::new(ErrorCode::NotFound, format!("找不到 profile：{profile_id}"))
-        })?;
-        let uid = profile.uid;
-        let fid = profile.fid;
-        let name = profile.name;
+        let profile = require_profile(store, profile_id)?;
+        let (uid, fid, name) = (profile.uid, profile.fid, profile.name);
         let course_id = course_id.to_owned();
         let class_id = class_id.to_owned();
         let active_id = active_id.to_owned();
@@ -366,28 +322,13 @@ impl Platform {
                         endpoints::CHECKIN_PRE_SIGN.url,
                         presign_query(&uid, &active_id, &course_id, &class_id)
                     );
-                    let form = vec![
-                        ("activeId".to_string(), active_id.clone()),
-                        ("courseId".to_string(), course_id.clone()),
-                        ("uid".to_string(), uid.clone()),
-                        ("clientip".to_string(), String::new()),
-                        ("useragent".to_string(), String::new()),
-                        ("latitude".to_string(), "-1".to_string()),
-                        ("longitude".to_string(), "-1".to_string()),
-                        ("appType".to_string(), "15".to_string()),
-                        ("fid".to_string(), fid.clone()),
-                        ("name".to_string(), name.clone()),
-                        ("validate".to_string(), String::new()),
-                        ("deviceCode".to_string(), device_code(&uid, &fid)),
-                    ];
-                    let request = Request {
-                        method: Method::Post,
-                        url: endpoints::CHECKIN_SUBMIT.url.to_owned(),
-                        query: Vec::new(),
-                        form,
-                        referer: Some(referer),
-                        cookies: Vec::new(),
+                    let form = pairs! {
+                        "activeId" => active_id, "courseId" => course_id, "uid" => uid,
+                        "clientip" => "", "useragent" => "", "latitude" => "-1", "longitude" => "-1",
+                        "appType" => "15", "fid" => fid, "name" => name, "validate" => "",
+                        "deviceCode" => device_code(&uid, &fid),
                     };
+                    let request = form_request!(endpoints::CHECKIN_SUBMIT.url, form, Some(referer));
                     let response = session
                         .send_once(request)
                         .await
@@ -399,7 +340,6 @@ impl Platform {
         .await
     }
 
-    /// 使用当前 profile 已保存的位置提交定位签到；单发不重放。
     #[allow(clippy::too_many_arguments)]
     pub async fn checkin_submit_location(
         &self,
@@ -410,12 +350,8 @@ impl Platform {
         active_id: &str,
         location: Arc<StoredCheckinLocation>,
     ) -> Result<SignOutcome, KernelError> {
-        let profile = store.profile(profile_id)?.ok_or_else(|| {
-            KernelError::new(ErrorCode::NotFound, format!("找不到 profile：{profile_id}"))
-        })?;
-        let uid = profile.uid;
-        let fid = profile.fid;
-        let name = profile.name;
+        let profile = require_profile(store, profile_id)?;
+        let (uid, fid, name) = (profile.uid, profile.fid, profile.name);
         let course_id = course_id.to_owned();
         let class_id = class_id.to_owned();
         let active_id = active_id.to_owned();
@@ -442,32 +378,15 @@ impl Platform {
                         "mockData": { "strategy": 0, "probability": -1 }
                     })
                     .to_string();
-                    let form = vec![
-                        ("name".to_string(), name.clone()),
-                        ("address".to_string(), location.address.clone()),
-                        ("activeId".to_string(), active_id.clone()),
-                        ("courseId".to_string(), course_id.clone()),
-                        ("uid".to_string(), uid.clone()),
-                        ("clientip".to_string(), String::new()),
-                        ("latitude".to_string(), latitude_text),
-                        ("longitude".to_string(), longitude_text),
-                        ("fid".to_string(), fid.clone()),
-                        ("appType".to_string(), "15".to_string()),
-                        ("ifTiJiao".to_string(), "1".to_string()),
-                        ("validate".to_string(), String::new()),
-                        ("deviceCode".to_string(), device_code(&uid, &fid)),
-                        ("vpProbability".to_string(), "-1".to_string()),
-                        ("vpStrategy".to_string(), String::new()),
-                        ("locationResult".to_string(), location_result),
-                    ];
-                    let request = Request {
-                        method: Method::Post,
-                        url: endpoints::CHECKIN_SUBMIT.url.to_owned(),
-                        query: Vec::new(),
-                        form,
-                        referer: Some(referer),
-                        cookies: Vec::new(),
+                    let form = pairs! {
+                        "name" => name, "address" => &location.address, "activeId" => active_id,
+                        "courseId" => course_id, "uid" => uid, "clientip" => "",
+                        "latitude" => latitude_text, "longitude" => longitude_text, "fid" => fid,
+                        "appType" => "15", "ifTiJiao" => "1", "validate" => "",
+                        "deviceCode" => device_code(&uid, &fid), "vpProbability" => "-1", "vpStrategy" => "",
+                        "locationResult" => location_result,
                     };
+                    let request = form_request!(endpoints::CHECKIN_SUBMIT.url, form, Some(referer));
                     let response = session
                         .send_once(request)
                         .await

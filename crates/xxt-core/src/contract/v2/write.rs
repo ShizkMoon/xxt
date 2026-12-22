@@ -6,7 +6,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{ChallengeResponse, NextStep, WritePreviewVersion, WriteResultVersion};
+use super::{wire_enum, ChallengeResponse, NextStep, WritePreviewVersion, WriteResultVersion};
 
 /// 写目标：课程、作业序号与平台三件套。都是公开定位字段。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -30,12 +30,13 @@ pub struct WriteQuestionSummary {
     pub fields: Vec<String>,
 }
 
-/// 写模式：v1 只提交，临时保存未取证。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum WriteMode {
-    Submit,
-}
+wire_enum!(plain
+    /// 写模式：v1 只提交，临时保存未取证。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub enum WriteMode {
+        Submit => "submit",
+    }
+);
 
 /// 提交请求摘要：端点路径已去掉查询串与主机，避免泄露表单 token。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -67,27 +68,22 @@ pub struct WritePreview {
     pub next: Option<NextStep>,
 }
 
-/// 提交结果状态。`already_submitted` 复用业务键已确认的原结果；`unknown` 不自动重放。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum WriteStatus {
-    Submitted,
-    AlreadySubmitted,
-    Rejected,
-    Unknown,
-    ChallengeRequired,
-    Failed,
-}
+wire_enum!(plain
+    /// 提交结果状态。`already_submitted` 复用业务键已确认的原结果；`unknown` 不自动重放。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub enum WriteStatus {
+        Submitted => "submitted", AlreadySubmitted => "already_submitted", Rejected => "rejected",
+        Unknown => "unknown", ChallengeRequired => "challenge_required", Failed => "failed",
+    }
+);
 
-/// 平台回查状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum WriteVerificationState {
-    Submitted,
-    Rejected,
-    Unknown,
-    Pending,
-}
+wire_enum!(plain
+    /// 平台回查状态。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub enum WriteVerificationState {
+        Submitted => "submitted", Rejected => "rejected", Unknown => "unknown", Pending => "pending",
+    }
+);
 
 /// 结果核验摘要；`source` 是稳定来源标签，不携带页面原文。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -97,15 +93,13 @@ pub struct WriteVerification {
     pub source: String,
 }
 
-/// 写意图状态的安全投影，避免结果结构依赖存储枚举。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum WriteIntentStateView {
-    Intent,
-    Confirmed,
-    Unknown,
-    Failed,
-}
+wire_enum!(plain
+    /// 写意图状态的安全投影，避免结果结构依赖存储枚举。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    pub enum WriteIntentStateView {
+        Intent => "intent", Confirmed => "confirmed", Unknown => "unknown", Failed => "failed",
+    }
+);
 
 /// 提交输出；`events_cursor` 与结果/事件在同一 SQLite 事务里写入。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

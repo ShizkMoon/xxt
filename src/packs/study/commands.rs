@@ -10,9 +10,9 @@ use xxt_core::contract::v2::events::{RunWaitingData, StudyClaimExhaustedData};
 use xxt_core::contract::v2::manifest::{Effect, Scope};
 use xxt_core::contract::v2::{
     answer_schema, AgentClaim, AgentClaimVersion, AssetManifest, AssetManifestVersion, AssetRole,
-    AssetStats, Claim, JobStatus, ManifestAsset, PauseKind, PendingQuiz, StudyPause,
-    StudyPauseOutput, StudyPauseReason, StudyPauseVersion, StudyPending, StudyPendingVersion,
-    StudyStartOutput,
+    AssetStats, AssetStatus, Claim, JobStatus, ManifestAsset, ManifestSource, PauseKind,
+    PendingQuiz, StudyPause, StudyPauseOutput, StudyPauseReason, StudyPauseVersion, StudyPending,
+    StudyPendingVersion, StudyStartOutput,
 };
 
 use crate::kernel::cas::Cas;
@@ -29,7 +29,8 @@ use crate::kernel::store::{
 use crate::packs::library::common::resolve_course_selector;
 
 use super::quiz::{resume_study_run, submit_study_answer};
-use super::state::{has_valid_claim, quiz_policy, random_token_hex, StudyState};
+use super::state::{has_valid_claim, quiz_policy, random_token_hex, QuizAssetSource, StudyState};
+use super::tx as study_tx;
 use super::worker::{job_status, map_run_error, run_study_with, StudyOptions};
 
 /// `xxt study start [course] [--course-id id] [--clazzid id] [--input answers.json|--detach]` 的参数。
@@ -399,8 +400,8 @@ fn release_claim(
             format!("run {run_id} 状态已变化"),
         ));
     }
-    let events_cursor = crate::packs::study::tx::latest_seq_in_tx(&tx, profile_id)?;
-    tx.commit().map_err(crate::packs::study::tx::db_err)?;
+    let events_cursor = study_tx::latest_seq_in_tx(&tx, profile_id)?;
+    study_tx::commit(tx)?;
     Ok(AgentClaim {
         schema_version: AgentClaimVersion,
         claim: None,
@@ -449,13 +450,13 @@ fn claim_next(
                AND waiting_reason = 'answer'
              ORDER BY created_at ASC, id ASC",
             )
-            .map_err(crate::packs::study::tx::db_err)?;
+            .map_err(study_tx::db_err)?;
         let rows = statement
             .query_map([profile_id], |row| row.get::<_, String>(0))
-            .map_err(crate::packs::study::tx::db_err)?;
+            .map_err(study_tx::db_err)?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(crate::packs::study::tx::db_err)?);
+            out.push(row.map_err(study_tx::db_err)?);
         }
         out
     };
@@ -597,8 +598,8 @@ fn claim_next(
         });
         break;
     }
-    let events_cursor = crate::packs::study::tx::latest_seq_in_tx(&tx, profile_id)?;
-    tx.commit().map_err(crate::packs::study::tx::db_err)?;
+    let events_cursor = study_tx::latest_seq_in_tx(&tx, profile_id)?;
+    study_tx::commit(tx)?;
     if wrote_event {
         crate::kernel::events::notify_event_written();
     }
@@ -659,6 +660,8 @@ async fn files_async(
     let local = ctx.source() == InvocationSource::Local;
     let mut assets = Vec::new();
     let mut materialized_by_object: HashMap<String, ManifestAsset> = HashMap::new();
+    let mut materialized_by_sha: HashMap<String, ManifestAsset> = HashMap::new();
+    let cas = Cas::new(ctx.temp.clone());
     if let Some(quiz) = state.quiz.as_ref() {
         for source in &quiz.assets {
             let role = proto_role(source.role);
@@ -668,33 +671,73 @@ async fn files_async(
                 AssetRole::Audio => AssetRole::Audio,
                 _ => AssetRole::Attachment,
             };
-            let asset_ref = crate::proto::model::AssetRef {
-                id: source.id.clone(),
-                qid: source.qid.clone(),
-                child_id: source.child_id.clone(),
-                role,
-                option_key: source.option_key.clone(),
-                source: crate::proto::model::AssetSource::ObjectId {
-                    objectid: source.objectid.clone(),
-                },
-                filename: source.filename.clone(),
-            };
-            let asset = if let Some(cached) = materialized_by_object.get(&source.objectid) {
-                // 同一 objectid 只物化一次；每个引用仍保留自己的 role/qid/子题位置语义。
-                let mut cloned = cached.clone();
-                cloned.id = source.id.clone();
-                cloned.qid = Some(source.qid.clone());
-                cloned.child_id = source.child_id.clone();
-                cloned.role = manifest_role;
-                cloned.option_key = source.option_key.clone();
-                cloned
-            } else {
-                let asset = crate::packs::library::assets::materialize_asset(
-                    ctx, &platform, profile_id, &asset_ref, local,
-                )
-                .await?;
-                materialized_by_object.insert(source.objectid.clone(), asset.clone());
+            let apply_ref = |mut asset: ManifestAsset| -> ManifestAsset {
+                asset.id = source.id.clone();
+                asset.qid = Some(source.qid.clone());
+                asset.child_id = source.child_id.clone();
+                asset.role = manifest_role;
+                asset.option_key = source.option_key.clone();
+                asset.filename = source.filename.clone();
                 asset
+            };
+            if let Some(objectid) = source.objectid.as_deref() {
+                let asset = if let Some(cached) = materialized_by_object.get(objectid) {
+                    // 同一 objectid 只物化一次；每个引用仍保留自己的 role/qid/子题位置语义。
+                    apply_ref(cached.clone())
+                } else {
+                    let asset_ref = crate::proto::model::AssetRef {
+                        id: source.id.clone(),
+                        qid: source.qid.clone(),
+                        child_id: source.child_id.clone(),
+                        role,
+                        option_key: source.option_key.clone(),
+                        source: crate::proto::model::AssetSource::ObjectId {
+                            objectid: objectid.to_string(),
+                        },
+                        filename: source.filename.clone(),
+                    };
+                    let asset = crate::packs::library::assets::materialize_asset(
+                        ctx, &platform, profile_id, &asset_ref, local,
+                    )
+                    .await?;
+                    materialized_by_object.insert(objectid.to_string(), asset.clone());
+                    asset
+                };
+                assets.push(asset);
+                continue;
+            }
+            // 直链素材在准备 quiz 时已入 CAS：这里只校验并物化摘要，不保存或回显 URL。
+            let asset = match source.sha256.as_deref() {
+                Some(sha) => {
+                    if let Some(cached) = materialized_by_sha.get(sha) {
+                        apply_ref(cached.clone())
+                    } else {
+                        match cas.verify(Some(profile_id), sha) {
+                            Ok(blob) => {
+                                let asset = ManifestAsset {
+                                    id: source.id.clone(),
+                                    qid: Some(source.qid.clone()),
+                                    child_id: source.child_id.clone(),
+                                    material_id: None,
+                                    role: manifest_role,
+                                    option_key: source.option_key.clone(),
+                                    source: ManifestSource::DirectUrl,
+                                    status: AssetStatus::Materialized,
+                                    filename: source.filename.clone(),
+                                    mime: Some(blob.mime.clone()),
+                                    bytes: Some(blob.bytes),
+                                    sha256: Some(blob.sha256.clone()),
+                                    path: local.then(|| blob.path.display().to_string()),
+                                    error: None,
+                                };
+                                materialized_by_sha.insert(sha.to_string(), asset.clone());
+                                asset
+                            }
+                            Err(_) => direct_asset_failure(source, manifest_role),
+                        }
+                    }
+                }
+                None => direct_asset_failure(source, manifest_role),
             };
             assets.push(asset);
         }
@@ -715,6 +758,25 @@ async fn files_async(
         },
         assets,
     })
+}
+
+fn direct_asset_failure(source: &QuizAssetSource, role: AssetRole) -> ManifestAsset {
+    ManifestAsset {
+        id: source.id.clone(),
+        qid: Some(source.qid.clone()),
+        child_id: source.child_id.clone(),
+        material_id: None,
+        role,
+        option_key: source.option_key.clone(),
+        source: ManifestSource::DirectUrl,
+        status: AssetStatus::Failed,
+        filename: source.filename.clone(),
+        mime: None,
+        bytes: None,
+        sha256: None,
+        path: None,
+        error: Some("直链素材未在 CAS 中物化或校验失败".to_string()),
+    }
 }
 
 fn proto_role(role: AssetRole) -> crate::proto::model::AssetRole {
@@ -821,7 +883,6 @@ fn pause_one(
         &ctx.config.notify,
         now,
     )?;
-    tx.commit().map_err(crate::packs::study::tx::db_err)?;
-    crate::kernel::events::notify_event_written();
+    study_tx::commit_notify(tx)?;
     job_status(ctx, profile_id, run_id)
 }

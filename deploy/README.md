@@ -42,8 +42,6 @@ sudo editor /etc/xxt/xxt.toml
 | 环境变量 | `secret_env = "XXT_WEBHOOK_OPS_SECRET"` | systemd drop-in 或 Docker `-e` 注入 |
 | 文件 | `secret_file = "/etc/xxt/webhook-ops.secret"` | 属主 `xxt`，权限必须是 `0600` |
 
-文件方式：
-
 ```bash
 printf '%s\n' '<webhook secret>' | sudo tee /etc/xxt/webhook-ops.secret >/dev/null
 sudo chown xxt:xxt /etc/xxt/webhook-ops.secret
@@ -69,10 +67,8 @@ sudo chmod 0640 /etc/systemd/system/xxt.service.d/env.conf
 
 需要自动处理音频题时配置外部转写：
 
-- `provider = "http"`：OpenAI 兼容 `POST /audio/transcriptions` multipart，字段 `url`、`model`，可选 `language`、`timeout_ms`（默认 60000）、`max_output_bytes`（默认 1048576），以及 `api_key_env` 或 `api_key_file` 二选一。非回环地址必须是 HTTPS；不跟随重定向。
+- `provider = "http"`：OpenAI 兼容 `POST /audio/transcriptions` multipart，字段 `url`、`model`，可选 `language`、`timeout_ms`（默认 60000）、`max_output_bytes`（默认 1048576），以及 `api_key_env` 或 `api_key_file`（至多配置一个，也可都不配置，此时不发 Authorization）。非回环地址必须是 HTTPS；不跟随重定向。
 - `provider = "command"`：无 shell 的 `argv`，必须包含 `{audio}`，可选 `{workspace}`；stdout 作为转写文本。
-
-示例（HTTP 转写；密钥只写环境变量名，不写配置文件正文）：
 
 ```toml
 [study]
@@ -85,7 +81,7 @@ model = "whisper-1"
 api_key_env = "XXT_TRANSCRIBE_API_KEY"
 ```
 
-转写密钥只写环境变量名或 `0600` 文件路径，不写入配置文件正文、Agent 工作区、日志或错误信息。转写文本仅写入当前 attempt 工作区的 `transcripts/<sha256>.txt`（`0600`），随工作区清理，不进入 CAS、数据库、事件或 pass 输出。`[study] listening_auto = true` 且 `provider = "none"` 时，独立 `xxt agent run` 启动预检失败；内嵌 Agent 启用时 `xxt serve` 启动预检失败。整批转写最多 3 路并发，按音频 `sha256` 去重并受绝对 deadline 约束；`command` 超时或取消会杀整个进程树。
+转写密钥只写环境变量名或 `0600` 文件路径，不写入配置正文、Agent 工作区、日志或错误信息。转写文本仅写入当前 attempt 工作区的 `transcripts/<sha256>.txt`（`0600`），随工作区清理，不进入 CAS、数据库、事件或 pass 输出。`[study] listening_auto = true` 且 `provider = "none"` 时，独立 `xxt agent run` 启动预检失败；内嵌 Agent 启用时 `xxt serve` 启动预检失败。整批转写最多 3 路并发，按音频 `sha256` 去重并受绝对 deadline 约束；`command` 超时或取消会杀整个进程树。
 
 ### 视频快进（可选）
 
@@ -93,7 +89,7 @@ api_key_env = "XXT_TRANSCRIBE_API_KEY"
 
 - 只有显式 `mode = "instant"` 且 `instant_probe = true` 才做一次瞬时探测，失败回退 `fast`；`instant_probe = false` 直接走 `fast`。
 - 媒体上报遇 `403` / `9010` 最多严格恢复 2 次：记录被拒摘要并暂停处理 challenge，解完重新读取 `media_status` 拿新 `dtoken`，摘要变化才继续且不重放旧上报；摘要未变则等待 60 s。
-- 真实证据：2901 s 视频用旧默认 `instant` + 8–16x 上报 30 次仍未 `isPassed`，最终 `Conflict`；91 s 视频 `standard` 1x 四次上报通过；默认 `fast` 1.6–2.0x + 30–90 s hop 已在真实账号 99 秒、339 秒、552 秒视频验证通过：99s 为 3 次上报、约 81–103 秒、进度 1/27→2/27；339s 为 `playing_secs=309/339`、`reports=5`（恢复前 1 次 + 续跑新增 4 次）、`card_page=2`、续跑观察约 86–148s；552s 为 `playing_secs=520/552`、`reports=6`、约 ≤4 分 47 秒；后两者所在课程进度 11/20→13/20（剩余 7 video pending），>552s 长视频与完整 20 点课程未跑完；执行期间无 `waiting(answer)` / `Captcha` / `Risk` / `Auth` / `ParseDrift` / `Unsupported` 错误。
+- 真实证据：2901 s 视频用旧默认 `instant` + 8–16x 上报 30 次仍未 `isPassed`，最终 `Conflict`；91 s 视频 `standard` 1x 四次上报通过；默认 `fast` 1.6–2.0x + 30–90 s hop 已在真实账号 99 / 339 / 552 秒视频验证通过（详见 [docs/design/implementation-status.md](../docs/design/implementation-status.md)）。
 
 启动前自检（创建数据库、临时目录探测与主密钥自检）：
 
@@ -111,6 +107,17 @@ sudo -u xxt env XXT_HOME=/var/lib/xxt xxt --config /etc/xxt/xxt.toml login --pho
 
 登录成功会创建 profile。后续用 `xxt account status` 查看 profile id 与名称。profile 选择器 `--profile` 在本机接受数字 id、`profiles.name` 或手机号；HTTP 头 `X-XXT-Profile` 只接受数字 id 或名称。
 
+登录 cookie 导入兜底仅在服务器本机执行：
+
+```bash
+sudo -u xxt env XXT_HOME=/var/lib/xxt xxt --config /etc/xxt/xxt.toml login --cookie-file - --phone <占位手机号> < ~/cookies.txt
+sudo -u xxt env XXT_HOME=/var/lib/xxt xxt --config /etc/xxt/xxt.toml login --cookie-file ~/cookies.txt --profile <profile id 或名称> --replace
+```
+
+- 只接受 Netscape `cookies.txt`（去 BOM、`#HttpOnly_`、域过滤、过期过滤，上限 1 MiB / 4096 数据行，拒绝目录与符号链接）；`-` 从 stdin 读。
+- `--profile` 与 `--phone` 至少给一个，同时给时必须指向同一 profile；导入前探测 `i.chaoxing.com/base` 并核对 uid，成功后复用加密 cookie 存储；已有非空 cookie 需 `--replace`，轮换写回使用 CAS。
+- `--server` 直接拒绝，不新增 Agent 命令。真实浏览器导出格式与真实账号导入未实测。
+
 创建 API key（明文只输出一次，库里只存 SHA-256 与 8 位前缀）：
 
 ```bash
@@ -120,20 +127,13 @@ sudo -u xxt env XXT_HOME=/var/lib/xxt xxt --config /etc/xxt/xxt.toml \
 
 scope 是精确匹配，不隐含继承：只读客户端给 `read`；需要执行写操作或 `study claim/answer` 给 `read,act`；`admin` 只用于 `/metrics` 等管理判断，admin 命令不会通过 HTTP 开放。绑定 profile 的 key 固定看到该 profile；未绑定的 key 必须在每次请求带 `X-XXT-Profile`。`act` key 不能创建或接管新手机号，新 profile 只在本机 `xxt login` 创建。
 
-保存 key 到调用端文件，权限 `0600`：
-
 ```bash
 umask 077
 printf '%s\n' 'xxt_<prefix>_<secret>' > ~/.config/xxt/api.key
 chmod 0600 ~/.config/xxt/api.key
 ```
 
-管理命令只在本机执行：
-
-```bash
-xxt ... key list
-xxt ... key revoke <key id>
-```
+管理命令只在本机执行：`xxt ... key list`、`xxt ... key revoke <key id>`。
 
 ## 4 systemd 运行
 
@@ -155,6 +155,7 @@ unit 要点：
 ### serve 运行边界
 
 - `serve.lock` 保证单实例；默认监听 `127.0.0.1:7777`，非回环监听必须显式 `--allow-insecure`，且 xxt 不内置 TLS，必须由反代终止 TLS。
+- systemd 路径（本节）未在 Linux 实机验证（未执行 `systemd-analyze verify` 或启动）；Windows 真实信号停机未自动化。Docker 路径已实机验证（见 §5）。
 - 管理命令 `serve`、`key`、`notify test`、`agent run`、`mcp` 不在 manifest；HTTP `/v1/commands/{id}` 不提供。命令 body 上限 1 MiB，最多 64 并发连接（超出 503），每 key 默认 120 req/min，停机排空连接 2 s。
 - `/readyz` 在后台角色异常或 SQLite 不可用时返回 503；日志只写 stderr，请求 body 不写日志。内嵌 Agent 仅在 `[agent] enabled = true` 时启动并做配置 / driver 预检。
 
@@ -168,7 +169,7 @@ curl -fsS http://127.0.0.1:7777/metrics | head
 
 ## 5 Docker 运行
 
-镜像多阶段构建：`rust:1.89-bookworm` 编译（`rusqlite` 0.43 要求 rustc 1.89+），`debian:bookworm-slim` 运行，仅含 CA 证书与二进制，非 root 用户 `xxt`（uid 10001），`XXT_HOME=/data`，卷 `/data`。
+镜像多阶段构建：`rust:1.89-bookworm` 编译（`rusqlite` 0.43 要求 rustc 1.89+），`debian:bookworm-slim` 运行，仅含 CA 证书与二进制，非 root 用户 `xxt`（uid 10001），`XXT_HOME=/data`，卷 `/data`。已实机验证构建、非 root 运行、`/data` 持久化、health / readyz / metrics 与 `SIGTERM` 优雅停机（systemd 路径未实机验证）。
 
 ```bash
 docker build -f deploy/Dockerfile -t xxt:local .
@@ -276,34 +277,10 @@ xxt --server https://xxt.example.invalid --key-file ~/.config/xxt/api.key manife
 - 非回环 HTTP 需要 `--allow-insecure`；生产只用 HTTPS。
 - 远程 CLI 先取 `/v1/manifest` 校验命令对当前 key 可见，再调用 `/v1/commands/{id}` 或专用 GET 路由。
 - `xxt.asset-manifest/v1` 输出里的 blob 由客户端下载到本机 TempRoot 并本地化 `path`；服务端路径不出现在响应里。
+- 远程附件（`homework.submit` / `study.answer` / `study.start` 的 `artifacts[].path`）只接受 `blob:<64hex>`；本地绝对路径仅 `Local` 调用可用，HTTP / Agent 来源拒绝。远程 CLI 在发送前校验并哈希本地附件并把 `path` 改写为 `blob:<sha>`；`homework.submit --yes`、`study.answer`、`study.start` 再 `PUT /v1/blobs/{sha256}`（`act` scope、300 s、200 MiB）写入当前 profile CAS。`homework.submit --dry-run` 只改写声明、不上传 blob 字节，预览按声明元数据校验并给出 warning。blob 只从当前 profile CAS 读取，缺失 `InputMissing`、损坏 `ValidationFailed`，错误不回显服务器路径。
 - 未绑定 profile 的 key 每次带 `--profile <id 或名称>`；绑定 key 可省略。
 
-### 签到与结果页
-
-```bash
-xxt --config /etc/xxt/xxt.toml checkin list <course_id> <class_id> --profile <profile>
-xxt --config /etc/xxt/xxt.toml checkin location --profile <profile>
-xxt --config /etc/xxt/xxt.toml checkin location --latitude <lat> --longitude <lon> --address '<地址>' --profile <profile>
-xxt --config /etc/xxt/xxt.toml checkin answer <course_id> <class_id> <active_id> --profile <profile>
-xxt --config /etc/xxt/xxt.toml homework result <course> <n> --profile <profile>
-```
-
-- `checkin answer` 只提交 `otherId=0` 且 `ifphoto=0`（相关开关为 0）的直接点击签到，或 `otherId=4` 使用已保存位置的定位签到；其余类型返回 `PhoneOnly`，未保存位置返回 `LocationRequired`。写请求单发不重放，超时 / 5xx 为 `WriteUnknown`；不写 events / outbox。
-- 签到位置只存 `checkin_locations`，坐标与地址不回显、不进日志或事件，随 profile 级联删除；手机端只做手机专属签到、位置上传与向服务器派发刷课任务，不在本地执行刷课。
-- `homework result` 只读不写库；未提交或待批阅 / 只读查看页不提供评分标记时返回 `Conflict`；结果可能含正确答案，按敏感数据对待。
-
-### MCP stdio
-
-```bash
-XXT_HOME=/var/lib/xxt xxt --config /etc/xxt/xxt.toml --profile <profile> mcp
-xxt --server https://xxt.example.invalid --key-file ~/.config/xxt/api.key --profile <profile> mcp
-```
-
-- 本机模式复用同一数据目录 / dispatcher；`--server` 复用 `RemoteClient`；`--key-file` 只与 `--server` 搭配。
-- stdin / stdout 每行一条 JSON-RPC 2.0，单行上限 8 MiB；stdout 只写协议响应，诊断与错误写 stderr；不是 HTTP 路由。
-- 工具名 `xxt_<命令 id 中 . 换 _>`，共 30 个；管理命令不在 manifest，不暴露；协议版本 2025-11-25 / 2025-06-18 / 2025-03-26 / 2024-11-05。
-- 在途 `tools/call` 上限 16，待调度 256（超出返回 `-32603`「服务繁忙：待处理的 tools/call 已达上限」）；stdin EOF 后宽限 200 ms；未知工具返回 `-32602`；命令错误以 `isError: true` + `xxt.error/v1` JSON 文本返回，不回显敏感参数。
-- 不要把 `xxt mcp` 直接暴露到网络；远程访问走 HTTPS `xxt serve` + `--server`。
+签到、结果页、MCP stdio、音频转写、视频快进、cookie 导入与 challenge 边界的操作细节见 [docs/operations.md](../docs/operations.md) §8；通用错误码与排查表见同文件 §10。
 
 ## 8 健康、监控与日志
 
@@ -313,7 +290,7 @@ xxt --server https://xxt.example.invalid --key-file ~/.config/xxt/api.key --prof
 | `GET /readyz` | 无 | 后台角色正常且 SQLite 可读时 200；否则 503 |
 | `GET /metrics` | 回环或 Bearer admin key | Prometheus 文本；`--metrics off` 时 404 |
 
-日志走 stdout / stderr（journald 或 `docker logs`）：`xxt serve` 启动输出一行 `xxt.serve/v1` 就绪 JSON，后台角色异常写 stderr 并触发优雅停机。请求 body 不写日志，错误不含密码、cookie、答案与 key。
+日志只写 stderr（journald 或 `docker logs`），stdout 只在 `xxt serve` 启动时输出一行 `xxt.serve/v1` 就绪 JSON；后台角色异常写 stderr 并触发优雅停机。请求 body 不写日志，错误不含密码、cookie、答案与 key。日志字段与指标清单见 [docs/operations.md](../docs/operations.md) §2。
 
 ## 9 备份与恢复
 
@@ -360,28 +337,15 @@ curl -fsS http://127.0.0.1:7777/readyz
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| 启动报 `配置无效` / `ConfigInvalid` | 显式 `--config` 文件不存在、未知字段或越界值 | 按错误里的字段路径修正；用 `xxt --config ... doctor` 复验 |
+| 启动报 `ConfigInvalid` | 显式 `--config` 文件不存在、未知字段或越界值 | 按错误里的字段路径修正；用 `xxt --config ... doctor` 复验 |
 | 报 `密钥文件权限过宽（需要 0600）` | `secret_file` 可被组或其他用户读取 | `chmod 0600` 并确保属主是运行用户 |
 | 报 `主密钥文件权限过宽` 或长度错误 | `master.key` 被改权限、截断或替换 | 从备份恢复成对的 `master.key`；权限 `0600` |
 | 报 `数据目录已有另一个 xxt serve 在运行` | `serve.lock` 被另一进程持有 | 停掉旧进程；锁随进程退出释放，文件本身保留 |
-| 报 `非回环监听必须使用 TLS 或本机反向代理` | `listen` 不是回环且未加 `--allow-insecure` | 改回 `127.0.0.1:7777` 交给反代；容器桥接模式按上文处理 |
+| 报 `非回环监听必须使用 TLS 或本机反向代理` | `listen` 不是回环且未加 `--allow-insecure` | 改回 `127.0.0.1:7777` 交给反代；容器桥接模式按 §5 处理 |
 | 容器内登录提示无法读取密码 | `docker exec` 未带 `-it`，无 TTY | 加 `-it`；非 TTY 时从 stdin 第一行读密码 |
-| HTTP 401 `API key 无效或已吊销` | key 错、被吊销或文件含多余空白 | 核对 `key` 明文；吊销后重建 |
-| HTTP 403 `作用域不能执行命令` | key 缺少 `read` 或 `act` | 重建带对应 scope 的 key；scope 不继承 |
-| HTTP 403 `API key 绑定的 profile 与 X-XXT-Profile 不一致` | 绑定了 A 却请求 B | 去掉该头或改用对应 profile |
-| HTTP 429 带 `Retry-After` | 每 key 令牌桶限流或平台风控 | 按 `Retry-After` 重试；调高 `limits.api_rate_per_min` 需评估平台限流 |
-| `GET /readyz` 返回 503 | 某后台角色异常或 SQLite 不可读 | 看 journal；检查磁盘空间与 `/var/lib/xxt` 权限 |
-| Webhook 一直投递失败 | 接收端不可达、签名密钥不一致或超时（10 s） | `xxt notify test` 验证一次；查 `outbox.state='dead'` 与 `last_error` |
 | 反代后 `/metrics` 可被外网访问 | 反代连接来自回环被放行 | 在反代屏蔽 `/metrics` 或用 `--metrics off` |
 | 同机 CLI 看不到 serve 的临时资产 | CLI 与 serve 的 `TMPDIR` 或用户不同 | 用同一用户、同一系统临时目录运行；不要给 unit 开 `PrivateTmp` |
-| Agent 启动报转写未配置 | `[study] listening_auto = true` 且 `[agent.transcribe].provider = "none"` | 配置外部转写，或关闭 `listening_auto` 改用人工 `study answer` |
-| Agent 启动报原生音频不可用 | `[agent] audio_mode = "native"` | 改回 `transcribe`；当前所有驱动都没有音频输入通道 |
-| 音频题转写失败 | 外部服务不可达、超时、返回空文本或输出超限 | 检查 `url`、密钥、`timeout_ms` 与 `max_output_bytes`；失败时不会写答案 |
-| 签到返回 `PhoneOnly` / `LocationRequired` | 该签到只能在手机端完成，或当前 profile 未保存位置 | 到手机端处理；或先执行 `xxt checkin location` 保存位置 |
-| 签到返回 `WriteUnknown` | 签到写请求超时或平台 5xx；请求单发不重放 | 先 `xxt checkin list` 核对活动状态，再决定是否重新提交 |
-| `homework result` 返回 `Conflict` | 作业未提交，或待批阅 / 只读查看页不提供评分标记 | 先用 `homework show` 核对状态，待批阅后再试 |
-| 通用 antispider / 9010 挑战无法通过 | 平台安全校验返回 202 错答、302 跳登录或跳风控，或挑战已到错答上限 | 按 `captcha pending` / `captcha answer` 处理；跳登录时先重新登录；现网交互未实测，持续异常保留日志 |
-| `xxt mcp` 返回 `-32602` 或 `-32603` | 工具名未知，或在途 / 待调度调用达到上限（16 / 256） | 核对 `tools/list` 中的工具名；降低并发或等待在途调用完成；诊断看 stderr |
-| 内嵌 Agent 启动预检失败 | `[agent] enabled = true` 且 `listening_auto = true` 但转写 `provider = "none"`、`audio_mode = "native"` 或 driver 不可用 | 配置外部转写 / driver，或关闭 `listening_auto` / `enabled` |
-| 视频任务点长时间 `Conflict` / 未通过 | 旧默认 `instant` + 8–16x 在真实长视频（2901 s）上报 30 次仍未 `isPassed` | 用当前默认 `fast` 1.6–2.0x + 30–90 s hop，先核对平台是否已 `isPassed`；默认 `fast` 已在 99 秒、339 秒、552 秒视频通过，>552s 长视频与完整 20 点课程未跑完（当前 13/20，剩余 7 video pending），勿反复用 `instant` 重试 |
-| 视频上报遇 `403` / `9010` | 平台要求处理 challenge | 保持 `auto_solve = true` 或按 `captcha pending` / `captcha answer` 处理；最多恢复 2 次，摘要不变等待 60 s，不会重放旧上报 |
+| `GET /readyz` 返回 503 | 某后台角色异常或 SQLite 不可读 | 看 journal；检查磁盘空间与 `/var/lib/xxt` 权限 |
+| Webhook 一直投递失败 | 接收端不可达、签名密钥不一致或超时（10 s） | `xxt notify test` 验证一次；查 `outbox.state='dead'` 与 `last_error` |
+
+其余运行期错误（鉴权、限流、签到、视频、转写、挑战、附件、MCP 与 Agent 预检等）按 [docs/operations.md](../docs/operations.md) §10 处理。

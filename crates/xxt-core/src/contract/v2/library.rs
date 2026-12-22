@@ -7,17 +7,16 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CourseDetailVersion, CourseListVersion, HomeworkDetailVersion, HomeworkListVersion,
+    wire_enum, CourseDetailVersion, CourseListVersion, HomeworkDetailVersion, HomeworkListVersion,
     HomeworkResultVersion, MaterialListVersion,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ListView {
-    #[default]
-    Brief,
-    Full,
-}
+wire_enum!(plain
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
+    pub enum ListView {
+        #[default] Brief => "brief", Full => "full",
+    }
+);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

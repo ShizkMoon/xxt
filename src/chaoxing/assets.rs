@@ -1,21 +1,20 @@
-//! 资产解析与下载（B2/B4 已取证规则）：objectid → `/ananas/status/` → 官方 CDN 白名单逐跳。
-//!
-//! 所有请求仍经 `Gate`：status 走会话 `call_url`（Media 类），二进制走 Binary 类且 CDN 按
-//! origin 归一个 scope。这里只把字节落到调用方给的暂存路径；内容寻址、嗅探与配额由 CAS 管。
-
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
+use serde_json::json;
 
-use crate::kernel::error::{ErrorCode, KernelError};
+use crate::kernel::error::{ErrorCode, KernelError, NextStep};
 use crate::proto::class::{canonical_endpoint_id, scope_for};
 use crate::proto::endpoints::{media_status_url, DOWNLOAD};
 use crate::proto::error::ProtoError;
 use crate::proto::model::{AssetSource, Course};
 use crate::proto::session::{params, Session};
-use crate::proto::transport::{BinaryRequest, BinaryResponse, Method};
+use crate::proto::transport::{
+    is_antispider_response, is_login_location, is_login_page, BinaryRequest, BinaryResponse,
+    Method, Response,
+};
 
 use super::platform::{proto_error_to_kernel, Platform};
 use super::transport::GateTransport;
@@ -25,8 +24,10 @@ const STATUS_REFERER: &str = "https://mooc1.chaoxing.com/";
 const OFFICIAL_DOMAINS: [&str; 2] = ["chaoxing.com", "chaoxingcdn.com"];
 const MAX_REDIRECT_HOPS: usize = 6;
 const RETRY_WAIT: Duration = Duration::from_millis(1500);
+const MAX_TRANSIENT_RETRIES: usize = 2;
+const TRANSIENT_BACKOFF: Duration = Duration::from_millis(500);
+const RATE_WAIT_FALLBACK_SECS: u32 = 60;
 
-/// 一项资产下载的失败：`Item` 写进 manifest 失败项，`Fatal` 让整条命令/run 停下。
 #[derive(Debug)]
 pub enum MediaFetchError {
     Item(String),
@@ -39,7 +40,6 @@ impl From<KernelError> for MediaFetchError {
     }
 }
 
-/// 成功落到暂存路径的字节摘要；mime/sha256 由 CAS 嗅探与计算。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchedMedia {
     pub bytes: u64,
@@ -108,7 +108,6 @@ impl AssetError {
 }
 
 impl Platform {
-    /// 把一条题目素材引用（objectid 或页面直链）下载到 `dest`。
     pub async fn fetch_asset_media(
         &self,
         store: &mut crate::kernel::store::Store,
@@ -136,10 +135,16 @@ impl Platform {
                             )
                             .await
                             .map_err(|err| proto_failure(err, "读取媒体状态", phone))?;
+                        if let Some(failure) =
+                            text_response_failure(&response, "读取媒体状态", "ananas/status", phone)
+                        {
+                            return Err(failure.into());
+                        }
                         if response.status != 200 {
-                            return Err(Failure::Item(classify_error(
+                            return Err(Failure::Item(status_error(
                                 response.status,
                                 "ananas/status",
+                                false,
                             ))
                             .into());
                         }
@@ -157,7 +162,6 @@ impl Platform {
         .await
     }
 
-    /// 把课程资料项通过 `coursedata/downloadData` 302 地址下载到 `dest`。
     pub async fn fetch_material_media(
         &self,
         store: &mut crate::kernel::store::Store,
@@ -190,6 +194,11 @@ impl Platform {
                         )
                         .await
                         .map_err(|err| proto_failure(err, "解析资料下载入口", phone))?;
+                    if let Some(failure) =
+                        text_response_failure(&response, "解析资料下载入口", DOWNLOAD.id, phone)
+                    {
+                        return Err(failure.into());
+                    }
                     let Some(location) = response
                         .location
                         .as_deref()
@@ -203,13 +212,6 @@ impl Platform {
                         })
                         .into());
                     };
-                    if location.to_ascii_lowercase().contains("antispider") {
-                        return Err(Failure::Fatal(KernelError::new(
-                            ErrorCode::Captcha,
-                            "下载课程资料触发平台安全校验",
-                        ))
-                        .into());
-                    }
                     let url = resolve_location(&format!("{}/", DOWNLOAD.url), location);
                     fetch_with_fallback(
                         &binary,
@@ -298,7 +300,8 @@ async fn fetch_loop(
 ) -> Result<FetchedMedia, Failure> {
     let mut current = initial_url;
     let mut hops = 0usize;
-    let mut retry_kind: Option<&'static str> = None;
+    let mut packaging_retried = false;
+    let mut transient_retries = 0usize;
     loop {
         if !official_url(&current) {
             let host = host_of(&current).unwrap_or("未知主机").to_owned();
@@ -312,17 +315,8 @@ async fn fetch_loop(
             platform, session, profile_id, dest, &current, referer, phone,
         )
         .await?;
-        if matches!(response.status, 202 | 429) && retry_kind.is_none() {
-            retry_kind = Some(if response.status == 202 {
-                "CDN 下载（202 后重试）"
-            } else {
-                "CDN 下载（429 退避后重试）"
-            });
-            tokio::time::sleep(RETRY_WAIT).await;
-            response = fetch_once(
-                platform, session, profile_id, dest, &current, referer, phone,
-            )
-            .await?;
+        if let Some(failure) = binary_response_failure(&response, phone) {
+            return Err(failure);
         }
         match response.status {
             200 if response.bytes > 0 => {
@@ -335,13 +329,19 @@ async fn fetch_loop(
                 });
             }
             200 => return Err(Failure::Item(AssetError::EmptyBody)),
-            202 | 429 => {
-                let kind = retry_kind.unwrap_or("CDN 下载（重试）");
+            202 if !packaging_retried => {
+                packaging_retried = true;
+                tokio::time::sleep(RETRY_WAIT).await;
+            }
+            202 => {
                 return Err(Failure::Item(status_error(
-                    response.status,
-                    kind,
+                    202,
+                    "CDN 下载（202 后重试）",
                     referer_retried,
                 )));
+            }
+            429 => {
+                return Err(rate_failure("CDN 下载", 429, "被限流，稍后再试"));
             }
             300..=399 => {
                 let Some(location) = response.location.take() else {
@@ -351,14 +351,26 @@ async fn fetch_loop(
                 if hops > MAX_REDIRECT_HOPS {
                     return Err(Failure::Item(AssetError::TooManyRedirects));
                 }
-                current = join_url(&current, &location);
+                current = resolve_location(&current, &location);
+            }
+            status @ 500..=599 => {
+                if transient_retries < MAX_TRANSIENT_RETRIES {
+                    transient_retries += 1;
+                    tokio::time::sleep(TRANSIENT_BACKOFF * transient_retries as u32).await;
+                    continue;
+                }
+                return Err(rate_failure(
+                    "CDN 下载",
+                    status,
+                    &format!("HTTP {status}：重试 {transient_retries} 次仍失败（服务端错误）"),
+                ));
             }
             status => {
                 return Err(Failure::Item(status_error(
                     status,
                     "CDN 下载",
                     referer_retried,
-                )))
+                )));
             }
         }
     }
@@ -395,12 +407,102 @@ fn binary_scope(url: &str) -> String {
     }
 }
 
+fn auth_failure(action: &str, phone: &str) -> Failure {
+    Failure::Fatal(proto_error_to_kernel(
+        ProtoError::Auth,
+        action,
+        Some(phone),
+        None,
+    ))
+}
+
+fn captcha_failure(action: &str, endpoint: &str, phone: &str, status: Option<u16>) -> Failure {
+    let mut err = proto_error_to_kernel(
+        ProtoError::Captcha {
+            endpoint: endpoint.to_owned(),
+        },
+        action,
+        Some(phone),
+        None,
+    );
+    if let Some(status) = status {
+        err = err.with_details(json!({
+            "endpoint": endpoint,
+            "protocol": "unverified",
+            "status": status,
+            "antispider": true,
+        }));
+    }
+    Failure::Fatal(err)
+}
+
+fn rate_failure(action: &str, status: u16, message: &str) -> Failure {
+    let after_s = RATE_WAIT_FALLBACK_SECS;
+    Failure::Fatal(
+        KernelError::new(ErrorCode::RateLimited, format!("{action}失败：{message}"))
+            .with_next(NextStep::Retry { after_s })
+            .with_details(json!({
+                "status": status,
+                "retry_after_s": after_s,
+            })),
+    )
+}
+
+fn text_response_failure(
+    response: &Response,
+    action: &str,
+    endpoint: &str,
+    phone: &str,
+) -> Option<Failure> {
+    if is_antispider_response(response) || response.status == 418 {
+        return Some(captcha_failure(
+            action,
+            endpoint,
+            phone,
+            Some(response.status),
+        ));
+    }
+    if response.status == 401
+        || is_login_location(response.location.as_deref())
+        || (matches!(response.status, 200 | 403) && is_login_page(&response.body))
+    {
+        return Some(auth_failure(action, phone));
+    }
+    match response.status {
+        429 => Some(rate_failure(action, 429, "被限流，稍后再试")),
+        status @ 500..=599 => Some(rate_failure(
+            action,
+            status,
+            &format!("HTTP {status}：服务端错误"),
+        )),
+        _ => None,
+    }
+}
+
+fn binary_response_failure(response: &BinaryResponse, phone: &str) -> Option<Failure> {
+    let location = response.location.as_deref();
+    if response.status == 418
+        || location.is_some_and(|loc| loc.to_ascii_lowercase().contains("antispider"))
+    {
+        return Some(captcha_failure(
+            "CDN 下载",
+            "ananas/download",
+            phone,
+            Some(response.status),
+        ));
+    }
+    if response.status == 401 || is_login_location(location) {
+        return Some(auth_failure("CDN 下载", phone));
+    }
+    None
+}
+
 fn proto_failure(err: ProtoError, action: &str, phone: &str) -> Failure {
     match &err {
-        ProtoError::Auth | ProtoError::Captcha { .. } | ProtoError::Risk { .. } => {
-            Failure::Fatal(proto_error_to_kernel(err, action, Some(phone), None))
-        }
-        ProtoError::ParseDrift { .. } => {
+        ProtoError::Auth
+        | ProtoError::Captcha { .. }
+        | ProtoError::Risk { .. }
+        | ProtoError::ParseDrift { .. } => {
             Failure::Fatal(proto_error_to_kernel(err, action, Some(phone), None))
         }
         _ => Failure::Item(AssetError::Network),
@@ -426,10 +528,6 @@ fn media_url_of(body: &str) -> Result<String, Failure> {
     }
 }
 
-fn classify_error(status: u16, kind: &str) -> AssetError {
-    status_error(status, kind, false)
-}
-
 fn status_error(status: u16, kind: &str, referer_retried: bool) -> AssetError {
     let note = match status {
         403 if referer_retried => "已带 Referer 重试一次仍被拒，source 可能已过期",
@@ -448,21 +546,24 @@ fn status_error(status: u16, kind: &str, referer_retried: bool) -> AssetError {
 
 fn looks_like_text_payload(dest: &Path) -> bool {
     use std::io::Read;
-    let mut file = match std::fs::File::open(dest) {
-        Ok(file) => file,
-        Err(_) => return false,
+    let Ok(mut file) = std::fs::File::open(dest) else {
+        return false;
     };
     let mut head = [0u8; 64];
-    let n = match file.read(&mut head) {
-        Ok(n) => n,
-        Err(_) => return false,
+    let Ok(n) = file.read(&mut head) else {
+        return false;
     };
-    let bytes = head[..n]
-        .iter()
-        .copied()
-        .skip_while(|b| b.is_ascii_whitespace())
-        .collect::<Vec<_>>();
-    matches!(bytes.first(), Some(b'<') | Some(b'{') | Some(b'['))
+    let first = head[..n].iter().copied().find(|b| !b.is_ascii_whitespace());
+    matches!(first, Some(b'<') | Some(b'{') | Some(b'['))
+}
+
+fn split_host_port(authority: &str) -> (&str, Option<&str>) {
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            (host, Some(port))
+        }
+        _ => (authority, None),
+    }
 }
 
 fn official_url(url: &str) -> bool {
@@ -472,12 +573,7 @@ fn official_url(url: &str) -> bool {
     if authority.contains('@') {
         return false;
     }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
-            (host, Some(port))
-        }
-        _ => (authority, None),
-    };
+    let (host, port) = split_host_port(authority);
     if !matches!(port, None | Some("80") | Some("443")) {
         return false;
     }
@@ -507,15 +603,10 @@ fn origin_of(url: &str) -> Option<&str> {
 
 fn host_of(url: &str) -> Option<&str> {
     let (_, authority, _) = split_origin(url)?;
-    match authority.rsplit_once(':') {
-        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
-            Some(host)
-        }
-        _ => Some(authority),
-    }
+    Some(split_host_port(authority).0)
 }
 
-fn join_url(base: &str, location: &str) -> String {
+pub(crate) fn resolve_location(base: &str, location: &str) -> String {
     if location.starts_with("http://") || location.starts_with("https://") {
         return location.to_owned();
     }
@@ -523,31 +614,7 @@ fn join_url(base: &str, location: &str) -> String {
     if let Some(rest) = location.strip_prefix("//") {
         return format!("{scheme}://{rest}");
     }
-    let Some(origin) = origin_of(base) else {
-        return location.to_owned();
-    };
-    if location.starts_with('/') {
-        return format!("{origin}{location}");
-    }
-    let path = base.split(['?', '#']).next().unwrap_or(base);
-    let at = path
-        .rfind('/')
-        .filter(|at| *at >= origin.len())
-        .unwrap_or(origin.len());
-    format!("{}/{}", &path[..at], location)
-}
-
-fn resolve_location(base: &str, location: &str) -> String {
-    if location.starts_with("http://") || location.starts_with("https://") {
-        return location.to_owned();
-    }
-    let scheme = base.split_once("://").map_or("https", |(scheme, _)| scheme);
-    if let Some(rest) = location.strip_prefix("//") {
-        return format!("{scheme}://{rest}");
-    }
-    let Some(origin) = origin_of(base) else {
-        return location.to_owned();
-    };
+    let origin = origin_of(base).unwrap_or(base);
     if location.starts_with('/') {
         return format!("{origin}{location}");
     }

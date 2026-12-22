@@ -4,13 +4,9 @@
 //! `note` / `deprecated_note`。调用方判断成败只看退出码与 `xxt.error/v1` 的 `error.type`，
 //! 不解析 stderr 文本。
 
-use std::io::{self, Write};
-
 use anyhow::{Context, Result};
 use serde::Serialize;
-
-/// 写一行紧凑 JSON 到 stdout 并换行。序列化失败是程序员错误，但这里不 panic：
-/// 调用方拿到 `Err` 后由 `main` 换成错误信封，两者都只有一个 stdout 形状。
+use std::io::{self, Write};
 pub fn emit<T>(value: &T) -> Result<()>
 where
     T: Serialize + ?Sized,
@@ -23,13 +19,9 @@ where
         .and_then(|()| stdout.flush())
         .context("写 stdout 失败")
 }
-
-/// 人读进度与警告。`--json` 时也只进 stderr，不碰 stdout。
 pub fn note(message: &str) {
     eprintln!("{message}");
 }
-
-/// 弃用提示固定前缀，脚本可以按前缀过滤；它从不进 stdout。
 pub fn deprecated_note(message: &str) {
     eprintln!("弃用：{message}");
 }

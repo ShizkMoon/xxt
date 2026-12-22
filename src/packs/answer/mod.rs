@@ -3,19 +3,50 @@
 //! 默认或 `--dry-run` 只做只读预览；`--yes` 才进入写路径。答案只在进程内存里用于
 //! 校验与生成提交表单，不进入日志、错误、事件、checkpoint 或结果结构。
 
+macro_rules! kerr {
+    ($code:ident; $msg:expr) => {
+        KernelError::new(ErrorCode::$code, $msg)
+    };
+    ($code:ident; $msg:expr; fix $hint:expr) => {
+        KernelError::new(ErrorCode::$code, $msg).with_next(NextStep::Fix {
+            hint: $hint.to_string(),
+        })
+    };
+    ($code:ident; $msg:expr; next $next:expr) => {
+        KernelError::new(ErrorCode::$code, $msg).with_next($next)
+    };
+    ($code:ident; $msg:expr; details $details:expr) => {
+        KernelError::new(ErrorCode::$code, $msg).with_details($details)
+    };
+    ($code:ident; $msg:expr; fix $hint:expr; details $details:expr) => {
+        KernelError::new(ErrorCode::$code, $msg)
+            .with_next(NextStep::Fix {
+                hint: $hint.to_string(),
+            })
+            .with_details($details)
+    };
+}
+
+macro_rules! bail {
+    ($($tt:tt)*) => { return Err(kerr!{ $($tt)* }) };
+}
+
+mod artifact;
 mod submit;
 
+pub(crate) use artifact::ArtifactAccess;
 pub use submit::{reconcile_submit_run, resume_submit_run, resume_submit_run_for_profile};
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use xxt_core::contract::v2::manifest::{Effect, PauseKind, Scope};
 use xxt_core::contract::v2::{
-    answer_set_digest, validate_answers, AnswerError, AnswerSet, CompositeChildAnswer, ErrorCode,
-    NextStep, Question, QuestionSet, ValidatedAnswer, WriteMode, WriteOutput, WritePreview,
-    WritePreviewVersion, WriteQuestionSummary, WriteRequestSummary, WriteTarget,
+    answer_set_digest, AnswerError, AnswerSet, ArtifactKind, CompositeChildAnswer, ErrorCode,
+    NextStep, Question, QuestionSet, ValidatedAnswer, ValidatedArtifact, WriteMode, WriteOutput,
+    WritePreview, WritePreviewVersion, WriteQuestionSummary, WriteRequestSummary, WriteTarget,
 };
 
 use crate::chaoxing::Platform;
@@ -23,8 +54,9 @@ use crate::kernel::command::{BoxFuture, Command, CommandMeta, TypedCommand};
 use crate::kernel::dispatcher::Context;
 use crate::kernel::error::KernelError;
 use crate::kernel::registry::Registry;
+use crate::kernel::runs::sha256_hex;
 use crate::kernel::store::Store;
-use crate::proto::model::{Course, HomeworkItem, SubmitForm};
+use crate::proto::model::{Course, HomeworkItem, SubmitForm, UploadContext};
 
 use super::library::common::{
     course_keyword, is_pending, resolve_course, resolve_index, resolve_work_item,
@@ -116,22 +148,32 @@ async fn submit_async(
 
     if args.yes {
         if let Some(intent) = ctx.store.write_intent(profile_id, &business_key)? {
-            return submit::reconcile_existing_intent(
-                ctx,
-                &services.platform,
-                profile_id,
-                &keyword,
-                &course,
-                index,
-                &business_key,
-                &answer_digest,
-                intent,
-            )
-            .await
-            .map(WriteOutput::Result);
+            if submit::should_retry_failed_intent(ctx, &intent)? {
+                ctx.store
+                    .discard_failed_write_intent(profile_id, &business_key)?;
+            } else {
+                return submit::reconcile_existing_intent(
+                    ctx,
+                    &services.platform,
+                    profile_id,
+                    &keyword,
+                    &course,
+                    index,
+                    &business_key,
+                    &answer_digest,
+                    intent,
+                )
+                .await
+                .map(WriteOutput::Result);
+            }
         }
     }
 
+    let access = if args.yes {
+        ArtifactAccess::new(ctx, profile_id)
+    } else {
+        ArtifactAccess::preview(ctx, profile_id)
+    };
     let item = resolve_work_item(
         &services.platform,
         &mut ctx.store,
@@ -148,11 +190,20 @@ async fn submit_async(
         &item,
         index,
         &args.answers,
+        &access,
     )
     .await?;
 
     if !args.yes {
-        return preview(ctx, profile_id, &keyword, &prepared).map(WriteOutput::Preview);
+        submit::validate_preview(&services.platform, &mut ctx.store, profile_id, &prepared).await?;
+        return preview(
+            ctx,
+            profile_id,
+            &keyword,
+            &prepared,
+            access.has_unverified_blob(),
+        )
+        .map(WriteOutput::Preview);
     }
     if ctx
         .store
@@ -197,12 +248,19 @@ fn preview(
     profile_id: i64,
     keyword: &str,
     prepared: &Prepared,
+    unverified_blob: bool,
 ) -> Result<WritePreview, KernelError> {
     let existing = ctx.store.write_intent(profile_id, &prepared.business_key)?;
     let already_confirmed = existing
         .as_ref()
         .is_some_and(|intent| intent.state == crate::kernel::store::WriteIntentState::Confirmed);
     let mut warnings = Vec::new();
+    if unverified_blob {
+        warnings.push(
+            "附件 blob 仅按声明元数据预览，未核对字节；--yes 提交前需上传并通过服务端 CAS 校验"
+                .to_string(),
+        );
+    }
     if let Some(intent) = &existing {
         if already_confirmed {
             warnings.push("该答案的业务键已确认提交，不会再次发出写请求".to_string());
@@ -263,6 +321,12 @@ pub(super) struct Prepared {
     pub questions: Vec<WriteQuestionSummary>,
     pub request: WriteRequestSummary,
     pub form: SubmitForm,
+    /// 本次提交的校验后答案，仅在当前进程的两段式提交中使用。
+    pub validated: Vec<ValidatedAnswer>,
+    /// 题目集；从 checkpoint 恢复时为空，不重放上传或提交。
+    pub question_set: Option<QuestionSet>,
+    /// 作答页最终 URL，作为重新拉取 UploadContext 与上传 Referer 的来源。
+    pub task_url: String,
 }
 
 /// `homework:<course_id>:<n>:<sha256(answer-set)>`；课程用平台课程 id，不含答案原文。
@@ -270,6 +334,7 @@ pub(super) fn business_key(course_id: &str, index: u32, answer_digest: &str) -> 
     format!("homework:{}:{index}:{answer_digest}", course_id.trim())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_submit(
     platform: &Platform,
     store: &mut Store,
@@ -278,6 +343,7 @@ pub(super) async fn prepare_submit(
     item: &HomeworkItem,
     index: u32,
     answers: &AnswerSet,
+    access: &ArtifactAccess,
 ) -> Result<Prepared, KernelError> {
     let work_page = platform
         .homework_work_page(store, profile_id, item.url.clone())
@@ -292,7 +358,9 @@ pub(super) async fn prepare_submit(
             })
         })?;
     let question_set = build_question_set(Some(&work_page.page))?;
-    let validated = validate_answers(&question_set, answers).map_err(answer_error)?;
+    let validated = access
+        .validate(&question_set, answers)
+        .map_err(answer_error)?;
     let question_set_digest = xxt_core::contract::v2::question_set_digest(&question_set);
     let answer_set_digest = answer_set_digest(answers);
 
@@ -316,6 +384,9 @@ pub(super) async fn prepare_submit(
         questions,
         request,
         form,
+        validated,
+        question_set: Some(question_set),
+        task_url: work_page.url,
     })
 }
 
@@ -331,6 +402,26 @@ pub(crate) fn fill_form(
     form: &SubmitForm,
     validated: &[ValidatedAnswer],
     question_set: &QuestionSet,
+) -> Result<(SubmitForm, Vec<WriteQuestionSummary>), KernelError> {
+    fill_form_inner(form, validated, question_set, &BTreeMap::new(), false)
+}
+
+/// 提交前填入答案并附加已完成上传的附件嵌入 HTML；缺少任一附件嵌入时失败关闭。
+pub(crate) fn fill_form_with_embeds(
+    form: &SubmitForm,
+    validated: &[ValidatedAnswer],
+    question_set: &QuestionSet,
+    embeds: &BTreeMap<(String, u32), String>,
+) -> Result<(SubmitForm, Vec<WriteQuestionSummary>), KernelError> {
+    fill_form_inner(form, validated, question_set, embeds, true)
+}
+
+fn fill_form_inner(
+    form: &SubmitForm,
+    validated: &[ValidatedAnswer],
+    question_set: &QuestionSet,
+    embeds: &BTreeMap<(String, u32), String>,
+    require_embeds: bool,
 ) -> Result<(SubmitForm, Vec<WriteQuestionSummary>), KernelError> {
     let mut form = form.clone();
     let mut summaries = Vec::with_capacity(validated.len());
@@ -372,9 +463,13 @@ pub(crate) fn fill_form(
                 set_field(&mut form, &field, if *value { "true" } else { "false" })?;
                 fields.push(field);
             }
-            ValidatedAnswer::Text { text, .. } => {
+            ValidatedAnswer::Text {
+                text, artifacts, ..
+            } => {
                 let field = require_answer_field(&slot, qid)?;
-                set_field(&mut form, &field, &render_text_html(text))?;
+                let html =
+                    render_text_with_artifacts(text, artifacts.len(), qid, embeds, require_embeds)?;
+                set_field(&mut form, &field, &html)?;
                 fields.push(field);
             }
             ValidatedAnswer::FillBlank { blanks, .. } => {
@@ -427,7 +522,7 @@ pub(crate) fn fill_form(
                             format!("题 {qid} 不在题目集中"),
                         )
                     })?;
-                let encoded = encode_composite_answer(question, answers)?;
+                let encoded = encode_composite_answer(question, answers, embeds, require_embeds)?;
                 let field = require_answer_field(&slot, qid)?;
                 set_field(&mut form, &field, &encoded)?;
                 fields.push(field);
@@ -460,6 +555,8 @@ pub(crate) fn fill_form(
 fn encode_composite_answer(
     question: &Question,
     answers: &std::collections::BTreeMap<String, CompositeChildAnswer>,
+    embeds: &BTreeMap<(String, u32), String>,
+    require_embeds: bool,
 ) -> Result<String, KernelError> {
     let mut out = String::from("[{");
     for (index, child) in question.children.iter().enumerate() {
@@ -514,7 +611,15 @@ fn encode_composite_answer(
                 out.push_str(if *value { "true" } else { "false" });
             }
             (4, CompositeChildAnswer::Text(answer)) => {
-                let html = render_text_html(&answer.text);
+                let artifact_count = answer.artifacts.as_deref().map_or(0, <[_]>::len);
+                let owner = format!("{}/{}", question.qid, child.qid);
+                let html = render_text_with_artifacts(
+                    &answer.text,
+                    artifact_count,
+                    &owner,
+                    embeds,
+                    require_embeds,
+                )?;
                 let encoded = serde_json::to_string(&html).map_err(|err| {
                     KernelError::internal(format!("组合题文本 JSON 编码失败：{err}"))
                 })?;
@@ -538,6 +643,30 @@ fn encode_composite_answer(
 
 /// 文本答案按编辑器的 HTML 形状提交：每行一个 `<p>`，HTML 特殊字符转义。
 /// 与参考 `wrap_text_answer` 一致；契约层仍只接受纯文本。
+fn render_text_with_artifacts(
+    text: &str,
+    artifact_count: usize,
+    owner: &str,
+    embeds: &BTreeMap<(String, u32), String>,
+    require_embeds: bool,
+) -> Result<String, KernelError> {
+    let mut out = render_text_html(text);
+    for slot in 0..artifact_count {
+        let key = (owner.to_string(), u32::try_from(slot).unwrap_or(u32::MAX));
+        match embeds.get(&key) {
+            Some(embed) => out.push_str(embed),
+            None if require_embeds => {
+                return Err(KernelError::new(
+                    ErrorCode::Internal,
+                    format!("题 {owner} 的附件 {slot} 缺少上传嵌入结果"),
+                ));
+            }
+            None => {}
+        }
+    }
+    Ok(out)
+}
+
 fn render_text_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.split(['\n', '\r']) {
@@ -624,13 +753,166 @@ fn endpoint_path(action_url: &str) -> String {
     }
 }
 
+/// 已上传附件在 checkpoint 中的最小记录；不包含本地路径、文件名或答案内容。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UploadedArtifactRecord {
+    pub owner: String,
+    pub slot: u32,
+    pub kind: ArtifactKind,
+    pub sha256: String,
+    pub objectid: String,
+    pub embed_digest: String,
+}
+
+/// 待上传附件：`owner` 为顶层题 qid 或组合题 `父qid/子qid`，`slot` 为该答案内序号。
+#[derive(Debug, Clone)]
+pub(crate) struct PendingArtifact {
+    pub qid: String,
+    pub owner: String,
+    pub slot: u32,
+    pub artifact: ValidatedArtifact,
+}
+
+pub(crate) fn pending_artifacts(
+    validated: &[ValidatedAnswer],
+    access: &ArtifactAccess,
+) -> Result<Vec<PendingArtifact>, KernelError> {
+    let mut pending = Vec::new();
+    for answer in validated {
+        match answer {
+            ValidatedAnswer::Text { qid, artifacts, .. } => {
+                for (slot, artifact) in artifacts.iter().enumerate() {
+                    pending.push(PendingArtifact {
+                        qid: qid.clone(),
+                        owner: qid.clone(),
+                        slot: u32::try_from(slot)
+                            .map_err(|_| KernelError::internal("附件数量超出上限"))?,
+                        artifact: artifact.clone(),
+                    });
+                }
+            }
+            ValidatedAnswer::Composite { qid, answers } => {
+                for (child_qid, child) in answers {
+                    let CompositeChildAnswer::Text(text) = child else {
+                        continue;
+                    };
+                    let Some(artifacts) = &text.artifacts else {
+                        continue;
+                    };
+                    for (slot, artifact) in artifacts.iter().enumerate() {
+                        let validated = access
+                            .validate_artifact(child_qid, artifact)
+                            .map_err(answer_error)?;
+                        pending.push(PendingArtifact {
+                            qid: child_qid.clone(),
+                            owner: format!("{qid}/{child_qid}"),
+                            slot: u32::try_from(slot)
+                                .map_err(|_| KernelError::internal("附件数量超出上限"))?,
+                            artifact: validated,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    pending.sort_by(|left, right| {
+        left.owner
+            .cmp(&right.owner)
+            .then(left.slot.cmp(&right.slot))
+    });
+    Ok(pending)
+}
+
+/// 与 D60 一致的附件嵌入 HTML：图片进 `<img>`，非图片进 `<a>`（文件名转义）。
+pub(crate) fn embed_html(artifact: &ValidatedArtifact, objectid: &str) -> String {
+    if artifact.kind == ArtifactKind::Image {
+        format!(
+            r#"<img class="ans-ued-img" src="https://p.ananas.chaoxing.com/star4/{objectid}/origin.png">"#
+        )
+    } else {
+        let mut out = String::from(r#"<a href="/mooc-ans/ueditorupload/read?objectId="#);
+        out.push_str(objectid);
+        out.push_str("\">");
+        escape_html_into(&artifact.filename, &mut out);
+        out.push_str("</a>");
+        out
+    }
+}
+
+/// objectid 会被直接拼入嵌入 HTML/URL；只允许安全字符，避免属性或路径注入。
+pub(crate) fn valid_objectid(objectid: &str) -> bool {
+    !objectid.is_empty()
+        && objectid.len() <= 128
+        && objectid != "."
+        && objectid != ".."
+        && objectid
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+/// 复用已有上传记录；没有匹配记录时先重新校验本地文件再上传一次。
+///
+/// 上传前复核可缩小 TOCTOU 窗口，但复核与上传打开文件之间仍有竞态；
+/// 相同内容出现在不同 owner/slot 时按各自槽位独立上传（不做跨槽位去重）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_or_upload_artifact(
+    platform: &Platform,
+    store: &mut Store,
+    profile_id: i64,
+    upload: &UploadContext,
+    referer: &str,
+    item: &PendingArtifact,
+    records: &mut Vec<UploadedArtifactRecord>,
+    access: &ArtifactAccess,
+) -> Result<String, KernelError> {
+    if let Some(record) = records.iter().rev().find(|record| {
+        record.owner == item.owner
+            && record.slot == item.slot
+            && record.kind == item.artifact.kind
+            && record.sha256 == item.artifact.sha256
+            && valid_objectid(&record.objectid)
+            && record.embed_digest
+                == sha256_hex(embed_html(&item.artifact, &record.objectid).as_bytes())
+    }) {
+        return Ok(embed_html(&item.artifact, &record.objectid));
+    }
+    let path = access
+        .recheck_for_upload(&item.qid, &item.artifact)
+        .map_err(answer_error)?;
+    let objectid = platform
+        .homework_upload_attachment(store, profile_id, upload, referer, &item.artifact, &path)
+        .await?;
+    if !valid_objectid(&objectid) {
+        return Err(KernelError::new(
+            ErrorCode::ParseDrift,
+            "附件上传返回的 objectid 非法",
+        ));
+    }
+    let embed = embed_html(&item.artifact, &objectid);
+    let embed_digest = sha256_hex(embed.as_bytes());
+    records.retain(|record| !(record.owner == item.owner && record.slot == item.slot));
+    records.push(UploadedArtifactRecord {
+        owner: item.owner.clone(),
+        slot: item.slot,
+        kind: item.artifact.kind,
+        sha256: item.artifact.sha256.clone(),
+        objectid,
+        embed_digest,
+    });
+    Ok(embed)
+}
+
 pub(crate) fn answer_error(err: AnswerError) -> KernelError {
     let code = err.code();
     let message = err.to_string();
     let details = match &err {
         AnswerError::DuplicateQid { qid }
         | AnswerError::UnknownQid { qid }
-        | AnswerError::MissingQid { qid } => serde_json::json!({ "qid": qid }),
+        | AnswerError::MissingQid { qid } => {
+            serde_json::json!({ "qid": qid })
+        }
         AnswerError::QuestionUnsupported {
             unsupported_count,
             raw_types,
@@ -656,6 +938,9 @@ pub(crate) fn answer_error(err: AnswerError) -> KernelError {
         }),
         AnswerError::InvalidAnswer { qid, field, reason } => {
             serde_json::json!({ "qid": qid, "field": field, "reason": reason })
+        }
+        AnswerError::ArtifactMissing { qid, field } => {
+            serde_json::json!({ "qid": qid, "field": field })
         }
     };
     let hint = if code == ErrorCode::Unsupported {
@@ -721,7 +1006,6 @@ fn intent_state_label(state: crate::kernel::store::WriteIntentState) -> &'static
 #[cfg(test)]
 mod tests {
     use super::endpoint_path;
-
     #[test]
     fn endpoint_path_strips_host_query_and_fragment() {
         assert_eq!(

@@ -1,5 +1,7 @@
 //! `xxt`：v2 命令面入口。stdout 只有一个 JSON 对象或 NDJSON 事件流。
 
+#![allow(clippy::nonstandard_macro_braces)]
+
 use std::process::ExitCode;
 
 use clap::Parser;

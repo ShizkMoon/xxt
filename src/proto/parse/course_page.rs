@@ -1,8 +1,4 @@
 //! 课程中间页（`mooc1/visit/stucoursemiddle`）：`workEnc`/`openc`/`enc` 三个隐藏域。
-//!
-//! 这三个值是作业页与章节页的签名，同一次会话里对同一门课稳定；页面 `enc` 与
-//! `workEnc` 不通用（作业列表要用 `workEnc`）。取法按 `id` 属性找 `input`，
-//! 不依赖属性顺序：真实页面里 `value` 有时排在 `id` 前面。
 
 use std::collections::BTreeMap;
 
@@ -24,10 +20,9 @@ pub fn parse_course_page(html: &str) -> Result<CoursePageKeys, ProtoError> {
     })
 }
 
-/// 全部 `input[id][value]`。只收 hidden 与没写 type 的：可见输入框里的值不是签名。
 fn hidden_values(doc: &Html) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for input in doc.select(&selector("input")) {
+    for input in doc.select(selector("input")) {
         let value = input.value();
         let (Some(id), Some(text)) = (value.attr("id"), value.attr("value")) else {
             continue;
@@ -59,11 +54,7 @@ mod tests {
         assert_eq!(keys.work_enc, "abc123");
         assert_eq!(keys.openc, "107");
         assert_eq!(keys.page_enc, "page-enc");
-        assert_eq!(
-            parse_course_page("<html><body></body></html>")
-                .expect("空页也能解析")
-                .work_enc,
-            ""
-        );
+        let empty = parse_course_page("<html><body></body></html>").expect("空页也能解析");
+        assert_eq!(empty.work_enc, "");
     }
 }

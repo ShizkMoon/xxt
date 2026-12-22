@@ -3,19 +3,16 @@
 //! key 形如 `xxt_<prefix>_<secret>`，明文只在创建时返回一次；库里只存 `key_prefix` 与
 //! `sha256(明文 key)`。`scopes` 列存逗号分隔的规范顺序（`read,act,admin`），读出时解析回枚举。
 
-use rusqlite::{params, OptionalExtension, Row};
-use subtle::ConstantTimeEq as _;
-
 use super::{map_write_error, ApiKey, ApiScope, IssuedApiKey, NewApiKey, Store, StoreError};
 use crate::kernel::random_hex;
-
+use rusqlite::{params, OptionalExtension, Row};
+use subtle::ConstantTimeEq as _;
 const COLUMNS: &str = "id, label, key_prefix, key_hash, profile_id, scopes, created_at, \
                        last_used_at, revoked_at";
-
+const LAST_USED_REFRESH_SECS: i64 = 60;
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest as _;
     use std::fmt::Write as _;
-
     let digest = sha2::Sha256::digest(bytes);
     let mut hex = String::with_capacity(64);
     for byte in digest {
@@ -23,7 +20,6 @@ pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     }
     hex
 }
-
 fn canonical_scopes(scopes: &[ApiScope]) -> Vec<ApiScope> {
     ApiScope::ALL
         .iter()
@@ -31,7 +27,6 @@ fn canonical_scopes(scopes: &[ApiScope]) -> Vec<ApiScope> {
         .filter(|scope| scopes.contains(scope))
         .collect()
 }
-
 fn encode_scopes(scopes: &[ApiScope]) -> String {
     scopes
         .iter()
@@ -39,19 +34,17 @@ fn encode_scopes(scopes: &[ApiScope]) -> String {
         .collect::<Vec<_>>()
         .join(",")
 }
-
 fn decode_scopes(raw: &str) -> Result<Vec<ApiScope>, String> {
-    let mut scopes = Vec::new();
-    for part in raw.split(',').filter(|part| !part.is_empty()) {
-        let scope = ApiScope::parse(part).ok_or_else(|| format!("未知的 scope：{part}"))?;
-        scopes.push(scope);
-    }
+    let scopes = raw
+        .split(',')
+        .filter(|part| !part.is_empty())
+        .map(|part| ApiScope::parse(part).ok_or_else(|| format!("未知的 scope：{part}")))
+        .collect::<Result<Vec<_>, _>>()?;
     if scopes.is_empty() {
         return Err("scopes 为空".to_string());
     }
     Ok(scopes)
 }
-
 fn api_key_row(row: &Row<'_>) -> rusqlite::Result<ApiKey> {
     let raw_scopes: String = row.get(5)?;
     let scopes = decode_scopes(&raw_scopes).map_err(|msg| {
@@ -73,15 +66,10 @@ fn api_key_row(row: &Row<'_>) -> rusqlite::Result<ApiKey> {
         revoked_at: row.get(8)?,
     })
 }
-
 impl Store {
-    /// 新建 API key。生成 `xxt_<prefix>_<secret>`，只存前缀与 SHA-256；明文放在返回值的
-    /// `key` 字段里，仅此一次。`scopes` 至少一个，按 `read,act,admin` 规范顺序去重存储。
     pub fn create_api_key(&mut self, new: NewApiKey, now: i64) -> Result<IssuedApiKey, StoreError> {
         if new.scopes.is_empty() {
-            return Err(StoreError::InvalidInput(
-                "api key 至少需要一个 scope".to_string(),
-            ));
+            fail! { StoreError::InvalidInput("api key 至少需要一个 scope".to_string(),) };
         }
         let scopes = canonical_scopes(&new.scopes);
         let id = random_hex(16);
@@ -110,58 +98,56 @@ impl Store {
         })?;
         Ok(IssuedApiKey { key, api_key })
     }
-
-    /// 按 id 读一行（包含已吊销的）；没有返回 `None`。
     pub fn api_key(&self, id: &str) -> Result<Option<ApiKey>, StoreError> {
+        let sql = format!("SELECT {COLUMNS} FROM api_keys WHERE id = ?1");
         Ok(self
             .conn()
-            .query_row(
-                &format!("SELECT {COLUMNS} FROM api_keys WHERE id = ?1"),
-                params![id],
-                api_key_row,
-            )
+            .query_row(&sql, params![id], api_key_row)
             .optional()?)
     }
-
-    /// 列出全部 key（含已吊销，按创建时间、id 升序）。行内仍含 `key_hash`，仅限本地管理；
     /// HTTP / CLI 输出用 [`crate::serve::keys::KeySummary`] 脱敏。
     pub fn list_api_keys(&self) -> Result<Vec<ApiKey>, StoreError> {
         let mut stmt = self.conn().prepare(&format!(
             "SELECT {COLUMNS} FROM api_keys ORDER BY created_at ASC, id ASC"
         ))?;
         let rows = stmt.query_map([], api_key_row)?;
-        let mut keys = Vec::new();
-        for row in rows {
-            keys.push(row?);
-        }
-        Ok(keys)
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
-
-    /// 用明文 key 校验：算 SHA-256 后与库中每条 hash 做常量时间比较，未吊销时刷新
-    /// `last_used_at` 并返回该行。未知或已吊销返回 `None`。
     pub fn verify_api_key(
         &mut self,
         presented: &str,
         now: i64,
     ) -> Result<Option<ApiKey>, StoreError> {
         let key_hash = sha256_hex(presented.as_bytes());
-        let mut stmt = self
+        let Some(mut record) = self
             .conn()
-            .prepare(&format!("SELECT {COLUMNS} FROM api_keys ORDER BY id ASC"))?;
-        let rows = stmt.query_map([], api_key_row)?;
-        let mut matched: Option<ApiKey> = None;
-        for row in rows {
-            let record = row?;
-            let same = record.key_hash.as_bytes().ct_eq(key_hash.as_bytes()).into();
-            if same && matched.is_none() {
-                matched = Some(record);
-            }
-        }
-        let Some(mut record) = matched else {
+            .query_row(
+                &format!("SELECT {COLUMNS} FROM api_keys WHERE key_hash = ?1"),
+                params![key_hash],
+                api_key_row,
+            )
+            .optional()?
+        else {
             return Ok(None);
         };
-        if record.revoked_at.is_some() {
+        let same = bool::from(record.key_hash.as_bytes().ct_eq(key_hash.as_bytes()));
+        if !same || record.revoked_at.is_some() {
             return Ok(None);
+        }
+        let refresh = record
+            .last_used_at
+            .is_none_or(|last| now.saturating_sub(last) >= LAST_USED_REFRESH_SECS);
+        if !refresh {
+            // 节流期内只确认没有并发吊销，不拿写锁。
+            let active: Option<i64> = self
+                .conn()
+                .query_row(
+                    "SELECT 1 FROM api_keys WHERE id = ?1 AND revoked_at IS NULL",
+                    params![record.id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            return Ok(active.map(|_| record));
         }
         let changed = self.conn().execute(
             "UPDATE api_keys SET last_used_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
@@ -174,7 +160,6 @@ impl Store {
         record.last_used_at = Some(now);
         Ok(Some(record))
     }
-
     /// 吊销 key；`revoked_at` 只写第一次的值，重复吊销幂等。找不到返回 `NotFound`。
     pub fn revoke_api_key(&mut self, id: &str, now: i64) -> Result<ApiKey, StoreError> {
         let changed = self.conn().execute(
@@ -182,14 +167,69 @@ impl Store {
             params![id, now],
         )?;
         if changed == 0 {
-            return Err(StoreError::NotFound {
-                entity: "api_keys",
-                id: id.to_string(),
-            });
+            fail! { StoreError::NotFound {entity: "api_keys", id: id.to_string(),} };
         }
         self.api_key(id)?.ok_or_else(|| StoreError::NotFound {
             entity: "api_keys",
             id: id.to_string(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::store::NewApiKey;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    #[test]
+    fn verify_api_key_throttles_last_used_at_and_keeps_revocation_immediate() {
+        let dir = std::env::temp_dir().join(format!(
+            "xxt-api-key-throttle-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::open(dir.join("xxt.db")).unwrap();
+        let issued = store
+            .create_api_key(
+                NewApiKey {
+                    label: "throttle".to_string(),
+                    profile_id: None,
+                    scopes: vec![ApiScope::Read],
+                },
+                1,
+            )
+            .unwrap();
+        let key = issued.key;
+        let id = issued.api_key.id;
+        assert_eq!(
+            store
+                .verify_api_key(&key, 1_000)
+                .unwrap()
+                .unwrap()
+                .last_used_at,
+            Some(1_000)
+        );
+        assert_eq!(
+            store
+                .verify_api_key(&key, 1_059)
+                .unwrap()
+                .unwrap()
+                .last_used_at,
+            Some(1_000)
+        );
+        assert_eq!(
+            store
+                .verify_api_key(&key, 1_060)
+                .unwrap()
+                .unwrap()
+                .last_used_at,
+            Some(1_060)
+        );
+        store.revoke_api_key(&id, 1_061).unwrap();
+        assert!(store.verify_api_key(&key, 1_061).unwrap().is_none());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

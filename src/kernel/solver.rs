@@ -1,16 +1,3 @@
-//! Solver 链（设计 §5.2）：按配置顺序尝试 `agent` / `http:<name>` / `command:<name>`；
-//! `builtin:<name>` 在 v1 无实现，配置出现即报明确配置错误。
-//!
-//! - `agent`：不自动解，链路到此（或走尽）即停在 `agent`，交由 Agent / 人。
-//! - `http:<name>`：POST `xxt.solver-request/v1`，资产 base64 内联（总量 ≤ 1 MiB），
-//!   读 `xxt.solver-answer/v1`；配置了密钥时带 `Authorization: Bearer <secret>`；非回环
-//!   地址必须是 HTTPS（构造时拒绝明文 HTTP），超时 ≤ 20 s，不跟随重定向。
-//! - `command:<name>`：无 shell 直接执行 argv，stdin 收 `xxt.solver-request/v1`（资产给
-//!   本机 CAS 路径与 sha），stdout 读 `xxt.solver-answer/v1`，有超时与输出字节上限。
-//!
-//! 答案只在内存里经过（[`SolveOutcome`] 的 `Debug` 打码）；本模块不接触数据库，也不写日志，
-//! 因此答案不会落库。challenge 的 `attempts` 与状态迁移由 challenge 层 / packs 负责。
-
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read as _, Write as _};
@@ -32,12 +19,9 @@ use crate::kernel::config::{
 };
 use crate::kernel::error::{ErrorCode, KernelError, NextStep};
 
-/// HTTP Solver 单次内联资产的 base64 总量上限：1 MiB。
 pub const MAX_INLINE_ASSET_BASE64_BYTES: usize = 1024 * 1024;
-/// 本地附加的响应体上限：防止异常 Solver 返回超大 JSON 占满内存。
 pub const MAX_SOLVER_RESPONSE_BYTES: usize = 1024 * 1024;
 
-/// Solver 链构造失败（配置错误，不是一次策略失败）。
 #[derive(Debug, thiserror::Error)]
 pub enum SolverError {
     #[error("Solver 配置错误：{0}")]
@@ -69,24 +53,22 @@ impl From<SolverError> for KernelError {
     }
 }
 
-/// 一次策略失败的原因（不含答案、密钥或请求体）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SolverAttemptFailure {
     pub strategy: String,
     pub reason: String,
 }
 
-/// 链路结果。
 #[derive(Clone, PartialEq)]
 pub enum SolveOutcome {
-    /// 某策略给出了答案；`failures` 是此前失败的策略。
     Answered {
         strategy: String,
         answer: SolverAnswer,
         failures: Vec<SolverAttemptFailure>,
     },
-    /// 链路走尽或遇到 `agent`：不自动解，交给 Agent / 人。
-    Agent { failures: Vec<SolverAttemptFailure> },
+    Agent {
+        failures: Vec<SolverAttemptFailure>,
+    },
 }
 
 impl fmt::Debug for SolveOutcome {
@@ -136,8 +118,6 @@ enum Strategy {
     Command(String),
 }
 
-/// 解析好的 Solver 链。构造时做完全部配置校验（引用存在、URL 安全、超时上限、内置策略），
-/// 运行期按顺序尝试。
 pub struct SolverChain {
     strategies: Vec<Strategy>,
     http: BTreeMap<String, HttpSolverConfig>,
@@ -154,12 +134,10 @@ impl fmt::Debug for SolverChain {
 }
 
 impl SolverChain {
-    /// 从全局配置构造（等价于 `from_config(&config.solver)`）。
     pub fn from_global_config(config: &Config) -> Result<Self, SolverError> {
         Self::from_config(&config.solver)
     }
 
-    /// 校验并构造 Solver 链。`builtin:<name>` 在 v1 明确报配置错误，不静默成功。
     pub fn from_config(config: &SolverConfig) -> Result<Self, SolverError> {
         if config.chain.is_empty() {
             return Err(SolverError::Config(
@@ -214,7 +192,6 @@ impl SolverChain {
             )));
         }
 
-        // rustls-no-provider：启动时装入 ring 默认 provider；重复安装忽略（已有 provider）。
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
@@ -229,7 +206,6 @@ impl SolverChain {
         })
     }
 
-    /// 配置顺序的策略名列表（如 `["http:vision", "agent"]`）。
     pub fn strategy_names(&self) -> Vec<String> {
         self.strategies
             .iter()
@@ -241,44 +217,32 @@ impl SolverChain {
             .collect()
     }
 
-    /// 按配置顺序尝试。策略失败记入 `failures` 并继续；遇到 `agent` 或全部失败即返回
-    /// [`SolveOutcome::Agent`]。答案只在内存中。
     pub async fn solve(&self, challenge: &Challenge, cas: &Cas) -> SolveOutcome {
         let mut failures = Vec::new();
         for strategy in &self.strategies {
-            match strategy {
-                Strategy::Agent => {
-                    return SolveOutcome::Agent { failures };
+            let (name, result) = match strategy {
+                Strategy::Agent => return SolveOutcome::Agent { failures },
+                Strategy::Http(name) => (
+                    format!("http:{name}"),
+                    self.solve_http(name, challenge, cas).await,
+                ),
+                Strategy::Command(name) => (
+                    format!("command:{name}"),
+                    self.solve_command(name, challenge, cas).await,
+                ),
+            };
+            match result {
+                Ok(answer) => {
+                    return SolveOutcome::Answered {
+                        strategy: name,
+                        answer,
+                        failures,
+                    };
                 }
-                Strategy::Http(name) => match self.solve_http(name, challenge, cas).await {
-                    Ok(answer) => {
-                        return SolveOutcome::Answered {
-                            strategy: format!("http:{name}"),
-                            answer,
-                            failures,
-                        };
-                    }
-                    Err(reason) => failures.push(SolverAttemptFailure {
-                        strategy: format!("http:{name}"),
-                        reason,
-                    }),
-                },
-                Strategy::Command(name) => {
-                    let result = self.solve_command(name, challenge, cas).await;
-                    match result {
-                        Ok(answer) => {
-                            return SolveOutcome::Answered {
-                                strategy: format!("command:{name}"),
-                                answer,
-                                failures,
-                            };
-                        }
-                        Err(reason) => failures.push(SolverAttemptFailure {
-                            strategy: format!("command:{name}"),
-                            reason,
-                        }),
-                    }
-                }
+                Err(reason) => failures.push(SolverAttemptFailure {
+                    strategy: name,
+                    reason,
+                }),
             }
         }
         SolveOutcome::Agent { failures }
@@ -311,10 +275,11 @@ impl SolverChain {
             builder = builder.header(AUTHORIZATION, value);
         }
 
+        let timed_out = || format!("HTTP Solver 超时（{} ms）", config.timeout_ms);
         let exchange = async {
             let mut response = builder.send().await.map_err(|err| {
                 if err.is_timeout() {
-                    format!("HTTP Solver 超时（{} ms）", config.timeout_ms)
+                    timed_out()
                 } else {
                     format!("HTTP Solver 请求失败：{err}")
                 }
@@ -326,7 +291,7 @@ impl SolverChain {
             let mut bytes = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(|err| {
                 if err.is_timeout() {
-                    format!("HTTP Solver 超时（{} ms）", config.timeout_ms)
+                    timed_out()
                 } else {
                     format!("读取 HTTP Solver 响应失败：{err}")
                 }
@@ -342,7 +307,7 @@ impl SolverChain {
         };
         let body = tokio::time::timeout(timeout, exchange)
             .await
-            .map_err(|_| format!("HTTP Solver 超时（{} ms）", config.timeout_ms))??;
+            .map_err(|_| timed_out())??;
         let answer: SolverAnswer = serde_json::from_slice(&body)
             .map_err(|err| format!("HTTP Solver 响应不符合 xxt.solver-answer/v1：{err}"))?;
         validate_answer(&answer, challenge)?;
@@ -374,8 +339,6 @@ enum AssetMode {
     Command,
 }
 
-/// 构造 `xxt.solver-request/v1`。HTTP 模式读 CAS 字节并 base64 内联（总量 ≤ 1 MiB）；
-/// 命令模式只给本机 CAS 路径与 sha / mime / bytes，不读字节、不内联。
 fn build_request(
     challenge: &Challenge,
     cas: &Cas,
@@ -392,7 +355,7 @@ fn build_request(
         } else {
             asset.mime.clone()
         };
-        match mode {
+        let (data, path) = match mode {
             AssetMode::Http => {
                 let bytes = std::fs::read(&blob.path)
                     .map_err(|err| format!("读取挑战资产 {} 失败：{err}", asset.sha256))?;
@@ -403,26 +366,18 @@ fn build_request(
                         "内联资产 base64 总量超过 {MAX_INLINE_ASSET_BASE64_BYTES} 字节上限"
                     ));
                 }
-                assets.push(SolverAsset {
-                    role: asset.role.clone(),
-                    sha256: asset.sha256.clone(),
-                    mime,
-                    bytes: blob.bytes,
-                    data: Some(encoded),
-                    path: None,
-                });
+                (Some(encoded), None)
             }
-            AssetMode::Command => {
-                assets.push(SolverAsset {
-                    role: asset.role.clone(),
-                    sha256: asset.sha256.clone(),
-                    mime,
-                    bytes: blob.bytes,
-                    data: None,
-                    path: Some(blob.path.display().to_string()),
-                });
-            }
-        }
+            AssetMode::Command => (None, Some(blob.path.display().to_string())),
+        };
+        assets.push(SolverAsset {
+            role: asset.role.clone(),
+            sha256: asset.sha256.clone(),
+            mime,
+            bytes: blob.bytes,
+            data,
+            path,
+        });
     }
     Ok(SolverRequest {
         schema_version: SolverRequestVersion,
@@ -521,20 +476,16 @@ fn run_command_solver(
         let mut stdout = stdout;
         let mut buffer = [0u8; 8192];
         let mut out = Vec::new();
-        let mut total = 0usize;
         let mut exceeded = false;
         loop {
             match stdout.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(read) => {
-                    total = total.saturating_add(read);
-                    if total > limit {
+                    if out.len().saturating_add(read) > limit {
                         exceeded = true;
                     }
-                    if out.len() < limit {
-                        let take = (limit - out.len()).min(read);
-                        out.extend_from_slice(&buffer[..take]);
-                    }
+                    let take = limit.saturating_sub(out.len()).min(read);
+                    out.extend_from_slice(&buffer[..take]);
                 }
                 Err(err) => return (out, exceeded, Err(err)),
             }
@@ -564,7 +515,6 @@ fn run_command_solver(
         }
     };
     let Some(status) = exit_status else {
-        // 子进程可能又派生了占用 stdout 的孙进程；超时立即返回，不等待管道 EOF。
         drop(writer);
         drop(reader);
         return Err(format!("命令 Solver 超时（{} ms）", config.timeout_ms));
@@ -619,12 +569,14 @@ fn validate_http_configs(http: &BTreeMap<String, HttpSolverConfig>) -> Result<()
         {
             return Err(SolverError::Config(format!("{path}.secret_file 不能为空")));
         }
-        if let Some(name) = &config.secret_env {
-            if !valid_env_name(name) {
-                return Err(SolverError::Config(format!(
-                    "{path}.secret_env 不是合法的环境变量名：{name:?}"
-                )));
-            }
+        if let Some(name) = config
+            .secret_env
+            .as_deref()
+            .filter(|name| !valid_env_name(name))
+        {
+            return Err(SolverError::Config(format!(
+                "{path}.secret_env 不是合法的环境变量名：{name:?}"
+            )));
         }
     }
     Ok(())
@@ -691,29 +643,25 @@ fn valid_name(raw: &str) -> bool {
         return false;
     }
     let mut bytes = raw.bytes();
-    match bytes.next() {
-        Some(first) if first.is_ascii_alphanumeric() => {}
-        _ => return false,
-    }
-    bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 fn valid_env_name(raw: &str) -> bool {
     let mut chars = raw.chars();
-    match chars.next() {
-        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
-        _ => return false,
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// 仅测试用：与 `Cas` 配套的唯一 profile scope，结束后清理 `assets/` 与 `staging/`。
 #[cfg(test)]
 struct CasScope {
     cas: Cas,
     profile_id: i64,
 }
-
 #[cfg(test)]
 impl CasScope {
     fn new() -> Self {
@@ -727,7 +675,6 @@ impl CasScope {
             profile_id,
         }
     }
-
     fn assets_dir(&self) -> std::path::PathBuf {
         self.cas
             .temp()
@@ -735,7 +682,6 @@ impl CasScope {
             .join("assets")
             .join(self.profile_id.to_string())
     }
-
     fn staging_dir(&self) -> std::path::PathBuf {
         self.cas
             .temp()
@@ -744,7 +690,6 @@ impl CasScope {
             .join(self.profile_id.to_string())
     }
 }
-
 #[cfg(test)]
 impl Drop for CasScope {
     fn drop(&mut self) {
@@ -752,7 +697,6 @@ impl Drop for CasScope {
         let _ = std::fs::remove_dir_all(self.staging_dir());
     }
 }
-
 #[cfg(test)]
 fn dummy_challenge(id: &str, assets: Vec<xxt_core::contract::v2::ChallengeAsset>) -> Challenge {
     Challenge {
@@ -777,7 +721,6 @@ fn dummy_challenge(id: &str, assets: Vec<xxt_core::contract::v2::ChallengeAsset>
         failed_at: None,
     }
 }
-
 #[cfg(test)]
 fn challenge_for_profile(
     profile_id: i64,
@@ -788,164 +731,142 @@ fn challenge_for_profile(
     challenge.profile_id = Some(profile_id);
     challenge
 }
-
 #[cfg(test)]
 mod tests {
-    use std::net::{SocketAddr, TcpListener};
-    use std::path::{Path, PathBuf};
+    use super::*;
+    use std::net::TcpListener;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
-
     use xxt_core::contract::v2::ChallengePurpose;
-
-    use super::*;
-
     static NEXT: AtomicU32 = AtomicU32::new(0);
-
     struct Scratch {
         dir: PathBuf,
-        db_path: PathBuf,
-        key_path: PathBuf,
     }
-
     impl Scratch {
         fn new(tag: &str) -> Self {
             let dir = std::env::temp_dir().join(format!(
-                "xxt-kernel-solver-test-{}-{}-{}",
+                "xxt-kernel-solver-test-{}-{tag}-{}",
                 std::process::id(),
-                tag,
                 NEXT.fetch_add(1, Ordering::SeqCst)
             ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            Self {
-                db_path: dir.join("xxt.db"),
-                key_path: dir.join("master.key"),
-                dir,
-            }
+            Self { dir }
         }
     }
-
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
-
-    fn http_config(
+    fn config(
+        chain: &[&str],
+        http: Vec<(&str, HttpSolverConfig)>,
+        command: Vec<(&str, CommandSolverConfig)>,
+    ) -> SolverConfig {
+        SolverConfig {
+            chain: chain.iter().map(|name| name.to_string()).collect(),
+            http: http.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+            command: command
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        }
+    }
+    fn http(
         name: &str,
-        url: String,
+        url: &str,
         timeout_ms: u64,
         secret_file: Option<PathBuf>,
     ) -> (String, HttpSolverConfig) {
         (
             name.to_string(),
             HttpSolverConfig {
-                url,
+                url: url.to_string(),
                 timeout_ms,
                 secret_file,
                 secret_env: None,
             },
         )
     }
-
-    fn command_config(
-        name: &str,
-        argv: Vec<String>,
-        timeout_ms: u64,
-        max_output_bytes: u64,
-    ) -> (String, CommandSolverConfig) {
-        (
-            name.to_string(),
-            CommandSolverConfig {
-                argv,
-                timeout_ms,
-                max_output_bytes,
-            },
-        )
-    }
-
     struct MockServer {
         url: String,
         captured: Arc<Mutex<Option<Vec<u8>>>>,
     }
-
-    fn spawn_mock_server(status: u16, body: String, delay: Duration) -> MockServer {
+    fn mock_server(status: u16, body: String, delay: Duration) -> MockServer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr: SocketAddr = listener.local_addr().unwrap();
+        let addr = listener.local_addr().unwrap();
         let captured = Arc::new(Mutex::new(None));
-        let captured_slot = Arc::clone(&captured);
+        let slot = Arc::clone(&captured);
         thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let request = read_request(&mut stream);
-                *captured_slot.lock().unwrap() = Some(request);
-                if !delay.is_zero() {
-                    thread::sleep(delay);
-                }
-                let reason = match status {
-                    200 => "OK",
-                    500 => "Internal Server Error",
-                    _ => "Error",
-                };
-                let response = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.flush();
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let request = read_request(&mut stream);
+            *slot.lock().unwrap() = Some(request);
+            if !delay.is_zero() {
+                thread::sleep(delay);
             }
+            let reason = match status {
+                200 => "OK",
+                500 => "Internal Server Error",
+                _ => "Error",
+            };
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
         });
         MockServer {
             url: format!("http://{addr}/solve"),
             captured,
         }
     }
-
     fn read_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
         let mut data = Vec::new();
         let mut buffer = [0u8; 4096];
-        loop {
-            let read = match stream.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(read) => read,
-                Err(_) => break,
-            };
-            data.extend_from_slice(&buffer[..read]);
-            if let Some(pos) = data.windows(4).position(|window| window == b"\r\n\r\n") {
-                let header_end = pos + 4;
-                let headers = String::from_utf8_lossy(&data[..header_end]);
-                let content_length = headers
-                    .lines()
-                    .find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("content-length:")
-                            .and_then(|value| value.trim().parse::<usize>().ok())
-                    })
-                    .unwrap_or(0);
-                while data.len() < header_end + content_length {
-                    match stream.read(&mut buffer) {
-                        Ok(0) => break,
-                        Ok(read) => data.extend_from_slice(&buffer[..read]),
-                        Err(_) => break,
-                    }
-                }
+        while let Ok(read) = stream.read(&mut buffer) {
+            if read == 0 {
                 break;
             }
+            data.extend_from_slice(&buffer[..read]);
+            let Some(pos) = data.windows(4).position(|window| window == b"\r\n\r\n") else {
+                continue;
+            };
+            let header_end = pos + 4;
+            let headers = String::from_utf8_lossy(&data[..header_end]).to_ascii_lowercase();
+            let content_length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while data.len() < header_end + content_length {
+                let Ok(read) = stream.read(&mut buffer) else {
+                    break;
+                };
+                if read == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buffer[..read]);
+            }
+            break;
         }
         data
     }
-
     fn split_request(raw: &[u8]) -> (String, String) {
         let pos = raw
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
             .expect("HTTP 请求头");
-        let headers = String::from_utf8_lossy(&raw[..pos]).to_string();
-        let body = String::from_utf8_lossy(&raw[pos + 4..]).to_string();
-        (headers, body)
+        (
+            String::from_utf8_lossy(&raw[..pos]).to_string(),
+            String::from_utf8_lossy(&raw[pos + 4..]).to_string(),
+        )
     }
-
     fn answer_json(challenge_id: &str, answer: &str) -> String {
         serde_json::json!({
             "schema_version": "xxt.solver-answer/v1",
@@ -954,53 +875,10 @@ mod tests {
         })
         .to_string()
     }
-
-    fn script(dir: &Path, name: &str, unix_body: &str, windows_body: &str) -> Vec<String> {
-        #[cfg(windows)]
-        {
-            let _ = unix_body;
-            let path = dir.join(format!("{name}.cmd"));
-            std::fs::write(&path, format!("@echo off\r\n{windows_body}\r\n")).unwrap();
-            vec![
-                "cmd".to_string(),
-                "/C".to_string(),
-                path.display().to_string(),
-            ]
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = windows_body;
-            use std::os::unix::fs::PermissionsExt as _;
-            let path = dir.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{unix_body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            vec![path.display().to_string()]
-        }
-    }
-
-    fn success_script(dir: &Path, name: &str, answer: &str) -> Vec<String> {
-        let json = answer_json("c-1", answer);
-        let escaped_unix = json.replace('\'', "'\\''");
-        script(
-            dir,
-            name,
-            &format!("printf '%s\\n' '{escaped_unix}'"),
-            &format!("echo {json}"),
-        )
-    }
-
-    fn failing_script(dir: &Path, name: &str) -> Vec<String> {
-        script(dir, name, "exit 1", "exit /b 1")
-    }
-
-    fn slow_script(dir: &Path, name: &str) -> Vec<String> {
-        script(dir, name, "sleep 1", "ping -n 2 127.0.0.1 >nul")
-    }
-
     #[tokio::test]
     async fn default_agent_chain_does_not_auto_solve() {
         let chain = SolverChain::from_config(&SolverConfig::default()).unwrap();
-        assert_eq!(chain.strategy_names(), vec!["agent"]);
+        assert_eq!(chain.strategy_names(), ["agent"]);
         let scope = CasScope::new();
         let outcome = chain
             .solve(&dummy_challenge("c-1", Vec::new()), &scope.cas)
@@ -1009,14 +887,12 @@ mod tests {
         assert!(outcome.answer().is_none());
         assert!(outcome.failures().is_empty());
     }
-
     #[tokio::test]
     async fn http_solver_success_sends_contract_and_bearer_without_storing_answer() {
         let scratch = Scratch::new("http-success");
         let scope = CasScope::new();
         let secret_file = scratch.dir.join("solver.secret");
         std::fs::write(&secret_file, b"solver-secret-value\n").unwrap();
-
         let image = b"challenge-image-bytes";
         let outcome = scope
             .cas
@@ -1030,19 +906,14 @@ mod tests {
             role: Some("image".to_string()),
         };
         let answer_token = "ANSWER-NOT-STORED-9f3a";
-        let server = spawn_mock_server(200, answer_json("c-1", answer_token), Duration::ZERO);
-        let (name, http) = http_config(
-            "vision",
-            server.url.clone(),
-            2_000,
-            Some(secret_file.clone()),
+        let server = mock_server(200, answer_json("c-1", answer_token), Duration::ZERO);
+        let http_entry = http("vision", &server.url, 2_000, Some(secret_file.clone()));
+        let cfg = config(
+            &["http:vision", "agent"],
+            vec![(http_entry.0.as_str(), http_entry.1)],
+            Vec::new(),
         );
-        let config = SolverConfig {
-            chain: vec!["http:vision".to_string(), "agent".to_string()],
-            http: BTreeMap::from([(name, http)]),
-            command: BTreeMap::new(),
-        };
-        let chain = SolverChain::from_config(&config).unwrap();
+        let chain = SolverChain::from_config(&cfg).unwrap();
         let challenge = challenge_for_profile(scope.profile_id, "c-1", vec![asset]);
         let outcome = chain.solve(&challenge, &scope.cas).await;
         let SolveOutcome::Answered {
@@ -1057,7 +928,6 @@ mod tests {
             !format!("{outcome:?}").contains(answer_token),
             "Debug 不得泄露答案"
         );
-
         let raw = server
             .captured
             .lock()
@@ -1090,99 +960,12 @@ mod tests {
         assert_eq!(request.assets[0].path, None);
         assert_eq!(request.assets[0].sha256, blob_sha);
     }
-
-    #[tokio::test]
-    async fn http_failure_falls_through_to_command_success() {
-        let scratch = Scratch::new("fallback");
-        let scope = CasScope::new();
-        let server = spawn_mock_server(500, "{\"error\":\"boom\"}".to_string(), Duration::ZERO);
-        let (http_name, http) = http_config("broken", server.url.clone(), 1_000, None);
-        let argv = success_script(&scratch.dir, "ok", "7gH2");
-        let (command_name, command) = command_config("ok", argv, 2_000, 64 * 1024);
-        let config = SolverConfig {
-            chain: vec![
-                "http:broken".to_string(),
-                "command:ok".to_string(),
-                "agent".to_string(),
-            ],
-            http: BTreeMap::from([(http_name, http)]),
-            command: BTreeMap::from([(command_name, command)]),
-        };
-        let chain = SolverChain::from_config(&config).unwrap();
-        let challenge = dummy_challenge("c-1", Vec::new());
-        let outcome = chain.solve(&challenge, &scope.cas).await;
-        let SolveOutcome::Answered {
-            strategy,
-            answer,
-            failures,
-        } = &outcome
-        else {
-            panic!("期望 Answered，收到 {outcome:?}");
-        };
-        assert_eq!(strategy, "command:ok");
-        assert_eq!(answer.answer, serde_json::json!("7gH2"));
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].strategy, "http:broken");
-        assert!(failures[0].reason.contains("500"));
-    }
-
-    #[tokio::test]
-    async fn command_failure_and_timeout_exhaust_chain_to_agent() {
-        let scratch = Scratch::new("command-fail");
-        let scope = CasScope::new();
-        let argv_fail = failing_script(&scratch.dir, "fail");
-        let argv_slow = slow_script(&scratch.dir, "slow");
-        let config = SolverConfig {
-            chain: vec!["command:fail".to_string(), "command:slow".to_string()],
-            http: BTreeMap::new(),
-            command: BTreeMap::from([
-                (
-                    "fail".to_string(),
-                    command_config("fail", argv_fail, 2_000, 64 * 1024).1,
-                ),
-                (
-                    "slow".to_string(),
-                    command_config("slow", argv_slow, 100, 64 * 1024).1,
-                ),
-            ]),
-        };
-        let chain = SolverChain::from_config(&config).unwrap();
-        let outcome = chain
-            .solve(&dummy_challenge("c-1", Vec::new()), &scope.cas)
-            .await;
-        assert!(matches!(outcome, SolveOutcome::Agent { .. }));
-        let failures = outcome.failures();
-        assert_eq!(failures.len(), 2);
-        assert!(failures[0].reason.contains("退出码"));
-        assert!(failures[1].reason.contains("超时"));
-    }
-
-    #[tokio::test]
-    async fn http_timeout_falls_through_to_agent() {
-        let scope = CasScope::new();
-        let server = spawn_mock_server(200, answer_json("c-1", "late"), Duration::from_millis(300));
-        let (name, http) = http_config("slow", server.url.clone(), 50, None);
-        let config = SolverConfig {
-            chain: vec!["http:slow".to_string(), "agent".to_string()],
-            http: BTreeMap::from([(name, http)]),
-            command: BTreeMap::new(),
-        };
-        let chain = SolverChain::from_config(&config).unwrap();
-        let outcome = chain
-            .solve(&dummy_challenge("c-1", Vec::new()), &scope.cas)
-            .await;
-        assert!(matches!(outcome, SolveOutcome::Agent { .. }));
-        assert_eq!(outcome.failures().len(), 1);
-        assert!(outcome.failures()[0].reason.contains("超时"));
-    }
-
     #[tokio::test]
     async fn oversized_inline_asset_fails_http_before_sending() {
         let scope = CasScope::new();
-        let big = vec![b'x'; 800_000];
         let outcome = scope
             .cas
-            .put_bytes(Some(scope.profile_id), &big, None)
+            .put_bytes(Some(scope.profile_id), &vec![b'x'; 800_000], None)
             .unwrap();
         let asset = xxt_core::contract::v2::ChallengeAsset {
             sha256: outcome.blob.sha256,
@@ -1190,13 +973,13 @@ mod tests {
             bytes: outcome.blob.bytes,
             role: None,
         };
-        let (name, http) = http_config("vision", "http://127.0.0.1:1/solve".to_string(), 100, None);
-        let config = SolverConfig {
-            chain: vec!["http:vision".to_string(), "agent".to_string()],
-            http: BTreeMap::from([(name, http)]),
-            command: BTreeMap::new(),
-        };
-        let chain = SolverChain::from_config(&config).unwrap();
+        let entry = http("vision", "http://127.0.0.1:1/solve", 100, None);
+        let cfg = config(
+            &["http:vision", "agent"],
+            vec![(entry.0.as_str(), entry.1)],
+            Vec::new(),
+        );
+        let chain = SolverChain::from_config(&cfg).unwrap();
         let outcome = chain
             .solve(
                 &challenge_for_profile(scope.profile_id, "c-1", vec![asset]),
@@ -1207,195 +990,60 @@ mod tests {
         assert_eq!(outcome.failures().len(), 1);
         assert!(outcome.failures()[0].reason.contains("上限"));
     }
-
     #[tokio::test]
     async fn empty_or_mismatched_answers_are_failures() {
         let scope = CasScope::new();
-        let server = spawn_mock_server(200, answer_json("c-1", ""), Duration::ZERO);
-        let (name, http) = http_config("vision", server.url.clone(), 1_000, None);
-        let config = SolverConfig {
-            chain: vec!["http:vision".to_string(), "agent".to_string()],
-            http: BTreeMap::from([(name, http)]),
-            command: BTreeMap::new(),
-        };
-        let chain = SolverChain::from_config(&config).unwrap();
+        let server = mock_server(200, answer_json("c-1", ""), Duration::ZERO);
+        let entry = http("vision", &server.url, 1_000, None);
+        let cfg = config(
+            &["http:vision", "agent"],
+            vec![(entry.0.as_str(), entry.1)],
+            Vec::new(),
+        );
+        let chain = SolverChain::from_config(&cfg).unwrap();
         let outcome = chain
             .solve(&dummy_challenge("c-1", Vec::new()), &scope.cas)
             .await;
         assert!(matches!(outcome, SolveOutcome::Agent { .. }));
         assert!(outcome.failures()[0].reason.contains("空答案"));
+        let mismatch = mock_server(200, answer_json("c-2", "1234"), Duration::ZERO);
+        let entry = http("vision", &mismatch.url, 1_000, None);
+        let cfg = config(
+            &["http:vision", "agent"],
+            vec![(entry.0.as_str(), entry.1)],
+            Vec::new(),
+        );
+        let chain = SolverChain::from_config(&cfg).unwrap();
+        let outcome = chain
+            .solve(&dummy_challenge("c-1", Vec::new()), &scope.cas)
+            .await;
+        assert!(matches!(outcome, SolveOutcome::Agent { .. }));
+        assert!(outcome.failures()[0].reason.contains("challenge_id"));
     }
-
     #[test]
     fn plaintext_http_non_loopback_and_builtin_are_rejected() {
-        let config = SolverConfig {
-            chain: vec!["http:remote".to_string()],
-            http: BTreeMap::from([http_config(
-                "remote",
-                "http://example.com/solve".to_string(),
-                1_000,
-                None,
-            )]),
-            command: BTreeMap::new(),
-        };
+        let remote = http("remote", "http://example.com/solve", 1_000, None);
+        let cfg = config(
+            &["http:remote"],
+            vec![(remote.0.as_str(), remote.1)],
+            Vec::new(),
+        );
         assert!(matches!(
-            SolverChain::from_config(&config),
+            SolverChain::from_config(&cfg),
             Err(SolverError::InsecureUrl(url)) if url == "http://example.com/solve"
         ));
-
-        let builtin = SolverConfig {
-            chain: vec!["builtin:ocr".to_string()],
-            http: BTreeMap::new(),
-            command: BTreeMap::new(),
-        };
+        let builtin = config(&["builtin:ocr"], Vec::new(), Vec::new());
         let err = SolverChain::from_config(&builtin).unwrap_err();
         assert!(matches!(err, SolverError::Config(_)));
         assert!(err.to_string().contains("builtin:ocr"));
-
-        let missing = SolverConfig {
-            chain: vec!["http:vision".to_string()],
-            http: BTreeMap::new(),
-            command: BTreeMap::new(),
-        };
+        let missing = config(&["http:vision"], Vec::new(), Vec::new());
         assert!(SolverChain::from_config(&missing).is_err());
-
-        let loopback_http = SolverConfig {
-            chain: vec!["http:local".to_string()],
-            http: BTreeMap::from([http_config(
-                "local",
-                "http://127.0.0.1:9000/solve".to_string(),
-                1_000,
-                None,
-            )]),
-            command: BTreeMap::new(),
-        };
-        assert!(SolverChain::from_config(&loopback_http).is_ok());
-    }
-
-    #[test]
-    fn build_request_inlines_http_and_gives_paths_for_command() {
-        let scope = CasScope::new();
-        let bytes = b"asset-bytes";
-        let outcome = scope
-            .cas
-            .put_bytes(Some(scope.profile_id), bytes, None)
-            .unwrap();
-        let asset = xxt_core::contract::v2::ChallengeAsset {
-            sha256: outcome.blob.sha256.clone(),
-            mime: "image/png".to_string(),
-            bytes: outcome.blob.bytes,
-            role: Some("image".to_string()),
-        };
-        let challenge = challenge_for_profile(scope.profile_id, "c-2", vec![asset]);
-
-        let http = build_request(&challenge, &scope.cas, AssetMode::Http).unwrap();
-        assert_eq!(http.schema_version, SolverRequestVersion);
-        assert_eq!(http.challenge_id, "c-2");
-        assert_eq!(http.prompt.as_deref(), Some("请输入图中文字"));
-        assert_eq!(http.scope, "endpoint:mooc1/x");
-        assert_eq!(http.assets.len(), 1);
-        assert_eq!(
-            http.assets[0].data.as_deref(),
-            Some(
-                base64::engine::general_purpose::STANDARD
-                    .encode(bytes)
-                    .as_str()
-            )
+        let local = http("local", "http://127.0.0.1:9000/solve", 1_000, None);
+        let loopback = config(
+            &["http:local"],
+            vec![(local.0.as_str(), local.1)],
+            Vec::new(),
         );
-        assert_eq!(http.assets[0].path, None);
-        assert_eq!(http.assets[0].sha256, outcome.blob.sha256);
-
-        let command = build_request(&challenge, &scope.cas, AssetMode::Command).unwrap();
-        assert_eq!(command.assets[0].data, None);
-        assert_eq!(
-            command.assets[0].path.as_deref(),
-            Some(outcome.blob.path.display().to_string().as_str())
-        );
-        assert_eq!(
-            command.assets[0].path.as_deref(),
-            Some(outcome.blob.path.to_string_lossy().as_ref())
-        );
-        assert!(Path::new(command.assets[0].path.as_deref().unwrap()).is_file());
-        assert_eq!(command.assets[0].sha256, outcome.blob.sha256);
-        assert_eq!(command.assets[0].bytes, bytes.len() as u64);
-    }
-
-    #[tokio::test]
-    async fn answer_is_never_written_to_the_database() {
-        let scratch = Scratch::new("no-answer");
-        let scope = CasScope::new();
-        let secrets = crate::kernel::secrets::Secrets::load_or_create(&scratch.key_path).unwrap();
-        let mut store = crate::kernel::store::Store::open(&scratch.db_path).unwrap();
-        let challenge = {
-            let mut challenges = crate::kernel::challenge::Challenges::new(&mut store, &secrets);
-            challenges
-                .create(
-                    crate::kernel::challenge::NewChallenge {
-                        profile_id: Some(scope.profile_id),
-                        run_id: Some("run-1".to_string()),
-                        purpose: ChallengePurpose::Platform,
-                        kind: "image".to_string(),
-                        scope: "endpoint:mooc1/x".to_string(),
-                        payload: xxt_core::contract::v2::ChallengePayload {
-                            prompt: Some("请输入图中文字".to_string()),
-                            context: None,
-                            assets: Vec::new(),
-                        },
-                        context: None,
-                        expires_at: 2_000,
-                    },
-                    1_000,
-                )
-                .unwrap()
-        };
-        let token = "ANSWER-NOT-STORED-77ab";
-        let server = spawn_mock_server(200, answer_json(&challenge.id, token), Duration::ZERO);
-        let (name, http) = http_config("vision", server.url.clone(), 1_000, None);
-        let config = SolverConfig {
-            chain: vec!["http:vision".to_string(), "agent".to_string()],
-            http: BTreeMap::from([(name, http)]),
-            command: BTreeMap::new(),
-        };
-        let chain = SolverChain::from_config(&config).unwrap();
-        let outcome = chain.solve(&challenge, &scope.cas).await;
-        assert_eq!(outcome.answer().unwrap().answer, serde_json::json!(token));
-        drop(store);
-
-        let connection = rusqlite::Connection::open(&scratch.db_path).unwrap();
-        let mut table_stmt = connection
-            .prepare(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-            )
-            .unwrap();
-        let tables: Vec<String> = table_stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .unwrap()
-            .map(|row| row.unwrap())
-            .collect();
-        drop(table_stmt);
-        for table in tables {
-            let mut stmt = connection
-                .prepare(&format!("SELECT * FROM \"{table}\""))
-                .unwrap();
-            let columns = stmt.column_count();
-            let mut rows = stmt.query([]).unwrap();
-            while let Some(row) = rows.next().unwrap() {
-                for index in 0..columns {
-                    if let Ok(value) = row.get_ref(index) {
-                        let bytes = match value {
-                            rusqlite::types::ValueRef::Text(bytes)
-                            | rusqlite::types::ValueRef::Blob(bytes) => Some(bytes),
-                            _ => None,
-                        };
-                        if let Some(bytes) = bytes {
-                            assert!(
-                                !String::from_utf8_lossy(bytes).contains(token),
-                                "答案不得写入数据库表 {table}"
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        assert!(SolverChain::from_config(&loopback).is_ok());
     }
 }

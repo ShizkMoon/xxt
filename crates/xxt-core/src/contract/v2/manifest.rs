@@ -7,91 +7,39 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::ManifestVersion;
+use super::{wire_enum, ManifestVersion};
 
-/// 调用所需的最小权限：`read` = 只读 / 物化 / 状态 / 事件；`act` = 写；`admin` = 本机管理。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Scope {
-    Read,
-    Act,
-    Admin,
-}
-
-impl Scope {
-    pub const ALL: [Scope; 3] = [Scope::Read, Scope::Act, Scope::Admin];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Scope::Read => "read",
-            Scope::Act => "act",
-            Scope::Admin => "admin",
-        }
+wire_enum!(all
+    /// 调用所需的最小权限：`read` = 只读 / 物化 / 状态 / 事件；`act` = 写；`admin` = 本机管理。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    pub enum Scope {
+        Read => "read", Act => "act", Admin => "admin",
     }
-}
+);
 
-/// 命令的副作用类别：只读、物化资产或写平台状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Effect {
-    Read,
-    Materialize,
-    Write,
-}
-
-impl Effect {
-    pub const ALL: [Effect; 3] = [Effect::Read, Effect::Materialize, Effect::Write];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Effect::Read => "read",
-            Effect::Materialize => "materialize",
-            Effect::Write => "write",
-        }
+wire_enum!(all
+    /// 命令的副作用类别：只读、物化资产或写平台状态。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    pub enum Effect {
+        Read => "read", Materialize => "materialize", Write => "write",
     }
-}
+);
 
-/// durable 命令可能停下来的等待原因，与 `runs.waiting_reason` 同一套取值（§5.7）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum PauseKind {
-    Answer,
-    Captcha,
-    Rate,
-    Window,
-    Manual,
-    Auth,
-}
-
-impl PauseKind {
-    pub const ALL: [PauseKind; 6] = [
-        PauseKind::Answer,
-        PauseKind::Captcha,
-        PauseKind::Rate,
-        PauseKind::Window,
-        PauseKind::Manual,
-        PauseKind::Auth,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            PauseKind::Answer => "answer",
-            PauseKind::Captcha => "captcha",
-            PauseKind::Rate => "rate",
-            PauseKind::Window => "window",
-            PauseKind::Manual => "manual",
-            PauseKind::Auth => "auth",
-        }
+wire_enum!(all
+    /// durable 命令可能停下来的等待原因，与 `runs.waiting_reason` 同一套取值（§5.7）。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    pub enum PauseKind {
+        Answer => "answer", Captcha => "captcha", Rate => "rate", Window => "window", Manual => "manual", Auth => "auth",
     }
-}
+);
 
-/// `xxt schema <id>` 输出里 `args` / `output` 两个字段的名字。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SchemaPart {
-    Args,
-    Output,
-}
+wire_enum!(plain
+    /// `xxt schema <id>` 输出里 `args` / `output` 两个字段的名字。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    pub enum SchemaPart {
+        Args => "args", Output => "output",
+    }
+);
 
 /// 指向某条命令某一份 schema 的引用：`xxt schema <command>` 的 `<part>` 字段即该 schema。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -1,14 +1,12 @@
-//! `events`：全局递增 `seq` 的事件日志，按 profile 隔离、按游标回放。
-//!
-//! 长轮询（`events wait` / `GET /v1/events`）的等待查询由两件事组成：先用
-//! [`Store::latest_event_seq`] 看有没有新游标，再用 [`Store::events_after`] 取一页。
-//! 读走 WAL，不挡写连接追加。
-
 use rusqlite::{params, Row};
 
 use super::{ensure_json, Event, NewEvent, Store, StoreError};
 
 const COLUMNS: &str = "seq, profile_id, run_id, type, payload, created_at";
+
+fn invalid(message: &str) -> StoreError {
+    StoreError::InvalidInput(message.to_string())
+}
 
 fn event_row(row: &Row<'_>) -> rusqlite::Result<Event> {
     Ok(Event {
@@ -22,10 +20,9 @@ fn event_row(row: &Row<'_>) -> rusqlite::Result<Event> {
 }
 
 impl Store {
-    /// 追加一条事件，返回带全局 `seq` 的行。`payload` 必须是 JSON，`type` 不能为空。
     pub fn append_event(&mut self, new: NewEvent, now: i64) -> Result<Event, StoreError> {
         if new.event_type.is_empty() {
-            return Err(StoreError::InvalidInput("events.type 不能为空".to_string()));
+            return Err(invalid("events.type 不能为空"));
         }
         ensure_json("events.payload", &new.payload)?;
         self.conn().execute(
@@ -45,8 +42,6 @@ impl Store {
         })
     }
 
-    /// 按游标取一页事件：`seq > after_seq`，按 `seq` 升序，最多 `limit` 条。
-    /// `run_id` 为 `Some` 时只取该 run 的事件。`limit` 必须为正。
     pub fn events_after(
         &self,
         profile_id: i64,
@@ -55,7 +50,7 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<Event>, StoreError> {
         if limit == 0 {
-            return Err(StoreError::InvalidInput("limit 必须为正".to_string()));
+            return Err(invalid("limit 必须为正"));
         }
         let mut stmt = self.conn().prepare(&format!(
             "SELECT {COLUMNS} FROM events
@@ -63,14 +58,9 @@ impl Store {
              ORDER BY seq ASC LIMIT ?4"
         ))?;
         let rows = stmt.query_map(params![profile_id, after_seq, run_id, limit], event_row)?;
-        let mut events = Vec::new();
-        for row in rows {
-            events.push(row?);
-        }
-        Ok(events)
+        collect_events(rows)
     }
 
-    /// 该 profile 当前最大事件 `seq`；没有事件时为 0。长轮询用它判断要不要继续等。
     pub fn latest_event_seq(&self, profile_id: i64) -> Result<i64, StoreError> {
         Ok(self.conn().query_row(
             "SELECT COALESCE(MAX(seq), 0) FROM events WHERE profile_id = ?1",
@@ -79,10 +69,6 @@ impl Store {
         )?)
     }
 
-    /// 保留窗口之外（`created_at < cutoff` 或不在窗口内最新 `max_rows` 行里）的该 profile
-    /// 事件的最大 `seq`；没有落到窗口外的事件时为 `None`。
-    ///
-    /// `events wait` 用它判断游标是否早于保留窗口：`after < dropped_max_seq` 即已截断。
     pub fn events_dropped_max_seq(
         &self,
         profile_id: i64,
@@ -90,9 +76,7 @@ impl Store {
         max_rows: i64,
     ) -> Result<Option<i64>, StoreError> {
         if max_rows <= 0 {
-            return Err(StoreError::InvalidInput(
-                "max_rows 必须为正整数".to_string(),
-            ));
+            return Err(invalid("max_rows 必须为正整数"));
         }
         let value: Option<i64> = self.conn().query_row(
             "WITH retained AS (
@@ -108,7 +92,6 @@ impl Store {
         Ok(value)
     }
 
-    /// 保留窗口内 `seq > after_seq` 的事件（可按 run 过滤），按 `seq` 升序至多 `limit` 条。
     pub fn retained_events_after(
         &self,
         profile_id: i64,
@@ -119,12 +102,10 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<Event>, StoreError> {
         if limit == 0 {
-            return Err(StoreError::InvalidInput("limit 必须为正".to_string()));
+            return Err(invalid("limit 必须为正"));
         }
         if max_rows <= 0 {
-            return Err(StoreError::InvalidInput(
-                "max_rows 必须为正整数".to_string(),
-            ));
+            return Err(invalid("max_rows 必须为正整数"));
         }
         let mut stmt = self.conn().prepare(&format!(
             "WITH retained AS (
@@ -140,14 +121,9 @@ impl Store {
             params![profile_id, cutoff, max_rows, after_seq, run_id, limit],
             event_row,
         )?;
-        let mut events = Vec::new();
-        for row in rows {
-            events.push(row?);
-        }
-        Ok(events)
+        collect_events(rows)
     }
 
-    /// 该 run 在保留窗口内最早事件的 `seq`；没有则为 `None`。
     pub fn earliest_retained_run_seq(
         &self,
         profile_id: i64,
@@ -156,9 +132,7 @@ impl Store {
         max_rows: i64,
     ) -> Result<Option<i64>, StoreError> {
         if max_rows <= 0 {
-            return Err(StoreError::InvalidInput(
-                "max_rows 必须为正整数".to_string(),
-            ));
+            return Err(invalid("max_rows 必须为正整数"));
         }
         let value: Option<i64> = self.conn().query_row(
             "WITH retained AS (
@@ -172,4 +146,10 @@ impl Store {
         )?;
         Ok(value)
     }
+}
+
+fn collect_events(
+    rows: impl Iterator<Item = rusqlite::Result<Event>>,
+) -> Result<Vec<Event>, StoreError> {
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }

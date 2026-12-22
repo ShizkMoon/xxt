@@ -36,21 +36,25 @@ fn waiting_job_status(reason: &str, run_id: &str) -> Value {
     status
 }
 
+fn target(command_id: &str, args: &Value, output: &Value) -> Option<String> {
+    detached_worker_target(command_id, args, output)
+}
+
 #[test]
 fn detach_job_status_running_or_auto_waiting_targets_worker() {
+    let args = json!({ "detach": true });
     for command_id in DETACH_COMMANDS {
         assert!(is_detach_command(command_id));
-        let args = json!({ "detach": true });
         let running = job_status("running", "run-7");
         assert_eq!(
-            detached_worker_target(command_id, &args, &running).as_deref(),
+            target(command_id, &args, &running).as_deref(),
             Some("run-7"),
             "{command_id} / running 应拉起 worker"
         );
         for reason in ["captcha", "rate", "window"] {
             let output = waiting_job_status(reason, "run-7");
             assert_eq!(
-                detached_worker_target(command_id, &args, &output).as_deref(),
+                target(command_id, &args, &output).as_deref(),
                 Some("run-7"),
                 "{command_id} / waiting({reason}) 应拉起 worker"
             );
@@ -64,17 +68,14 @@ fn detach_manual_auth_answer_waiting_does_not_spawn_worker() {
     for reason in ["answer", "manual", "auth"] {
         let output = waiting_job_status(reason, "run-7");
         assert_eq!(
-            detached_worker_target("study.start", &args, &output),
+            target("study.start", &args, &output),
             None,
             "waiting({reason}) 不应自动拉起 worker"
         );
     }
     // waiting 缺少原因也不拉起。
     let no_reason = job_status("waiting", "run-7");
-    assert_eq!(
-        detached_worker_target("study.start", &args, &no_reason),
-        None
-    );
+    assert_eq!(target("study.start", &args, &no_reason), None);
 }
 
 #[test]
@@ -84,50 +85,34 @@ fn non_detach_or_terminal_or_malformed_output_does_not_target_worker() {
 
     // detach 缺失或为 false。
     for args in [json!({}), json!({ "detach": false })] {
-        assert_eq!(detached_worker_target("study.start", &args, &running), None);
+        assert_eq!(target("study.start", &args, &running), None);
     }
-
     // 非 detach 命令即使带 detach 参数与 running job-status 也不拉起。
     for command_id in ["study.answer", "run.resume", "course.list"] {
         assert!(!is_detach_command(command_id));
-        assert_eq!(
-            detached_worker_target(command_id, &detach_args, &running),
-            None
-        );
+        assert_eq!(target(command_id, &detach_args, &running), None);
     }
-
     // 终态不拉起。
     for state in ["done", "failed", "dead", "cancelled"] {
-        let output = job_status(state, "run-7");
         assert_eq!(
-            detached_worker_target("study.start", &detach_args, &output),
+            target("study.start", &detach_args, &job_status(state, "run-7")),
             None,
             "{state} 为终态不应拉起"
         );
     }
-
     // 非 job-status 输出、缺 run_id、非法 run_id 都不拉起。
     let question_set = json!({
         "schema_version": "xxt.question-set/v1",
         "run_id": "run-7",
         "state": "running",
     });
-    assert_eq!(
-        detached_worker_target("study.start", &detach_args, &question_set),
-        None
-    );
-
+    assert_eq!(target("study.start", &detach_args, &question_set), None);
     let mut missing_run_id = job_status("running", "run-7");
     missing_run_id.as_object_mut().unwrap().remove("run_id");
-    assert_eq!(
-        detached_worker_target("study.start", &detach_args, &missing_run_id),
-        None
-    );
-
+    assert_eq!(target("study.start", &detach_args, &missing_run_id), None);
     for bad_id in ["", "-evil"] {
-        let output = job_status("running", bad_id);
         assert_eq!(
-            detached_worker_target("study.start", &detach_args, &output),
+            target("study.start", &detach_args, &job_status("running", bad_id)),
             None
         );
     }
@@ -148,53 +133,42 @@ fn worker_spawn_rejects_invalid_run_id() {
 
 #[test]
 fn worker_command_puts_global_options_before_worker_subcommand() {
-    let cmd = detached_worker_command(
-        "xxt-exe",
-        "run-1",
-        Some(Path::new("my-data")),
-        Some(Path::new("my-config.toml")),
-    )
-    .unwrap();
-    assert_eq!(cmd.get_program(), "xxt-exe");
-    let args: Vec<String> = cmd
-        .get_args()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(
-        args,
-        [
-            "--data-dir",
-            "my-data",
-            "--config",
-            "my-config.toml",
-            "__worker",
-            "run-1"
-        ]
-    );
-
-    let only_dir =
-        detached_worker_command("xxt-exe", "run-1", Some(Path::new("my-data")), None).unwrap();
-    let args: Vec<String> = only_dir
-        .get_args()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(args, ["--data-dir", "my-data", "__worker", "run-1"]);
-
-    let only_config =
-        detached_worker_command("xxt-exe", "run-1", None, Some(Path::new("my-config.toml")))
-            .unwrap();
-    let args: Vec<String> = only_config
-        .get_args()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(args, ["--config", "my-config.toml", "__worker", "run-1"]);
-
-    let no_options = detached_worker_command("xxt-exe", "run-1", None, None).unwrap();
-    let args: Vec<String> = no_options
-        .get_args()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(args, ["__worker", "run-1"]);
+    fn args_of(cmd: &std::process::Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+    let dir = Path::new("my-data");
+    let cfg = Path::new("my-config.toml");
+    for (data, config, expected) in [
+        (
+            Some(dir),
+            Some(cfg),
+            &[
+                "--data-dir",
+                "my-data",
+                "--config",
+                "my-config.toml",
+                "__worker",
+                "run-1",
+            ][..],
+        ),
+        (
+            Some(dir),
+            None,
+            &["--data-dir", "my-data", "__worker", "run-1"][..],
+        ),
+        (
+            None,
+            Some(cfg),
+            &["--config", "my-config.toml", "__worker", "run-1"][..],
+        ),
+        (None, None, &["__worker", "run-1"][..]),
+    ] {
+        let cmd = detached_worker_command("xxt-exe", "run-1", data, config).unwrap();
+        assert_eq!(cmd.get_program(), "xxt-exe");
+        assert_eq!(args_of(&cmd), expected);
+    }
 }
 
 #[test]

@@ -1,378 +1,370 @@
-//! v2 CLI 命令面与远程 CLI 的端到端测试。
-//!
-//! 全部通过编译出的 `xxt` 二进制与独立临时 `XXT_HOME` 运行；远程用例使用进程内
-//! fake HTTP server，不访问真实外网。`TempRoot` 固定在系统临时目录的 `xxt/`，
-//! 远程资产用例只清理自己下载的那个 blob 文件。
-
+#![cfg_attr(rustfmt, rustfmt::skip)]
+//! v2 CLI 命令面与远程 CLI 的端到端测试：编译后的 xxt 二进制 + 独立 XXT_HOME，
+//! 远程用例使用进程内 fake HTTP server，不访问外网。
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-
 use xxt::kernel::config::Locations;
 use xxt::kernel::registry::Registry;
 use xxt::kernel::store::{NewProfile, Store};
 use xxt::packs;
-
 const EXE: &str = env!("CARGO_BIN_EXE_xxt");
 const FAKE_KEY: &str = "xxt_test_fake_key_123456";
 const ASSET_BYTES: &[u8] = b"xxt-cli-surface-asset-bytes";
 const MISMATCH_ASSET_BYTES: &[u8] = b"xxt-cli-surface-mismatch-asset-bytes";
 const OVERWRITE_ASSET_BYTES: &[u8] = b"xxt-cli-surface-overwrite-asset-bytes";
 const CORRUPT_ASSET_BYTES: &[u8] = b"xxt-cli-surface-corrupt-asset-bytes";
-
-struct TempHome {
-    path: PathBuf,
+const ALL_COMMANDS: &str = "account.doctor account.login account.status captcha.answer captcha.pending checkin.answer checkin.list checkin.location course.download course.list course.materials course.show events.wait homework.files homework.list homework.questions homework.result homework.show homework.submit manifest run.resume run.status schema study.answer study.claim study.files study.pause study.pending study.start temp.clean";
+macro_rules! assert_err { ($out:expr, $code:expr, $exit:expr) => { assert_error(&$out, $code, $exit) }; }
+macro_rules! err_msg { ($out:expr, $code:expr, $exit:expr, $needle:expr) => { check_err_msg(&$out, $code, $exit, $needle) }; }
+macro_rules! ok_json { ($($tt:tt)*) => { json_response(200, &json!($($tt)*)) }; }
+fn split_args(line: &str) -> Vec<&str> {
+    line.split_whitespace().collect()
 }
-
+/// 按空白切分模板，`@` 依次替换为 values 中的原始参数（可含空格）。
+fn fill<'a>(template: &'a str, values: &[&'a str]) -> Vec<&'a str> {
+    let mut it = values.iter();
+    template.split_whitespace().map(|t| if t == "@" { *it.next().expect("占位符不足") } else { t }).collect()
+}
+struct TempHome { path: PathBuf }
 impl TempHome {
     fn new(tag: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "xxt-cli-surface-{}-{}-{}",
-            std::process::id(),
-            tag,
-            NEXT.fetch_add(1, Ordering::SeqCst)
-        ));
+        let id = NEXT.fetch_add(1, Ordering::SeqCst);
+        let name = format!("xxt-cli-surface-{}-{tag}-{id}", std::process::id());
+        let path = std::env::temp_dir().join(name);
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("创建临时 XXT_HOME 失败");
         Self { path }
     }
-
-    fn path_str(&self) -> String {
-        self.path.to_string_lossy().to_string()
-    }
-
+    fn path_str(&self) -> String { self.path.to_string_lossy().to_string() }
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(EXE);
-        command
-            .args(args)
-            .env("XXT_HOME", &self.path)
-            .env_remove("XXT_API_KEY")
-            .stdin(Stdio::null());
-        command
+        let mut c = Command::new(EXE);
+        c.args(args).env("XXT_HOME", &self.path).env_remove("XXT_API_KEY").stdin(Stdio::null());
+        c
     }
-
-    fn run(&self, args: &[&str]) -> Output {
-        self.command(args).output().expect("执行 xxt 失败")
-    }
-
+    fn run(&self, args: &[&str]) -> Output { self.command(args).output().expect("执行 xxt 失败") }
+    fn run_str(&self, line: &str) -> Output { self.run(&split_args(line)) }
+    fn run_tpl<'a>(&self, template: &'a str, values: &[&'a str]) -> Output { self.run(&fill(template, values)) }
     fn write_file(&self, name: &str, content: &[u8]) -> PathBuf {
         let path = self.path.join(name);
         std::fs::write(&path, content).expect("写测试文件失败");
         path
     }
-
-    fn seed_profile(&self, phone: &str, name: &str) -> i64 {
+    fn write_str(&self, name: &str, content: &str) -> String {
+        self.write_file(name, content.as_bytes()).to_string_lossy().to_string()
+    }
+    fn write_json(&self, name: &str, value: &Value) -> String {
+        let text = serde_json::to_string(value).expect("序列化测试 JSON 失败");
+        self.write_str(name, &text)
+    }
+    fn key_file(&self) -> String { self.write_str("key.txt", FAKE_KEY) }
+    fn open_store(&self) -> Store {
         let locations = Locations::discover(Some(&self.path), None).expect("解析测试数据目录失败");
-        let mut store = Store::open(locations.db_file()).expect("打开测试 Store 失败");
-        store
-            .create_profile(
-                NewProfile {
-                    phone: phone.to_string(),
-                    name: name.to_string(),
-                    uid: "u1".to_string(),
-                    fid: "f1".to_string(),
-                    cookie_blob_enc: Vec::new(),
-                },
-                1,
-            )
-            .expect("写入测试 profile 失败")
-            .id
+        Store::open(locations.db_file()).expect("打开测试 Store 失败")
+    }
+    fn seed_profile(&self, phone: &str, name: &str) -> i64 {
+        let p = NewProfile { phone: phone.into(), name: name.into(), uid: "u1".into(),
+            fid: "f1".into(), cookie_blob_enc: Vec::new() };
+        self.open_store().create_profile(p, 1).expect("写入测试 profile 失败").id
     }
 }
-
 impl Drop for TempHome {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.path); }
 }
-
-fn stdout_json(output: &Output) -> Value {
-    let text = String::from_utf8_lossy(&output.stdout);
-    let trimmed = text.trim();
-    assert!(
-        !trimmed.is_empty(),
-        "stdout 为空；exit={:?} stderr={}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        trimmed.lines().count(),
-        1,
-        "stdout 必须只有一个 JSON 对象：{trimmed}"
-    );
-    serde_json::from_str(trimmed)
-        .unwrap_or_else(|err| panic!("stdout 不是合法 JSON：{err}；原文：{trimmed}"))
-}
-
 fn parse_single_json(text: &str) -> Value {
     let trimmed = text.trim();
     assert!(!trimmed.is_empty(), "JSON 输出为空");
-    assert_eq!(
-        trimmed.lines().count(),
-        1,
-        "输出必须只有一个 JSON 对象：{trimmed}"
-    );
-    serde_json::from_str(trimmed)
-        .unwrap_or_else(|err| panic!("输出不是合法 JSON：{err}；原文：{trimmed}"))
+    assert_eq!(trimmed.lines().count(), 1, "输出必须只有一个 JSON 对象：{trimmed}");
+    serde_json::from_str(trimmed).unwrap_or_else(|err| panic!("非法 JSON：{err}；{trimmed}"))
 }
-
+fn assert_exit(output: &Output, code: i32) {
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(code), "{err}");
+}
 fn assert_ok(output: &Output) -> Value {
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "命令失败；stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    stdout_json(output)
+    assert_exit(output, 0);
+    parse_single_json(&String::from_utf8_lossy(&output.stdout))
 }
-
 fn assert_error(output: &Output, expected_code: &str, expected_exit: i32) -> Value {
-    assert_eq!(
-        output.status.code(),
-        Some(expected_exit),
-        "退出码不符；stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let value = stdout_json(output);
+    assert_exit(output, expected_exit);
+    let value = parse_single_json(&String::from_utf8_lossy(&output.stdout));
     assert_eq!(value["schema_version"], "xxt.error/v1", "{value}");
     assert_eq!(value["ok"], false, "{value}");
     assert_eq!(value["error"]["code"], expected_code, "{value}");
     assert!(value["error"]["message"].is_string(), "{value}");
     value
 }
-
-fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
+fn error_message(value: &Value) -> &str { value["error"]["message"].as_str().expect("message") }
+fn cli_ok(home: &TempHome, line: &str) -> Value { assert_ok(&home.run_str(line)) }
+fn invalid(home: &TempHome, line: &str) -> Value { assert_error(&home.run_str(line), "InvalidArgs", 2) }
+fn not_found(home: &TempHome, line: &str) -> Value { assert_error(&home.run_str(line), "NotFound", 2) }
+fn check_err_msg(output: &Output, code: &str, exit: i32, needle: &str) -> Value {
+    let value = assert_error(output, code, exit);
+    assert!(error_message(&value).contains(needle), "{value}");
+    value
+}
+fn output_text(output: &Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    format!("{stdout}{stderr}")
+}
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+fn asset_sha256() -> String { sha256_hex(ASSET_BYTES) }
+fn mismatch_asset_sha256() -> String { sha256_hex(MISMATCH_ASSET_BYTES) }
+fn overwrite_asset_sha256() -> String { sha256_hex(OVERWRITE_ASSET_BYTES) }
+/// 远程 CLI 调用前缀（extra + server + key-file + profile）。
+struct Remote<'a> { home: &'a TempHome, prefix: Vec<String> }
+impl<'a> Remote<'a> {
+    fn new(home: &'a TempHome, base: &str, key: &str, profile: &str) -> Self {
+        let prefix = ["--server", base, "--key-file", key, "--profile", profile].map(String::from).to_vec();
+        Self { home, prefix }
     }
-    out
+    fn from_server(home: &'a TempHome, server: &FakeServer) -> Self {
+        Self::new(home, &server.base_url(), &home.key_file(), "1")
+    }
+    fn with_extra(mut self, extra: &[&str]) -> Self {
+        let _ = self.prefix.splice(0..0, extra.iter().map(|v| v.to_string()));
+        self
+    }
+    fn args(&self, a: &[&str]) -> Vec<String> {
+        self.prefix.iter().cloned().chain(a.iter().map(|v| v.to_string())).collect()
+    }
+    fn run(&self, a: &[&str]) -> Output {
+        let full = self.args(a);
+        self.home.run(&full.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+    fn run_str(&self, line: &str) -> Output { self.run(&split_args(line)) }
+    fn command(&self, a: &[&str]) -> Command {
+        let full = self.args(a);
+        self.home.command(&full.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+    fn submit(&self, input: &str, flag: Option<&str>) -> Output {
+        let mut args = vec!["homework", "submit", "1", "1", "--input", input];
+        args.extend(flag);
+        self.run(&args)
+    }
+    fn study_answer(&self, run_id: &str, input: &str) -> Output {
+        self.run(&["study", "answer", run_id, "--input", input])
+    }
+    fn agent_run(&self, once: bool) -> Output { self.run(&agent_args(once)) }
+    fn agent_command(&self, once: bool) -> Command { self.command(&agent_args(once)) }
 }
-
-fn asset_sha256() -> String {
-    let digest = Sha256::digest(ASSET_BYTES);
-    hex(digest.as_ref())
+fn agent_args(once: bool) -> Vec<&'static str> {
+    let mut a = vec!["agent", "run", "--driver", "command", "--driver-path", EXE];
+    if once { a.push("--once"); }
+    a
 }
-
+fn wait_until(timeout: Duration, mut ready: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline { if ready() { return true; }
+        thread::sleep(Duration::from_millis(10)); }
+    ready()
+}
+fn wait_tcp(addr: SocketAddr, timeout: Duration) {
+    let ready = || TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok();
+    assert!(wait_until(timeout, ready), "等待 serve 监听 {addr} 超时");
+}
+/// 测试用 serve 子进程：stdout/stderr 重定向到文件，Drop 负责清理，避免留下孤儿进程。
+struct ServeProcess { child: Child, stdout_path: PathBuf, stderr_path: PathBuf, stopped: bool }
+impl ServeProcess {
+    fn spawn(home: &TempHome, args: &[&str]) -> Self {
+        let stdout = home.path.join("serve.stdout");
+        let stderr = home.path.join("serve.stderr");
+        let out = File::create(&stdout).expect("创建 serve stdout 失败");
+        let err = File::create(&stderr).expect("创建 serve stderr 失败");
+        let mut c = home.command(args);
+        c.stdout(Stdio::from(out)).stderr(Stdio::from(err));
+        let child = c.spawn().expect("启动 xxt serve 失败");
+        Self { child, stdout_path: stdout, stderr_path: stderr, stopped: false }
+    }
+    fn stdout_text(&self) -> String { std::fs::read_to_string(&self.stdout_path).unwrap_or_default() }
+    fn stderr_text(&self) -> String { std::fs::read_to_string(&self.stderr_path).unwrap_or_default() }
+    fn ready(&mut self, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(line) = self.stdout_text().lines().map(str::trim).find(|l| !l.is_empty()) {
+                return line.to_string();
+            }
+            if let Ok(Some(status)) = self.child.try_wait() {
+                panic!("serve 未就绪即退出（{status}）；stderr={}", self.stderr_text());
+            }
+            assert!(Instant::now() < deadline, "等待 serve 就绪超时；stderr={}", self.stderr_text());
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    fn wait_exit(&mut self, timeout: Duration) -> ExitStatus {
+        let status = wait_child_timeout(&mut self.child, timeout).expect("等待 serve 退出超时");
+        self.stopped = true;
+        status
+    }
+    fn stop_graceful(&mut self) {
+        if self.stopped { return; }
+        #[cfg(unix)]
+        {
+            let pid = self.child.id().to_string();
+            let _ = Command::new("kill").args(["-INT", &pid]).status();
+            let status = self.wait_exit(Duration::from_secs(10));
+            assert!(status.success(), "serve 收到 SIGINT 后退出码非 0：{status}");
+        }
+        #[cfg(not(unix))]
+        self.kill();
+    }
+    fn kill(&mut self) {
+        if self.stopped { return; }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.stopped = true;
+    }
+}
+impl Drop for ServeProcess {
+    fn drop(&mut self) { self.kill(); }
+}
+fn spawn_serve(home: &TempHome, config: &str) -> ServeProcess {
+    let data = home.path_str();
+    ServeProcess::spawn(home, &["--data-dir", data.as_str(), "--config", config, "serve", "--metrics", "off"])
+}
+fn spawn_piped(mut command: Command) -> Child {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    command.spawn().expect("启动子进程失败")
+}
+fn wait_child_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
+    let mut status = None;
+    wait_until(timeout, || { status = child.try_wait().expect("等待子进程失败"); status.is_some() });
+    status
+}
+fn collect_child_output(child: &mut Child, status: ExitStatus) -> Output {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    if let Some(mut r) = child.stdout.take() { let _ = r.read_to_end(&mut stdout); }
+    if let Some(mut r) = child.stderr.take() { let _ = r.read_to_end(&mut stderr); }
+    Output { status, stdout, stderr }
+}
+fn write_agent_config(home: &TempHome) -> String {
+    home.write_str("config.toml", "[agent.command]\nargv = [\"placeholder\"]\n")
+}
+fn agent_remote<'a>(home: &'a TempHome, server: &FakeServer, config: &str) -> Remote<'a> {
+    let data = home.path_str();
+    Remote::from_server(home, server).with_extra(&["--data-dir", data.as_str(), "--config", config])
+}
+fn local_agent_run(home: &TempHome, config: &str, profile: Option<&str>) -> Output {
+    let data = home.path_str();
+    let mut args = vec!["--data-dir", data.as_str(), "--config", config];
+    if let Some(profile) = profile { args.extend(["--profile", profile]); }
+    args.extend(agent_args(true));
+    home.run(&args)
+}
+struct ArtifactFixture { answers_arg: String, artifact_path: String, sha: String }
+fn artifact_fixture(home: &TempHome, bytes: &[u8], keep_filename: bool) -> ArtifactFixture {
+    let artifact_path = home.write_file("artifact.png", bytes).to_string_lossy().to_string();
+    let mut answers = remote_artifact_answers(Path::new(&artifact_path));
+    if !keep_filename {
+        let a = answers["answers"][0]["text"]["artifacts"][0].as_object_mut().expect("artifact 对象");
+        a.remove("filename");
+    }
+    ArtifactFixture { answers_arg: home.write_json("answers.json", &answers), artifact_path, sha: sha256_hex(bytes) }
+}
 #[test]
-fn manifest_lists_30_commands_without_worker_or_old_aliases() {
+fn manifest_lists_30_commands_and_hides_worker_entry() {
     let home = TempHome::new("manifest");
-    let manifest = assert_ok(&home.run(&["manifest"]));
+    let manifest = cli_ok(&home, "manifest");
     assert_eq!(manifest["schema_version"], "xxt.manifest/v1");
-    let commands = manifest["commands"].as_array().expect("commands 数组");
+    let commands = manifest["commands"].as_array().expect("commands");
     assert_eq!(commands.len(), 30);
-    let mut ids: Vec<&str> = commands
-        .iter()
-        .map(|command| command["id"].as_str().expect("id"))
-        .collect();
+    let mut ids: Vec<&str> = commands.iter().map(|c| c["id"].as_str().expect("id")).collect();
     ids.sort_unstable();
-    ids.dedup();
-    assert_eq!(ids.len(), 30);
-    for required in [
-        "account.login",
-        "account.status",
-        "account.doctor",
-        "course.list",
-        "course.show",
-        "course.materials",
-        "course.download",
-        "homework.list",
-        "homework.show",
-        "homework.result",
-        "homework.questions",
-        "homework.files",
-        "homework.submit",
-        "study.start",
-        "study.pending",
-        "study.claim",
-        "study.answer",
-        "study.files",
-        "study.pause",
-        "run.status",
-        "run.resume",
-        "events.wait",
-        "captcha.pending",
-        "captcha.answer",
-        "checkin.list",
-        "checkin.answer",
-        "checkin.location",
-        "manifest",
-        "schema",
-        "temp.clean",
-    ] {
-        assert!(ids.contains(&required), "manifest 缺少 {required}");
+    assert_eq!(ids, ALL_COMMANDS.split(' ').collect::<Vec<_>>());
+    for c in commands {
+        assert!(!c["cli"].to_string().contains("__worker"));
+        assert!(matches!(c["scope"].as_str(), Some("read" | "act")));
     }
-    assert!(!ids.contains(&"__worker"));
-    for command in commands {
-        let cli = command["cli"].to_string();
-        assert!(!cli.contains("__worker"), "{command}");
-        assert!(
-            command["scope"] == "read" || command["scope"] == "act",
-            "未知 scope：{command}"
-        );
+    let mtext = manifest.to_string();
+    assert!(!mtext.contains("__worker"));
+    assert!(!mtext.contains("account.login.cookie"));
+    let help = home.run_str("--help");
+    assert_exit(&help, 0);
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(text.contains("homework"), "{text}");
+    let hw = home.run_str("homework --help");
+    assert_exit(&hw, 0);
+    let hw_text = String::from_utf8_lossy(&hw.stdout);
+    assert!(hw_text.contains("result"), "{hw_text}");
+    for old in "whoami __worker courses progress chapters hw-ls brush".split(' ').chain(["xxt ui", "--json"]) {
+        assert!(!text.contains(old), "help 暴露旧入口 {old}");
     }
-
-    let help = home.run(&["--help"]);
-    assert_eq!(help.status.code(), Some(0));
-    let help_text = String::from_utf8_lossy(&help.stdout);
-    assert!(
-        help_text.contains("homework"),
-        "help 缺少 homework 分组：{help_text}"
-    );
-    let homework_help = home.run(&["homework", "--help"]);
-    assert_eq!(homework_help.status.code(), Some(0));
-    let homework_help = String::from_utf8_lossy(&homework_help.stdout);
-    assert!(
-        homework_help.contains("result"),
-        "homework --help 缺少 result 子命令：{homework_help}"
-    );
-    for old in [
-        "whoami", "__worker", "courses", "progress", "chapters", "hw-ls", "brush", "xxt ui",
-        "--json",
-    ] {
-        assert!(
-            !help_text.contains(old),
-            "help 不应暴露旧入口 {old}：{help_text}"
-        );
-    }
-    let json_manifest = assert_ok(&home.run(&["--json", "manifest"]));
-    assert_eq!(json_manifest["schema_version"], "xxt.manifest/v1");
+    assert_eq!(cli_ok(&home, "--json manifest")["schema_version"], "xxt.manifest/v1");
+    not_found(&home, "__worker missing-run");
 }
 
 #[test]
 fn schema_returns_valid_json_and_unknown_command_is_v2_error() {
     let home = TempHome::new("schema");
-    let doc = assert_ok(&home.run(&["schema", "temp.clean"]));
+    let doc = cli_ok(&home, "schema temp.clean");
     assert_eq!(doc["schema_version"], "xxt.schema/v1");
     assert_eq!(doc["id"], "temp.clean");
-    assert!(doc["args"].is_object());
-    assert!(doc["output"].is_object());
-
-    let read = assert_ok(&home.run(&["schema", "course.list"]));
-    let any_of = read["output"]["anyOf"]
-        .as_array()
-        .expect("纯读命令 output 应自动包成 Data/Challenge 联合");
-    assert!(any_of
-        .iter()
-        .any(|arm| arm["$ref"] == "#/$defs/ChallengeResponse"));
+    assert!(doc["args"].is_object() && doc["output"].is_object());
+    let read = cli_ok(&home, "schema course.list");
+    let any_of = read["output"]["anyOf"].as_array().expect("anyOf");
+    assert!(any_of.iter().any(|arm| arm["$ref"] == "#/$defs/ChallengeResponse"));
     assert!(any_of.iter().any(|arm| arm["$ref"] == "#/$defs/CourseList"));
-    let download = assert_ok(&home.run(&["schema", "course.download"]));
+    let download = cli_ok(&home, "schema course.download");
     assert!(!download["output"].to_string().contains("ChallengeResponse"));
-    let study_start = assert_ok(&home.run(&["schema", "study.start"]));
-    let properties = study_start["args"]["properties"]
-        .as_object()
-        .expect("study.start args properties");
+    let start = cli_ok(&home, "schema study.start");
+    let props = start["args"]["properties"].as_object().expect("properties");
     for key in ["course", "course_id", "clazzid", "answers", "detach"] {
-        assert!(
-            properties.contains_key(key),
-            "study.start schema 缺少 {key}：{study_start}"
-        );
+        assert!(props.contains_key(key), "schema 缺少 {key}");
     }
-    let study_help = home.run(&["study", "start", "--help"]);
-    assert_eq!(study_help.status.code(), Some(0));
-    let study_help = String::from_utf8_lossy(&study_help.stdout);
-    assert!(
-        study_help.contains("--course-id") && study_help.contains("--clazzid"),
-        "study start --help 缺少课程消歧参数：{study_help}"
-    );
-
-    assert_error(&home.run(&["schema", "__worker"]), "UnknownCommand", 2);
-    assert_error(&home.run(&["schema", "nope"]), "UnknownCommand", 2);
+    let help = home.run_str("study start --help");
+    assert_exit(&help, 0);
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("--course-id") && help.contains("--clazzid"));
+    assert_err!(home.run_str("schema __worker"), "UnknownCommand", 2);
+    assert_err!(home.run_str("schema nope"), "UnknownCommand", 2);
     // 远程 schema 不再用本地白名单拦截：缺 key 时在请求 manifest 前返回 InputMissing。
-    assert_error(
-        &home.run(&[
-            "--server",
-            "http://127.0.0.1:9",
-            "--key-file",
-            "missing",
-            "schema",
-            "__worker",
-        ]),
-        "InputMissing",
-        2,
-    );
+    let missing = home.run_str("--server http://127.0.0.1:9 --key-file missing schema __worker");
+    assert_err!(missing, "InputMissing", 2);
 }
 
 #[test]
 fn key_lifecycle_only_reveals_plaintext_once() {
     let home = TempHome::new("keys");
     home.seed_profile("13800000000", "测试用户");
-
-    let created = assert_ok(&home.run(&[
-        "--profile",
-        "1",
-        "key",
-        "create",
-        "--label",
-        "laptop",
-        "--scope",
-        "read,act",
-    ]));
-    let key = created["key"]
-        .as_str()
-        .expect("创建时返回明文 key")
-        .to_string();
-    assert!(!key.is_empty());
+    let created = cli_ok(&home, "--profile 1 key create --label laptop --scope read,act");
+    let key = created["key"].as_str().expect("明文 key").to_string();
     let key_id = created["id"].as_str().expect("key id").to_string();
+    assert!(!key.is_empty());
     assert_eq!(created["label"], "laptop");
     assert_eq!(created["profile_id"], 1);
-    assert!(created.get("key_hash").is_none());
-    assert!(created.get("hash").is_none());
-
-    let listed = assert_ok(&home.run(&["key", "list"]));
+    assert!(created.get("key_hash").is_none() && created.get("hash").is_none());
+    let listed = cli_ok(&home, "key list");
     assert_eq!(listed["schema_version"], "xxt.key-list/v1");
-    let keys = listed["keys"].as_array().expect("keys 数组");
+    let keys = listed["keys"].as_array().expect("keys");
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0]["id"], key_id);
     assert_eq!(keys[0]["key_prefix"], created["key_prefix"]);
     assert!(keys[0].get("key").is_none());
-    assert!(keys[0].get("key_hash").is_none());
-    assert!(keys[0].get("hash").is_none());
-    let list_text = String::from_utf8_lossy(&home.run(&["key", "list"]).stdout).to_string();
-    assert!(!list_text.contains(&key), "key list 泄露了明文 key");
-
-    let revoked = assert_ok(&home.run(&["key", "revoke", &key_id]));
+    assert!(keys[0].get("key_hash").is_none() && keys[0].get("hash").is_none());
+    assert!(!listed.to_string().contains(&key), "key list 泄露明文 key");
+    let revoked = cli_ok(&home, &format!("key revoke {key_id}"));
     assert_eq!(revoked["id"], key_id);
     assert!(revoked["revoked_at"].is_i64());
     assert!(revoked.get("key").is_none());
-
-    let listed_after = assert_ok(&home.run(&["key", "list"]));
-    assert!(listed_after["keys"][0]["revoked_at"].is_i64());
-    assert!(!String::from_utf8_lossy(&home.run(&["key", "list"]).stdout).contains(&key));
-
-    assert_error(
-        &home.run(&["key", "create", "--label", "bad", "--scope", "root"]),
-        "InvalidArgs",
-        2,
-    );
-    assert_error(
-        &home.run(&[
-            "--profile",
-            "99",
-            "key",
-            "create",
-            "--label",
-            "missing-profile",
-            "--scope",
-            "read",
-        ]),
-        "NotFound",
-        2,
-    );
+    let after = cli_ok(&home, "key list");
+    assert!(after["keys"][0]["revoked_at"].is_i64());
+    assert!(!after.to_string().contains(&key));
+    invalid(&home, "key create --label bad --scope root");
+    assert_err!(home.run_str("--profile 99 key create --label missing --scope read"), "NotFound", 2);
 }
 
 #[test]
@@ -381,32 +373,17 @@ fn profile_resolution_accepts_id_name_and_phone_and_rejects_ambiguity() {
     let first = home.seed_profile("13800000000", "张三");
     let _second = home.seed_profile("13900000001", "dup");
     let _third = home.seed_profile("13900000002", "dup");
-
+    assert!(first > 0);
     for selector in ["1", "张三", "13800000000"] {
-        let out = home.run(&["--profile", selector, "run", "status"]);
-        let value = assert_ok(&out);
-        assert_eq!(value["schema_version"], "xxt.run-list/v1");
-        assert_eq!(value["runs"].as_array().expect("runs").len(), 0);
-        assert!(first > 0);
+        let status = assert_ok(&home.run_str(&format!("--profile {selector} run status")));
+        assert_eq!(status["schema_version"], "xxt.run-list/v1");
+        assert_eq!(status["runs"].as_array().expect("runs").len(), 0);
     }
-
-    assert_error(
-        &home.run(&["--profile", "99", "run", "status"]),
-        "NotFound",
-        2,
-    );
-    let ambiguous = assert_error(
-        &home.run(&["--profile", "dup", "run", "status"]),
-        "AmbiguousTarget",
-        6,
-    );
-    assert!(ambiguous["error"]["message"]
-        .as_str()
-        .expect("message")
-        .contains("多个"));
-    assert!(!ambiguous.to_string().contains("13900000001"));
-
-    let pending = assert_ok(&home.run(&["--profile", "张三", "study", "pending"]));
+    not_found(&home, "--profile 99 run status");
+    let out = home.run_str("--profile dup run status");
+    let value = err_msg!(out, "AmbiguousTarget", 6, "多个");
+    assert!(!value.to_string().contains("13900000001"));
+    let pending = cli_ok(&home, "--profile 张三 study pending");
     assert_eq!(pending["schema_version"], "xxt.study-pending/v1");
     assert_eq!(pending["runs"].as_array().expect("runs").len(), 0);
 }
@@ -415,844 +392,323 @@ fn profile_resolution_accepts_id_name_and_phone_and_rejects_ambiguity() {
 fn input_errors_are_error_values_and_answers_never_leak() {
     let home = TempHome::new("inputs");
     home.seed_profile("13800000000", "测试用户");
-    let secret_answer = "SECRET_ANSWER_SHOULD_NOT_LEAK";
-
-    let missing = home.run(&[
-        "--profile",
-        "1",
-        "homework",
-        "submit",
-        "1",
-        "1",
-        "--input",
-        "no-such-answers.json",
-    ]);
-    let missing_json = assert_error(&missing, "InputMissing", 2);
-    assert!(!missing_json.to_string().contains(secret_answer));
-
-    let bad_json_path = home.write_file("bad.json", b"{not-json");
-    let bad = home.run(&[
-        "--profile",
-        "1",
-        "homework",
-        "submit",
-        "1",
-        "1",
-        "--input",
-        bad_json_path.to_str().expect("path"),
-    ]);
-    let bad_json = assert_error(&bad, "ValidationFailed", 2);
-    assert!(!bad_json.to_string().contains(secret_answer));
-
-    let both = home.run(&[
-        "--profile",
-        "1",
-        "homework",
-        "submit",
-        "1",
-        "1",
-        "--input",
-        "no-such-answers.json",
-        "--dry-run",
-        "--yes",
-    ]);
-    let both_json = assert_error(&both, "InvalidArgs", 2);
-    assert!(both_json["error"]["message"]
-        .as_str()
-        .expect("message")
-        .contains("互斥"));
-
-    let study_both = home.run(&[
-        "--profile",
-        "1",
-        "study",
-        "start",
-        "1",
-        "--input",
-        "no-such-answers.json",
-        "--detach",
-    ]);
-    let study_both_json = assert_error(&study_both, "InvalidArgs", 2);
-    assert!(study_both_json["error"]["message"]
-        .as_str()
-        .expect("message")
-        .contains("互斥"));
-
-    assert_error(
-        &home.run(&["--profile", "1", "study", "pause", "--reason", "other"]),
-        "InvalidArgs",
-        2,
-    );
-    assert_error(
-        &home.run(&["--profile", "1", "run", "status", ""]),
-        "InvalidArgs",
-        2,
-    );
-    assert_error(
-        &home.run(&[
-            "--profile",
-            "1",
-            "captcha",
-            "answer",
-            "c1",
-            "--input",
-            "no-such-answer.json",
-        ]),
-        "InputMissing",
-        2,
-    );
-    assert_error(
-        &home.run(&["--key-file", "key.txt", "manifest"]),
-        "InvalidArgs",
-        2,
-    );
+    let secret = "SECRET_ANSWER_SHOULD_NOT_LEAK";
+    let out = home.run_str("--profile 1 homework submit 1 1 --input no-such-answers.json");
+    let value = assert_error(&out, "InputMissing", 2);
+    assert!(!value.to_string().contains(secret));
+    let bad = home.write_str("bad.json", "{not-json");
+    let out = home.run_tpl("--profile 1 homework submit 1 1 --input @", &[bad.as_str()]);
+    let value = assert_error(&out, "ValidationFailed", 2);
+    assert!(!value.to_string().contains(secret));
+    let out = home.run_str("--profile 1 homework submit 1 1 --input no-such-answers.json --dry-run --yes");
+    err_msg!(out, "InvalidArgs", 2, "互斥");
+    let out = home.run_str("--profile 1 study start 1 --input no-such-answers.json --detach");
+    err_msg!(out, "InvalidArgs", 2, "互斥");
+    invalid(&home, "--profile 1 study pause --reason other");
+    assert_err!(home.run_tpl("--profile 1 run status @", &[""]), "InvalidArgs", 2);
+    assert_err!(home.run_str("--profile 1 captcha answer c1 --input no-such-answer.json"), "InputMissing", 2);
+    invalid(&home, "--key-file key.txt manifest");
+    invalid(&home, "notify test bogus");
 }
 
 #[test]
 fn login_without_password_is_an_error_and_never_echoes_phone() {
     let home = TempHome::new("login");
-    let output = home.run(&["login", "--phone", "13800000000"]);
-    let value = assert_error(&output, "InvalidArgs", 2);
-    assert!(value["error"]["message"]
-        .as_str()
-        .expect("message")
-        .contains("密码"));
-    assert!(!value.to_string().contains("13800000000"));
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("13800000000"));
-
-    let missing_phone = home.run(&["login"]);
-    assert_eq!(missing_phone.status.code(), Some(2));
-    assert!(missing_phone.stdout.is_empty());
+    let out = home.run_str("login --phone 13800000000");
+    err_msg!(out, "InvalidArgs", 2, "密码");
+    assert!(!output_text(&out).contains("13800000000"));
+    let missing = home.run_str("login");
+    assert_exit(&missing, 2);
+    assert!(missing.stdout.is_empty());
 }
 
 #[test]
-fn notify_test_rejects_invalid_channel_with_json_error() {
-    let home = TempHome::new("notify");
-    assert_error(&home.run(&["notify", "test", "bogus"]), "InvalidArgs", 2);
+fn login_cookie_file_rejects_server_and_parse_errors_without_leaking() {
+    let home = TempHome::new("cookie-server");
+    let server = FakeServer::start();
+    let remote = Remote::new(&home, &server.base_url(), &home.key_file(), "1");
+    let line = "login --cookie-file no-such-cookies.txt --phone 13800000000";
+    let out = remote.run_str(line);
+    err_msg!(out, "Forbidden", 3, "本机");
+    assert!(server.log().is_empty(), "远程 cookie 导入不应发任何请求");
+    assert!(!output_text(&out).contains("13800000000"));
+    let bad = home.write_str("bad.txt", "chaoxing.com\tTRUE\t/\tFALSE\t0\tbad name\tSECRET_COOKIE_VALUE");
+    let out = home.run_tpl("login --cookie-file @ --phone 13800000000", &[bad.as_str()]);
+    err_msg!(out, "ValidationFailed", 2, "第 1 行");
+    assert!(!output_text(&out).contains("SECRET_COOKIE_VALUE"));
+    let foreign = home.write_str("foreign.txt", "example.com\tTRUE\t/\tFALSE\t0\tsid\tSECRET_COOKIE_VALUE");
+    let out = home.run_tpl("login --cookie-file @ --phone 13800000000", &[foreign.as_str()]);
+    err_msg!(out, "ValidationFailed", 2, "没有可导入的 chaoxing cookie");
+    assert!(!output_text(&out).contains("SECRET_COOKIE_VALUE"));
+    assert_err!(home.run_str(line), "InputMissing", 2);
 }
 
 #[test]
-fn hidden_worker_entry_is_callable_but_not_in_manifest_or_help() {
-    let home = TempHome::new("worker");
-    let manifest = assert_ok(&home.run(&["manifest"]));
-    assert!(!manifest.to_string().contains("__worker"));
-    let help = home.run(&["--help"]);
-    assert!(!String::from_utf8_lossy(&help.stdout).contains("__worker"));
-    assert_error(&home.run(&["__worker", "missing-run"]), "NotFound", 2);
+fn login_cookie_file_checks_target_profile_conflict_without_network() {
+    let home = TempHome::new("cookie-target");
+    let cookies = home.write_str("cookies.txt", "chaoxing.com\tTRUE\t/\tFALSE\t0\t_uid\tSECRET_COOKIE_OK");
+    let out = home.run_tpl("login --cookie-file @", &[cookies.as_str()]);
+    err_msg!(out, "InvalidArgs", 2, "--profile");
+    assert!(!output_text(&out).contains("SECRET_COOKIE_OK"));
+    assert_err!(home.run_tpl("login --cookie-file @ --profile 999", &[cookies.as_str()]), "NotFound", 2);
+    let profile_id = home.seed_profile("13800000000", "测试用户");
+    let profile = profile_id.to_string();
+    let out = home.run_tpl("--profile @ login --cookie-file @ --phone 13900000000", &[profile.as_str(), cookies.as_str()]);
+    err_msg!(out, "Forbidden", 3, "不一致");
+    assert!(!output_text(&out).contains("SECRET_COOKIE_OK"));
+    home.open_store().update_profile_cookies(profile_id, b"existing-ciphertext").expect("写入旧密文失败");
+    let out = home.run_tpl("--profile @ login --cookie-file @", &[profile.as_str(), cookies.as_str()]);
+    err_msg!(out, "Conflict", 6, "--replace");
+    assert!(!output_text(&out).contains("SECRET_COOKIE_OK"));
+    let store = home.open_store();
+    let stored = store.profile(profile_id).unwrap().unwrap();
+    assert_eq!(stored.cookie_blob_enc, b"existing-ciphertext");
+}
+
+#[test]
+fn login_cookie_file_stdin_and_file_type_guards() {
+    let home = TempHome::new("cookie-stdin");
+    let out = home.run_str("--profile 1 login --phone 13800000000 --replace");
+    err_msg!(out, "InvalidArgs", 2, "--replace");
+    assert!(!output_text(&out).contains("13800000000"));
+    let mut command = home.command(&["--profile", "999", "login", "--cookie-file", "-"]);
+    command.stdin(Stdio::piped());
+    let mut child = spawn_piped(command);
+    {
+        let mut stdin = child.stdin.take().expect("取得 stdin");
+        stdin.write_all(b"chaoxing.com\tTRUE\t/\tFALSE\t0\t_uid\tSECRET_COOKIE_STDIN\n").expect("写 stdin 失败");
+    }
+    let out = child.wait_with_output().expect("等待 login 失败");
+    assert_error(&out, "NotFound", 2);
+    assert!(!output_text(&out).contains("SECRET_COOKIE_STDIN"));
+    let profile = home.seed_profile("13800000000", "测试用户").to_string();
+    let tpl = "--profile @ login --cookie-file @";
+    let dir = home.path.join("cookie-dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = home.run_tpl(tpl, &[profile.as_str(), dir.to_str().unwrap()]);
+    err_msg!(out, "InputMissing", 2, "普通文件");
+    let big = vec![b'a'; xxt::chaoxing::MAX_COOKIE_FILE_BYTES + 1];
+    let oversized = home.write_file("oversized.txt", &big);
+    let out = home.run_tpl(tpl, &[profile.as_str(), oversized.to_str().unwrap()]);
+    err_msg!(out, "ValidationFailed", 2, "上限");
+    #[cfg(unix)]
+    {
+        let target = home.write_file("target-cookies.txt", b"chaoxing.com\tTRUE\t/\tFALSE\t0\t_uid\tSECRET_COOKIE_LINK\n");
+        let link = home.path.join("linked-cookies.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let out = home.run_tpl(tpl, &[profile.as_str(), link.to_str().unwrap()]);
+        err_msg!(out, "InputMissing", 2, "符号链接");
+        assert!(!output_text(&out).contains("SECRET_COOKIE_LINK"));
+    }
 }
 
 #[test]
 fn local_read_commands_return_contract_json_without_network() {
     let home = TempHome::new("local-read");
-    let profile_id = home.seed_profile("13800000000", "测试用户");
-
-    let doctor = assert_ok(&home.run(&["doctor"]));
-    assert_eq!(doctor["schema_version"], "xxt.diagnostic/v1");
-
-    let status = assert_ok(&home.run(&["--profile", &profile_id.to_string(), "account", "status"]));
+    let profile = home.seed_profile("13800000000", "测试用户").to_string();
+    assert_eq!(cli_ok(&home, "doctor")["schema_version"], "xxt.diagnostic/v1");
+    let status = assert_ok(&home.run_tpl("--profile @ account status", &[profile.as_str()]));
     assert_eq!(status["schema_version"], "xxt.account-status/v1");
     assert_eq!(status["profiles"].as_array().expect("profiles").len(), 1);
     assert!(!status.to_string().contains("13800000000"));
-
-    let pending =
-        assert_ok(&home.run(&["--profile", &profile_id.to_string(), "captcha", "pending"]));
+    let pending = assert_ok(&home.run_tpl("--profile @ captcha pending", &[profile.as_str()]));
     assert_eq!(pending["schema_version"], "xxt.challenge-list/v1");
-
-    let events = assert_ok(&home.run(&[
-        "--profile",
-        &profile_id.to_string(),
-        "events",
-        "wait",
-        "--timeout",
-        "0",
-    ]));
+    let events = assert_ok(&home.run_tpl("--profile @ events wait --timeout 0", &[profile.as_str()]));
     assert_eq!(events["schema_version"], "xxt.events/v1");
-
-    let clean = assert_ok(&home.run(&["temp", "clean", "--dry-run"]));
-    assert_eq!(clean["schema_version"], "xxt.result/v1");
+    assert_eq!(cli_ok(&home, "temp clean --dry-run")["schema_version"], "xxt.result/v1");
 }
 
 #[test]
 fn serve_remote_end_to_end_manifest_status_events_schema_and_auth() {
     let home = TempHome::new("serve");
     let profile_id = home.seed_profile("13800000000", "测试用户");
-
-    let created = assert_ok(&home.run(&[
-        "--profile",
-        &profile_id.to_string(),
-        "key",
-        "create",
-        "--label",
-        "serve",
-        "--scope",
-        "read,act",
-    ]));
+    let profile = profile_id.to_string();
+    let created = assert_ok(&home.run_tpl("--profile @ key create --label serve --scope read,act", &[profile.as_str()]));
     let key = created["key"].as_str().expect("key").to_string();
     let key_id = created["id"].as_str().expect("key id").to_string();
-    let key_file = home.write_file("key.txt", key.as_bytes());
-
-    let config = home.write_file("config.toml", b"[server]\nlisten = \"127.0.0.1:0\"\n");
-    let config_str = config.to_string_lossy().to_string();
-    let mut serve = ServeProcess::spawn(
-        &home,
-        &[
-            "--data-dir",
-            &home.path_str(),
-            "--config",
-            &config_str,
-            "serve",
-            "--metrics",
-            "off",
-        ],
-    );
-    let ready_line = serve.ready(Duration::from_secs(15));
-    let ready = parse_single_json(&ready_line);
+    let key_path = home.write_str("key.txt", &key);
+    let config = home.write_str("config.toml", "[server]\nlisten = \"127.0.0.1:0\"\n");
+    let mut serve = spawn_serve(&home, &config);
+    let ready = parse_single_json(&serve.ready(Duration::from_secs(15)));
     assert_eq!(ready["schema_version"], "xxt.serve/v1");
     assert_eq!(ready["ok"], true);
     let base_url = ready["base_url"].as_str().expect("base_url").to_string();
     let addr: SocketAddr = ready["addr"].as_str().expect("addr").parse().expect("addr");
     wait_tcp(addr, Duration::from_secs(5));
-
-    let key_str = key_file.to_string_lossy().to_string();
-    let profile_arg = profile_id.to_string();
-    let remote = |args: &[&str]| -> Output {
-        let mut full = vec![
-            "--server",
-            base_url.as_str(),
-            "--key-file",
-            key_str.as_str(),
-            "--profile",
-            profile_arg.as_str(),
-        ];
-        full.extend_from_slice(args);
-        home.run(&full)
-    };
-
-    let manifest = assert_ok(&remote(&["manifest"]));
+    let remote = Remote::new(&home, &base_url, &key_path, &profile);
+    let manifest = assert_ok(&remote.run_str("manifest"));
     assert_eq!(manifest["schema_version"], "xxt.manifest/v1");
     assert_eq!(manifest["commands"].as_array().expect("commands").len(), 30);
     assert!(!manifest.to_string().contains("__worker"));
-
-    let status = assert_ok(&remote(&["account", "status"]));
+    let status = assert_ok(&remote.run_str("account status"));
     assert_eq!(status["schema_version"], "xxt.account-status/v1");
     assert_eq!(status["selected_profile"], profile_id);
     assert_eq!(status["profiles"].as_array().expect("profiles").len(), 1);
     assert_eq!(status["profiles"][0]["profile_id"], profile_id);
     assert_eq!(status["profiles"][0]["session_present"], false);
-    assert!(!status.to_string().contains("13800000000"));
-    assert!(!status.to_string().contains(&key));
-
-    let runs = assert_ok(&remote(&["run", "status"]));
+    let status_text = status.to_string();
+    assert!(!status_text.contains("13800000000"));
+    assert!(!status_text.contains(&key));
+    let runs = assert_ok(&remote.run_str("run status"));
     assert_eq!(runs["schema_version"], "xxt.run-list/v1");
     assert_eq!(runs["runs"].as_array().expect("runs").len(), 0);
-
-    assert_error(&remote(&["run", "status", "missing-run"]), "NotFound", 2);
-
-    let events = assert_ok(&remote(&["events", "wait", "--timeout", "0"]));
+    assert_error(&remote.run_str("run status missing-run"), "NotFound", 2);
+    let events = assert_ok(&remote.run_str("events wait --timeout 0"));
     assert_eq!(events["schema_version"], "xxt.events/v1");
     assert_eq!(events["events"].as_array().expect("events").len(), 0);
     assert!(events["next_cursor"].is_i64());
-
-    let schema = assert_ok(&remote(&["schema", "course.list"]));
+    let schema = assert_ok(&remote.run_str("schema course.list"));
     assert_eq!(schema["schema_version"], "xxt.schema/v1");
     assert_eq!(schema["id"], "course.list");
-
-    assert_error(&remote(&["schema", "__worker"]), "UnknownCommand", 2);
-
-    let ro = assert_ok(&home.run(&[
-        "--profile",
-        &profile_id.to_string(),
-        "key",
-        "create",
-        "--label",
-        "read-only",
-        "--scope",
-        "read",
-    ]));
+    assert_error(&remote.run_str("schema __worker"), "UnknownCommand", 2);
+    let ro = assert_ok(&home.run_tpl("--profile @ key create --label read-only --scope read", &[profile.as_str()]));
     let ro_key = ro["key"].as_str().expect("ro key").to_string();
-    let ro_file = home.write_file("ro.txt", ro_key.as_bytes());
-    let ro_str = ro_file.to_string_lossy().to_string();
-    let ro_manifest = assert_ok(&home.run(&[
-        "--server",
-        base_url.as_str(),
-        "--key-file",
-        ro_str.as_str(),
-        "manifest",
-    ]));
+    let ro_path = home.write_str("ro.txt", &ro_key);
+    let ro_manifest = assert_ok(&home.run_tpl("--server @ --key-file @ manifest", &[base_url.as_str(), ro_path.as_str()]));
     let ro_commands = ro_manifest["commands"].as_array().expect("commands");
     assert!(ro_commands.len() < 30);
-    assert!(
-        ro_commands
-            .iter()
-            .any(|command| command["id"] == "course.download"),
-        "read key 的 manifest 应包含归为 read 的 course.download"
-    );
-    assert!(
-        !ro_commands
-            .iter()
-            .any(|command| command["id"] == "homework.submit"),
-        "read key 的 manifest 不应包含 act 命令"
-    );
+    assert!(ro_commands.iter().any(|c| c["id"] == "course.download"));
+    assert!(!ro_commands.iter().any(|c| c["id"] == "homework.submit"));
     // read key 允许 course.download：manifest 预检放行，空课程关键词由服务端参数校验拒绝。
-    assert_error(
-        &home.run(&[
-            "--server",
-            base_url.as_str(),
-            "--key-file",
-            ro_str.as_str(),
-            "--profile",
-            &profile_id.to_string(),
-            "course",
-            "download",
-            " ",
-        ]),
-        "InvalidArgs",
-        2,
-    );
-
-    assert_ok(&home.run(&["key", "revoke", &key_id]));
-    assert_error(&remote(&["manifest"]), "Auth", 3);
-
+    let tpl = "--server @ --key-file @ --profile @ course download @";
+    let out = home.run_tpl(tpl, &[base_url.as_str(), ro_path.as_str(), profile.as_str(), " "]);
+    assert_err!(out, "InvalidArgs", 2);
+    assert_ok(&home.run_str(&format!("key revoke {key_id}")));
+    assert_error(&remote.run_str("manifest"), "Auth", 3);
     serve.stop_graceful();
-}
-
-fn wait_tcp(addr: SocketAddr, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("等待 serve 监听 {addr} 超时");
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// 测试用 serve 子进程：stdout/stderr 重定向到文件，避免继承管道阻塞测试框架；
-/// `Drop` 负责杀进程并等待退出，任何断言失败或 panic 都不会留下孤儿进程。
-struct ServeProcess {
-    child: Child,
-    stdout_path: PathBuf,
-    stderr_path: PathBuf,
-    stopped: bool,
-}
-
-impl ServeProcess {
-    fn spawn(home: &TempHome, args: &[&str]) -> Self {
-        let stdout_path = home.path.join("serve.stdout");
-        let stderr_path = home.path.join("serve.stderr");
-        let stdout = File::create(&stdout_path).expect("创建 serve stdout 文件失败");
-        let stderr = File::create(&stderr_path).expect("创建 serve stderr 文件失败");
-        let child = home
-            .command(args)
-            .stdout(Stdio::from(stdout))
-            .stderr(Stdio::from(stderr))
-            .spawn()
-            .expect("启动 xxt serve 失败");
-        Self {
-            child,
-            stdout_path,
-            stderr_path,
-            stopped: false,
-        }
-    }
-
-    fn stdout_text(&self) -> String {
-        std::fs::read_to_string(&self.stdout_path).unwrap_or_default()
-    }
-
-    fn stderr_text(&self) -> String {
-        std::fs::read_to_string(&self.stderr_path).unwrap_or_default()
-    }
-
-    fn ready(&mut self, timeout: Duration) -> String {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(line) = self
-                .stdout_text()
-                .lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
-            {
-                return line.to_string();
-            }
-            if let Ok(Some(status)) = self.child.try_wait() {
-                panic!(
-                    "serve 未输出就绪对象即退出（{status}）；stderr={}",
-                    self.stderr_text()
-                );
-            }
-            if Instant::now() >= deadline {
-                panic!("等待 serve 就绪对象超时；stderr={}", self.stderr_text());
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn wait_exit(&mut self, timeout: Duration) -> std::process::ExitStatus {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(status) = self.child.try_wait().expect("等待 serve 退出失败") {
-                self.stopped = true;
-                return status;
-            }
-            if Instant::now() >= deadline {
-                panic!("等待 serve 退出超时；stderr={}", self.stderr_text());
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn stop_graceful(&mut self) {
-        if self.stopped {
-            return;
-        }
-        #[cfg(unix)]
-        {
-            let _ = Command::new("kill")
-                .args(["-INT", &self.child.id().to_string()])
-                .status();
-            let status = self.wait_exit(Duration::from_secs(10));
-            assert!(status.success(), "serve 收到 SIGINT 后退出码非 0：{status}");
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            self.stopped = true;
-        }
-    }
-
-    fn kill(&mut self) {
-        if self.stopped {
-            return;
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        self.stopped = true;
-    }
-}
-
-impl Drop for ServeProcess {
-    fn drop(&mut self) {
-        self.kill();
-    }
-}
-
-#[test]
-fn serve_agent_enabled_fails_fast_with_explicit_error() {
-    let home = TempHome::new("serve-agent");
-    let config = home.write_file(
-        "config.toml",
-        b"[server]\nlisten = \"127.0.0.1:0\"\n[agent]\nenabled = true\nprofile = \"no-such-profile\"\n",
-    );
-    let config_str = config.to_string_lossy().to_string();
-    let mut serve = ServeProcess::spawn(
-        &home,
-        &[
-            "--data-dir",
-            &home.path_str(),
-            "--config",
-            &config_str,
-            "serve",
-            "--metrics",
-            "off",
-        ],
-    );
-    let status = serve.wait_exit(Duration::from_secs(10));
+    let agent_home = TempHome::new("serve-agent");
+    let config = "[server]\nlisten = \"127.0.0.1:0\"\n[agent]\nenabled = true\nprofile = \"no-such-profile\"\n";
+    let config_file = agent_home.write_str("config.toml", config);
+    let mut agent_serve = spawn_serve(&agent_home, &config_file);
+    let status = agent_serve.wait_exit(Duration::from_secs(10));
     assert!(!status.success(), "serve 应失败退出");
-    let value = parse_single_json(&serve.stdout_text());
+    let value = parse_single_json(&agent_serve.stdout_text());
     assert_eq!(value["schema_version"], "xxt.error/v1");
     assert_eq!(value["ok"], false);
     let code = value["error"]["code"].as_str().expect("error code");
-    assert!(
-        code == "ConfigInvalid" || code == "Unsupported",
-        "期望明确配置错误，实际 {value}"
-    );
-    assert!(!value["error"]["message"]
-        .as_str()
-        .expect("message")
-        .is_empty());
+    assert!(code == "ConfigInvalid" || code == "Unsupported", "{value}");
+    assert!(!error_message(&value).is_empty());
 }
 
 #[test]
 fn remote_routes_and_asset_localization_download_blobs() {
     let home = TempHome::new("remote-routes");
-    let key_file = home.write_file("key.txt", FAKE_KEY.as_bytes());
-    let key_str = key_file.to_string_lossy().to_string();
     let server = FakeServer::start();
-    let base_url = server.base_url();
-
-    let remote = |args: &[&str]| -> Output {
-        let mut full = vec![
-            "--server",
-            base_url.as_str(),
-            "--key-file",
-            key_str.as_str(),
-            "--profile",
-            "1",
-        ];
-        full.extend_from_slice(args);
-        home.run(&full)
-    };
-
-    let manifest = assert_ok(&remote(&["manifest"]));
+    let remote = Remote::from_server(&home, &server);
+    let manifest = assert_ok(&remote.run_str("manifest"));
     assert_eq!(manifest["schema_version"], "xxt.manifest/v1");
     assert_eq!(manifest["commands"].as_array().expect("commands").len(), 30);
-
-    let schema = assert_ok(&remote(&["schema", "homework.files"]));
+    let schema = assert_ok(&remote.run_str("schema homework.files"));
     assert_eq!(schema["schema_version"], "xxt.schema/v1");
     assert_eq!(schema["id"], "homework.files");
-
-    let checkin_list = assert_ok(&remote(&["checkin", "list", "23456789", "1122334"]));
+    let checkin_list = assert_ok(&remote.run_str("checkin list 23456789 1122334"));
     assert_eq!(checkin_list["schema_version"], "xxt.checkin-list/v1");
     assert_eq!(checkin_list["items"][0]["active_id"], "900100001");
-    let checkin_answer = assert_ok(&remote(&[
-        "checkin",
-        "answer",
-        "23456789",
-        "1122334",
-        "900100001",
-    ]));
-    assert_eq!(checkin_answer["schema_version"], "xxt.checkin-answer/v1");
-    assert_eq!(checkin_answer["status"], "signed");
-    let checkin_location = assert_ok(&remote(&[
-        "checkin",
-        "location",
-        "--latitude",
-        "31.25",
-        "--longitude",
-        "121.5",
-        "--address",
-        "合成地址",
-    ]));
-    assert_eq!(
-        checkin_location["schema_version"],
-        "xxt.checkin-location/v1"
-    );
-
-    assert_error(&remote(&["run", "status", "missing-run"]), "NotFound", 2);
-
-    let events = assert_ok(&remote(&["events", "wait", "--timeout", "0"]));
+    let answer = assert_ok(&remote.run_str("checkin answer 23456789 1122334 900100001"));
+    assert_eq!(answer["schema_version"], "xxt.checkin-answer/v1");
+    assert_eq!(answer["status"], "signed");
+    let location = assert_ok(&remote.run_str("checkin location --latitude 31.25 --longitude 121.5 --address 合成地址"));
+    assert_eq!(location["schema_version"], "xxt.checkin-location/v1");
+    assert_error(&remote.run_str("run status missing-run"), "NotFound", 2);
+    let events = assert_ok(&remote.run_str("events wait --timeout 0"));
     assert_eq!(events["schema_version"], "xxt.events/v1");
     assert_eq!(events["events"].as_array().expect("events").len(), 0);
-
-    let files = assert_ok(&remote(&["homework", "files", "1", "1"]));
+    let files = assert_ok(&remote.run_str("homework files 1 1"));
     assert_eq!(files["schema_version"], "xxt.asset-manifest/v1");
     let assets = files["assets"].as_array().expect("assets");
     assert_eq!(assets.len(), 2);
+    let sha = asset_sha256();
     let local_path = assets[0]["path"].as_str().expect("本地化 path");
     let local = Path::new(local_path);
-    assert!(local.is_absolute(), "path 必须是绝对路径：{local_path}");
-    assert_eq!(
-        local.file_name().and_then(|name| name.to_str()),
-        Some(asset_sha256().as_str())
-    );
-    assert_eq!(
-        std::fs::read(local).expect("读取本地 blob 失败"),
-        ASSET_BYTES
-    );
+    assert!(local.is_absolute(), "path 必须绝对：{local_path}");
+    assert_eq!(local.file_name().and_then(|n| n.to_str()), Some(sha.as_str()));
+    assert_eq!(std::fs::read(local).expect("读取本地 blob 失败"), ASSET_BYTES);
     assert!(assets[1].get("path").is_none());
     assert_eq!(assets[1]["status"], "failed");
-    let files_text = files.to_string();
-    assert!(!files_text.contains(FAKE_KEY));
-    assert!(!files_text.contains("http://"));
-    assert!(!files_text.contains("https://"));
-
-    let result = assert_ok(&remote(&["homework", "result", "1", "1"]));
+    let text = files.to_string();
+    assert!(!text.contains(FAKE_KEY));
+    assert!(!text.contains("http://") && !text.contains("https://"));
+    let result = assert_ok(&remote.run_str("homework result 1 1"));
     assert_eq!(result["schema_version"], "xxt.homework-result/v1");
     assert_eq!(result["questions"][0]["qid"], "9001");
     assert!(!result.to_string().contains("secret-cookie-value"));
-
-    let log = server.log();
-    assert!(log
-        .iter()
-        .any(|request| request.method == "GET" && request.target == "/v1/manifest"));
-    assert!(log
-        .iter()
-        .any(|request| request.method == "GET" && request.target == "/v1/schema/homework.files"));
-    assert!(log
-        .iter()
-        .any(|request| request.method == "GET" && request.target == "/v1/runs/missing-run"));
-    assert!(log
-        .iter()
-        .any(|request| request.method == "GET" && request.target.starts_with("/v1/events")));
-    assert!(
-        log.iter()
-            .any(|request| request.method == "POST"
-                && request.target == "/v1/commands/homework.files")
-    );
-    for id in [
-        "homework.result",
-        "checkin.list",
-        "checkin.answer",
-        "checkin.location",
-    ] {
-        assert!(
-            log.iter().any(|request| request.method == "POST"
-                && request.target == format!("/v1/commands/{id}")),
-            "远程路径缺少 {id}：{log:?}"
-        );
+    assert!(server.has("GET", "/v1/manifest"));
+    assert!(server.has("GET", "/v1/schema/homework.files"));
+    assert!(server.has("GET", "/v1/runs/missing-run"));
+    assert!(server.has_prefix("GET", "/v1/events"));
+    assert!(server.has("POST", "/v1/commands/homework.files"));
+    for id in "homework.result checkin.list checkin.answer checkin.location".split(' ') {
+        let target = format!("/v1/commands/{id}");
+        assert!(server.has("POST", &target), "缺少 {target}");
     }
-    assert!(log.iter().any(|request| request.method == "GET"
-        && request.target == format!("/v1/blobs/{}", asset_sha256())));
-    assert!(log
-        .iter()
-        .any(|request| request.profile.as_deref() == Some("1")));
-
+    let blob = format!("/v1/blobs/{sha}");
+    assert!(server.has("GET", &blob));
+    assert!(server.profile_seen("1"));
     let _ = std::fs::remove_file(local);
 }
 
 #[test]
-fn remote_asset_manifest_rejects_unknown_fields_without_leaking() {
-    let home = TempHome::new("remote-asset-strict");
-    let key_file = home.write_file("key.txt", FAKE_KEY.as_bytes());
-    let key_str = key_file.to_string_lossy().to_string();
+fn remote_rejects_unknown_fields_non_loopback_and_missing_key() {
+    let home = TempHome::new("remote-strict");
     let server = FakeServer::start();
-    let output = home.run(&[
-        "--server",
-        server.base_url().as_str(),
-        "--key-file",
-        key_str.as_str(),
-        "--profile",
-        "1",
-        "homework",
-        "show",
-        "1",
-        "1",
-    ]);
-    let value = assert_error(&output, "ParseDrift", 4);
+    let out = Remote::from_server(&home, &server).run_str("homework show 1 1");
+    let value = assert_error(&out, "ParseDrift", 4);
     assert!(!value.to_string().contains("secret-cookie-value"));
     assert!(!value.to_string().contains("remote-object-secret"));
-}
-
-#[test]
-fn remote_rejects_non_loopback_http_and_missing_key() {
-    let home = TempHome::new("remote-config");
-    let key_file = home.write_file("key.txt", FAKE_KEY.as_bytes());
-    let key_str = key_file.to_string_lossy().to_string();
-    let insecure = home.run(&[
-        "--server",
-        "http://example.com",
-        "--key-file",
-        key_str.as_str(),
-        "manifest",
-    ]);
-    let value = assert_error(&insecure, "ConfigInvalid", 2);
-    assert!(value["error"]["message"]
-        .as_str()
-        .expect("message")
-        .contains("allow-insecure"));
+    let key = home.key_file();
+    let out = home.run_tpl("--server http://example.com --key-file @ manifest", &[key.as_str()]);
+    let value = err_msg!(out, "ConfigInvalid", 2, "allow-insecure");
     assert!(!value.to_string().contains(FAKE_KEY));
-
-    assert_error(
-        &home.run(&["--server", "http://127.0.0.1:9", "manifest"]),
-        "InvalidArgs",
-        2,
-    );
-
-    let missing_key = home.run(&[
-        "--server",
-        "http://127.0.0.1:9",
-        "--key-file",
-        "no-such-key.txt",
-        "manifest",
-    ]);
-    assert_error(&missing_key, "InputMissing", 2);
+    invalid(&home, "--server http://127.0.0.1:9 manifest");
+    assert_err!(home.run_str("--server http://127.0.0.1:9 --key-file no-such-key.txt manifest"), "InputMissing", 2);
 }
 
 #[test]
-fn agent_run_once_local_without_tasks_outputs_nothing() {
+fn agent_run_once_local_and_remote_without_tasks_outputs_nothing() {
     let home = TempHome::new("agent-local");
-    let profile_id = home.seed_profile("13800000000", "测试用户");
-    let config = home.write_file(
-        "config.toml",
-        b"[agent.command]\nargv = [\"placeholder\"]\n",
-    );
-    let config_str = config.to_string_lossy().to_string();
-    let output = home.run(&[
-        "--data-dir",
-        &home.path_str(),
-        "--config",
-        &config_str,
-        "--profile",
-        &profile_id.to_string(),
-        "agent",
-        "run",
-        "--driver",
-        "command",
-        "--driver-path",
-        EXE,
-        "--once",
-    ]);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stdout).trim().is_empty(),
-        "无任务时不应输出 NDJSON：{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-
-    let no_profile_home = TempHome::new("agent-local-noprofile");
-    let no_profile_config = no_profile_home.write_file(
-        "config.toml",
-        b"[agent.command]\nargv = [\"placeholder\"]\n",
-    );
-    let no_profile_config_str = no_profile_config.to_string_lossy().to_string();
-    let failure = no_profile_home.run(&[
-        "--data-dir",
-        &no_profile_home.path_str(),
-        "--config",
-        &no_profile_config_str,
-        "agent",
-        "run",
-        "--driver",
-        "command",
-        "--driver-path",
-        EXE,
-        "--once",
-    ]);
-    assert_eq!(failure.status.code(), Some(2));
+    let profile = home.seed_profile("13800000000", "测试用户").to_string();
+    let config = write_agent_config(&home);
+    let output = local_agent_run(&home, &config, Some(&profile));
+    assert_exit(&output, 0);
+    assert!(String::from_utf8_lossy(&output.stdout).trim().is_empty());
+    let no_profile = TempHome::new("agent-local-noprofile");
+    let config = write_agent_config(&no_profile);
+    let failure = local_agent_run(&no_profile, &config, None);
+    assert_exit(&failure, 2);
     assert!(failure.stdout.is_empty(), "agent run 错误不应写 stdout");
     assert!(String::from_utf8_lossy(&failure.stderr).contains("NotFound"));
-}
-
-#[test]
-fn agent_run_once_remote_without_tasks_outputs_nothing() {
     let home = TempHome::new("agent-remote");
-    let key_file = home.write_file("key.txt", FAKE_KEY.as_bytes());
-    let key_str = key_file.to_string_lossy().to_string();
-    let config = home.write_file(
-        "config.toml",
-        b"[agent.command]\nargv = [\"placeholder\"]\n",
-    );
-    let config_str = config.to_string_lossy().to_string();
+    let config = write_agent_config(&home);
     let server = FakeServer::start();
-    let output = home.run(&[
-        "--data-dir",
-        &home.path_str(),
-        "--config",
-        &config_str,
-        "--server",
-        server.base_url().as_str(),
-        "--key-file",
-        key_str.as_str(),
-        "--profile",
-        "1",
-        "agent",
-        "run",
-        "--driver",
-        "command",
-        "--driver-path",
-        EXE,
-        "--once",
-    ]);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stdout).trim().is_empty(),
-        "无任务时不应输出 NDJSON：{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    let log = server.log();
-    assert!(
-        log.iter()
-            .any(|request| request.method == "POST"
-                && request.target == "/v1/commands/account.status")
-    );
-    assert!(log
-        .iter()
-        .any(|request| request.method == "POST" && request.target == "/v1/commands/study.pending"));
-
-    let insecure = home.run(&[
-        "--server",
-        "http://example.com",
-        "--key-file",
-        key_str.as_str(),
-        "agent",
-        "run",
-        "--once",
-    ]);
-    assert_eq!(insecure.status.code(), Some(2));
-    assert!(insecure.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&insecure.stderr).contains("ConfigInvalid"));
-
-    let no_key = home.run(&["--server", "http://127.0.0.1:9", "agent", "run", "--once"]);
-    assert_eq!(no_key.status.code(), Some(2));
-    assert!(no_key.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&no_key.stderr).contains("InvalidArgs"));
-}
-
-fn wait_child_timeout(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(status) = child.try_wait().expect("等待子进程失败") {
-            return Some(status);
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn collect_child_output(child: &mut Child, status: std::process::ExitStatus) -> Output {
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    if let Some(mut reader) = child.stdout.take() {
-        let _ = reader.read_to_end(&mut stdout);
-    }
-    if let Some(mut reader) = child.stderr.take() {
-        let _ = reader.read_to_end(&mut stderr);
-    }
-    Output {
-        status,
-        stdout,
-        stderr,
-    }
+    let output = agent_remote(&home, &server, &config).agent_run(true);
+    assert_exit(&output, 0);
+    assert!(String::from_utf8_lossy(&output.stdout).trim().is_empty());
+    assert!(server.has("POST", "/v1/commands/account.status"));
+    assert!(server.has("POST", "/v1/commands/study.pending"));
+    let key = home.key_file();
+    let out = home.run_tpl("--server http://example.com --key-file @ agent run --once", &[key.as_str()]);
+    assert_exit(&out, 2);
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("ConfigInvalid"));
+    let out = home.run_str("--server http://127.0.0.1:9 agent run --once");
+    assert_exit(&out, 2);
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("InvalidArgs"));
 }
 
 #[test]
 fn login_password_reads_pipe_first_line_without_waiting_for_eof() {
     let home = TempHome::new("password-pipe");
-    let key_file = home.write_file("key.txt", FAKE_KEY.as_bytes());
-    let key_str = key_file.to_string_lossy().to_string();
     let server = FakeServer::start();
-    let base = server.base_url();
-    let mut child = home
-        .command(&[
-            "--server",
-            base.as_str(),
-            "--key-file",
-            key_str.as_str(),
-            "--profile",
-            "1",
-            "login",
-            "--phone",
-            "13800000000",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("启动 login 失败");
+    let remote = Remote::new(&home, &server.base_url(), &home.key_file(), "1");
+    let mut command = remote.command(&["login", "--phone", "13800000000"]);
+    command.stdin(Stdio::piped());
+    let mut child = spawn_piped(command);
     let mut stdin = child.stdin.take().expect("取得 stdin");
-    stdin
-        .write_all(b"pipe-secret-password\n")
-        .expect("写密码首行失败");
+    stdin.write_all(b"pipe-secret-password\n").expect("写密码首行失败");
     stdin.flush().expect("刷新 stdin 失败");
     // 写端保持打开：读取不能等到 EOF。
-    let status = wait_child_timeout(&mut child, Duration::from_secs(10));
-    let Some(status) = status else {
+    let Some(status) = wait_child_timeout(&mut child, Duration::from_secs(10)) else {
         let _ = child.kill();
         let _ = child.wait();
         drop(stdin);
@@ -1262,236 +718,66 @@ fn login_password_reads_pipe_first_line_without_waiting_for_eof() {
     let output = collect_child_output(&mut child, status);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !stdout.contains("pipe-secret-password"),
-        "stdout 泄露密码：{stdout}"
-    );
-    assert!(
-        !stderr.contains("pipe-secret-password"),
-        "stderr 泄露密码：{stderr}"
-    );
-    assert!(
-        !stderr.contains("密码: "),
-        "非 TTY 不应输出 TTY 密码提示：{stderr}"
-    );
-    assert!(
-        server
-            .log()
-            .iter()
-            .any(|request| request.method == "POST"
-                && request.target == "/v1/commands/account.login"),
-        "读首行后应继续执行 account.login"
-    );
-}
-
-fn write_agent_config(home: &TempHome) -> String {
-    let config = home.write_file(
-        "config.toml",
-        b"[agent.command]\nargv = [\"placeholder\"]\n",
-    );
-    config.to_string_lossy().to_string()
+    assert!(!stdout.contains("pipe-secret-password"), "stdout 泄露密码：{stdout}");
+    assert!(!stderr.contains("pipe-secret-password"), "stderr 泄露密码：{stderr}");
+    assert!(!stderr.contains("密码: "), "非 TTY 不应输出 TTY 密码提示：{stderr}");
+    assert!(server.has("POST", "/v1/commands/account.login"));
 }
 
 #[test]
 fn remote_agent_run_prechecks_manifest_exposure_before_account_status() {
     let home = TempHome::new("agent-precheck");
-    let key_file = home.write_file("key.txt", FAKE_KEY.as_bytes());
-    let key_str = key_file.to_string_lossy().to_string();
-    let config_str = write_agent_config(&home);
-
+    let config = write_agent_config(&home);
     let server = FakeServer::start();
-    let base = server.base_url();
-    let output = home.run(&[
-        "--data-dir",
-        &home.path_str(),
-        "--config",
-        &config_str,
-        "--server",
-        base.as_str(),
-        "--key-file",
-        key_str.as_str(),
-        "--profile",
-        "1",
-        "agent",
-        "run",
-        "--driver",
-        "command",
-        "--driver-path",
-        EXE,
-        "--once",
-    ]);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let log = server.log();
-    let manifest_index = log
-        .iter()
-        .position(|request| request.method == "GET" && request.target == "/v1/manifest")
-        .expect("agent run 应先 GET /v1/manifest");
-    let status_index = log
-        .iter()
-        .position(|request| {
-            request.method == "POST" && request.target == "/v1/commands/account.status"
-        })
-        .expect("agent run 应调用 account.status");
-    assert!(
-        manifest_index < status_index,
-        "manifest 预检必须在 account.status 之前：{log:?}"
-    );
-
+    let output = agent_remote(&home, &server, &config).agent_run(true);
+    assert_exit(&output, 0);
+    let manifest = server.position("GET", "/v1/manifest").expect("应先 GET /v1/manifest");
+    let status = server.position("POST", "/v1/commands/account.status").expect("应调用 account.status");
+    assert!(manifest < status, "manifest 预检必须先于 account.status");
     let hidden = FakeServer::start_with(FakeMode::ManifestWithoutAccountStatus);
-    let hidden_base = hidden.base_url();
-    let denied = home.run(&[
-        "--data-dir",
-        &home.path_str(),
-        "--config",
-        &config_str,
-        "--server",
-        hidden_base.as_str(),
-        "--key-file",
-        key_str.as_str(),
-        "--profile",
-        "1",
-        "agent",
-        "run",
-        "--driver",
-        "command",
-        "--driver-path",
-        EXE,
-        "--once",
-    ]);
-    assert_eq!(
-        denied.status.code(),
-        Some(3),
-        "stderr={}",
-        String::from_utf8_lossy(&denied.stderr)
-    );
+    let denied = agent_remote(&home, &hidden, &config).agent_run(true);
+    assert_exit(&denied, 3);
     assert!(denied.stdout.is_empty(), "agent run 诊断只写 stderr");
-    assert!(
-        String::from_utf8_lossy(&denied.stderr).contains("未暴露命令：account.status"),
-        "stderr={}",
-        String::from_utf8_lossy(&denied.stderr)
-    );
-    let hidden_log = hidden.log();
-    assert!(hidden_log
-        .iter()
-        .any(|request| request.method == "GET" && request.target == "/v1/manifest"));
-    assert!(
-        !hidden_log
-            .iter()
-            .any(|request| request.method == "POST"
-                && request.target == "/v1/commands/account.status"),
-        "预检失败后不应调用 account.status：{hidden_log:?}"
-    );
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(stderr.contains("未暴露命令：account.status"), "stderr={stderr}");
+    assert!(hidden.has("GET", "/v1/manifest"));
+    assert!(!hidden.has("POST", "/v1/commands/account.status"));
 }
 
 #[test]
 fn agent_run_long_living_exits_nonzero_when_stdout_write_fails() {
     let home = TempHome::new("agent-stdout-fail");
-    let key_file = home.write_file("key.txt", FAKE_KEY.as_bytes());
-    let key_str = key_file.to_string_lossy().to_string();
-    let config_str = write_agent_config(&home);
+    let config = write_agent_config(&home);
     let server = FakeServer::start_with(FakeMode::AgentTask);
-    let base = server.base_url();
-    let mut child = home
-        .command(&[
-            "--data-dir",
-            &home.path_str(),
-            "--config",
-            &config_str,
-            "--server",
-            base.as_str(),
-            "--key-file",
-            key_str.as_str(),
-            "--profile",
-            "1",
-            "agent",
-            "run",
-            "--driver",
-            "command",
-            "--driver-path",
-            EXE,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("启动常驻 agent run 失败");
+    let mut child = spawn_piped(agent_remote(&home, &server, &config).agent_command(false));
     drop(child.stdout.take());
-    let status = match wait_child_timeout(&mut child, Duration::from_secs(15)) {
-        Some(status) => status,
-        None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("stdout 写失败后常驻 agent run 未退出");
-        }
+    let Some(status) = wait_child_timeout(&mut child, Duration::from_secs(15)) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("stdout 写失败后常驻 agent run 未退出");
     };
     let output = collect_child_output(&mut child, status);
-    assert!(
-        !output.status.success(),
-        "stdout 写失败必须返回非零退出码，实际 {:?}",
-        output.status.code()
-    );
+    assert!(!output.status.success(), "stdout 写失败必须非零退出");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("写 stdout 失败"),
-        "应记录 stdout 写失败；stderr={stderr}"
-    );
+    assert!(stderr.contains("写 stdout 失败"), "stderr={stderr}");
 }
 
 #[cfg(unix)]
 #[test]
 fn agent_run_long_living_exits_130_on_interrupt() {
     let home = TempHome::new("agent-interrupt");
-    let key_file = home.write_file("key.txt", FAKE_KEY.as_bytes());
-    let key_str = key_file.to_string_lossy().to_string();
-    let config_str = write_agent_config(&home);
+    let config = write_agent_config(&home);
     let server = FakeServer::start();
-    let base = server.base_url();
-    let mut child = home
-        .command(&[
-            "--data-dir",
-            &home.path_str(),
-            "--config",
-            &config_str,
-            "--server",
-            base.as_str(),
-            "--key-file",
-            key_str.as_str(),
-            "--profile",
-            "1",
-            "agent",
-            "run",
-            "--driver",
-            "command",
-            "--driver-path",
-            EXE,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("启动常驻 agent run 失败");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if server.log().iter().any(|request| {
-            request.method == "POST" && request.target == "/v1/commands/study.pending"
-        }) {
-            break;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("等待 study.pending 超时");
-        }
-        thread::sleep(Duration::from_millis(20));
+    let mut child = spawn_piped(agent_remote(&home, &server, &config).agent_command(false));
+    let pending = || server.has("POST", "/v1/commands/study.pending");
+    if !wait_until(Duration::from_secs(10), pending) {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("等待 study.pending 超时");
     }
-    let status = Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
-        .status()
-        .expect("发送 SIGINT 失败");
-    assert!(status.success());
+    let pid = child.id().to_string();
+    let killed = Command::new("kill").args(["-INT", &pid]).status().expect("发送 SIGINT 失败");
+    assert!(killed.success());
     let exited = wait_child_timeout(&mut child, Duration::from_secs(10));
     assert!(exited.is_some(), "SIGINT 后常驻 agent run 未退出");
     let output = collect_child_output(&mut child, exited.expect("已退出"));
@@ -1501,146 +787,158 @@ fn agent_run_long_living_exits_130_on_interrupt() {
 #[test]
 fn remote_asset_download_replaces_existing_cache_and_failure_keeps_old() {
     let home = TempHome::new("remote-asset-overwrite");
-    let key_file = home.write_file("key.txt", FAKE_KEY.as_bytes());
-    let key_str = key_file.to_string_lossy().to_string();
-    let target = std::env::temp_dir()
-        .join("xxt")
-        .join("assets")
-        .join("remote")
-        .join(overwrite_asset_sha256());
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).expect("创建共享资产目录失败");
-    }
+    let target = std::env::temp_dir().join("xxt/assets/remote").join(overwrite_asset_sha256());
+    std::fs::create_dir_all(target.parent().expect("资产目录")).expect("创建共享资产目录失败");
     std::fs::write(&target, b"stale-cache").expect("预置旧缓存失败");
-
     let server = FakeServer::start_with(FakeMode::OverwriteAsset);
-    let base = server.base_url();
-    let first = home.run(&[
-        "--server",
-        base.as_str(),
-        "--key-file",
-        key_str.as_str(),
-        "--profile",
-        "1",
-        "homework",
-        "files",
-        "1",
-        "1",
-    ]);
-    assert_ok(&first);
-    assert_eq!(
-        std::fs::read(&target).expect("读取新缓存失败"),
-        OVERWRITE_ASSET_BYTES
-    );
-
+    assert_ok(&Remote::from_server(&home, &server).run_str("homework files 1 1"));
+    assert_eq!(std::fs::read(&target).expect("读取新缓存失败"), OVERWRITE_ASSET_BYTES);
     std::fs::write(&target, b"valid-old-cache").expect("重置旧缓存失败");
     let corrupt = FakeServer::start_with(FakeMode::CorruptBlob);
-    let corrupt_base = corrupt.base_url();
-    let failed = home.run(&[
-        "--server",
-        corrupt_base.as_str(),
-        "--key-file",
-        key_str.as_str(),
-        "--profile",
-        "1",
-        "homework",
-        "files",
-        "1",
-        "1",
-    ]);
+    let failed = Remote::from_server(&home, &corrupt).run_str("homework files 1 1");
     assert_error(&failed, "BlobDigestMismatch", 2);
-    assert_eq!(
-        std::fs::read(&target).expect("读取保留的旧缓存失败"),
-        b"valid-old-cache",
-        "下载摘要校验失败不得破坏旧缓存"
-    );
+    assert_eq!(std::fs::read(&target).expect("读取旧缓存失败"), b"valid-old-cache");
     let _ = std::fs::remove_file(&target);
 }
 
 #[test]
 fn remote_agent_rejects_userinfo_and_rate_limit_keeps_retry_after() {
     let home = TempHome::new("remote-client-nits");
-    let key_file = home.write_file("key.txt", FAKE_KEY.as_bytes());
-    let key_str = key_file.to_string_lossy().to_string();
-    let rejected = home.run(&[
-        "--server",
-        "http://user:super-secret@127.0.0.1:9",
-        "--key-file",
-        key_str.as_str(),
-        "manifest",
-    ]);
-    let value = assert_error(&rejected, "InvalidArgs", 2);
-    assert!(value["error"]["message"]
-        .as_str()
-        .expect("message")
-        .contains("userinfo"));
-    assert!(!value.to_string().contains("super-secret"));
-    assert!(!String::from_utf8_lossy(&rejected.stderr).contains("super-secret"));
-
+    let key = home.key_file();
+    let out = home.run_tpl("--server http://user:super-secret@127.0.0.1:9 --key-file @ manifest", &[key.as_str()]);
+    err_msg!(out, "InvalidArgs", 2, "userinfo");
+    assert!(!output_text(&out).contains("super-secret"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("super-secret"));
     let server = FakeServer::start_with(FakeMode::RateLimitEnvelope);
-    let base = server.base_url();
-    let limited = home.run(&[
-        "--server",
-        base.as_str(),
-        "--key-file",
-        key_str.as_str(),
-        "--profile",
-        "1",
-        "account",
-        "status",
-    ]);
-    let limited_value = assert_error(&limited, "RateLimited", 10);
-    assert_eq!(limited_value["error"]["next"]["kind"], "retry");
-    assert_eq!(limited_value["error"]["next"]["after_s"], 7);
+    let remote = Remote::new(&home, &server.base_url(), &key, "1");
+    let out = remote.run_str("account status");
+    let value = assert_error(&out, "RateLimited", 10);
+    assert_eq!(value["error"]["next"]["kind"], "retry");
+    assert_eq!(value["error"]["next"]["after_s"], 7);
 }
 
 #[test]
 fn remote_asset_declared_bytes_mismatch_cleans_downloaded_blob() {
     let home = TempHome::new("remote-asset-bytes");
-    let key_file = home.write_file("key.txt", FAKE_KEY.as_bytes());
-    let key_str = key_file.to_string_lossy().to_string();
     let server = FakeServer::start_with(FakeMode::AssetBytesMismatch);
-    let base = server.base_url();
-    let output = home.run(&[
-        "--server",
-        base.as_str(),
-        "--key-file",
-        key_str.as_str(),
-        "--profile",
-        "1",
-        "homework",
-        "files",
-        "1",
-        "1",
-    ]);
-    let value = assert_error(&output, "ParseDrift", 4);
-    assert!(value["error"]["message"]
-        .as_str()
-        .expect("message")
-        .contains("字节数不一致"));
-    let expected_path = std::env::temp_dir()
-        .join("xxt")
-        .join("assets")
-        .join("remote")
-        .join(mismatch_asset_sha256());
-    assert!(
-        !expected_path.exists(),
-        "字节数不一致时必须清理已下载文件：{}",
-        expected_path.display()
-    );
+    let out = Remote::from_server(&home, &server).run_str("homework files 1 1");
+    err_msg!(out, "ParseDrift", 4, "字节数不一致");
+    let expected = std::env::temp_dir().join("xxt/assets/remote").join(mismatch_asset_sha256());
+    assert!(!expected.exists(), "必须清理已下载文件：{}", expected.display());
 }
 
+#[test]
+fn remote_cli_uploads_artifacts_as_blobs_and_rewrites_paths() {
+    let home = TempHome::new("remote-artifact-blob");
+    let server = FakeServer::start();
+    let remote = Remote::from_server(&home, &server);
+    let fixture = artifact_fixture(&home, b"\x89PNG\r\n\x1a\nremote-cli-artifact", true);
+    let blob = format!("blob:{}", fixture.sha);
+    let preview = assert_ok(&remote.submit(&fixture.answers_arg, Some("--dry-run")));
+    assert_eq!(preview["will_write"], true);
+    assert!(!server.has_prefix("PUT", "/v1/blobs/"), "dry-run 不应上传附件字节");
+    let post = server.command_request("homework.submit", 0);
+    let sent: Value = serde_json::from_slice(&post.body).unwrap();
+    assert_eq!(sent["dry_run"], true);
+    let artifact = &sent["answers"]["answers"][0]["text"]["artifacts"][0];
+    assert_eq!(artifact["path"], blob);
+    assert_eq!(artifact["filename"], "a.png");
+    assert!(!String::from_utf8_lossy(&post.body).contains(&fixture.artifact_path));
+    assert_ok(&remote.submit(&fixture.answers_arg, Some("--yes")));
+    let target = format!("/v1/blobs/{}", fixture.sha);
+    let put = server.body("PUT", &target).expect("--yes 应上传附件 blob");
+    assert_eq!(put, b"\x89PNG\r\n\x1a\nremote-cli-artifact".to_vec());
+    assert_eq!(server.count("PUT", &target), 1);
+    let post = server.command_request("homework.submit", 1);
+    let sent: Value = serde_json::from_slice(&post.body).unwrap();
+    assert_eq!(sent["yes"], true);
+    let artifact = &sent["answers"]["answers"][0]["text"]["artifacts"][0];
+    assert_eq!(artifact["path"], blob);
+    assert!(!String::from_utf8_lossy(&post.body).contains(&fixture.artifact_path));
+    assert_ok(&remote.study_answer("run-remote-1", &fixture.answers_arg));
+    assert_eq!(server.count("PUT", &target), 2);
+    let post = server.command_request("study.answer", 0);
+    let sent: Value = serde_json::from_slice(&post.body).unwrap();
+    let artifact = &sent["answers"]["answers"][0]["text"]["artifacts"][0];
+    assert_eq!(artifact["path"], blob);
+    assert!(!String::from_utf8_lossy(&post.body).contains(&fixture.artifact_path));
+}
+
+#[test]
+fn remote_cli_upload_failures_abort_without_retry() {
+    let home = TempHome::new("remote-artifact-fail");
+    let server = FakeServer::start_with(FakeMode::BlobPutFail);
+    let remote = Remote::from_server(&home, &server);
+    let fixture = artifact_fixture(&home, b"\x89PNG\r\n\x1a\nfail-artifact", true);
+    let out = remote.submit(&fixture.answers_arg, Some("--yes"));
+    assert_error(&out, "Internal", 1);
+    assert!(!output_text(&out).contains(&fixture.artifact_path));
+    assert!(server.has_prefix("PUT", "/v1/blobs/"));
+    assert!(!server.has("POST", "/v1/commands/homework.submit"));
+    let home = TempHome::new("remote-artifact-command-reject");
+    let server = FakeServer::start_with(FakeMode::CommandRejectAfterPut);
+    let remote = Remote::from_server(&home, &server);
+    let fixture = artifact_fixture(&home, b"\x89PNG\r\n\x1a\nreject", true);
+    let out = remote.submit(&fixture.answers_arg, Some("--yes"));
+    let value = assert_error(&out, "ValidationFailed", 2);
+    assert!(!value.to_string().contains(&fixture.artifact_path));
+    assert_eq!(server.count_prefix("PUT", "/v1/blobs/"), 1);
+    assert_eq!(server.count("POST", "/v1/commands/homework.submit"), 1);
+}
+
+#[test]
+fn remote_cli_preview_modes_never_upload_and_fill_filename() {
+    let home = TempHome::new("remote-artifact-preview");
+    let server = FakeServer::start();
+    let remote = Remote::from_server(&home, &server);
+    let fixture = artifact_fixture(&home, b"\x89PNG\r\n\x1a\npreview", false);
+    let blob = format!("blob:{}", fixture.sha);
+    let preview = assert_ok(&remote.submit(&fixture.answers_arg, Some("--dry-run")));
+    assert_eq!(preview["will_write"], true);
+    assert!(!server.has_prefix("PUT", "/v1/blobs/"));
+    let post = server.command_request("homework.submit", 0);
+    let sent: Value = serde_json::from_slice(&post.body).unwrap();
+    assert_eq!(sent["dry_run"], true);
+    let artifact = &sent["answers"]["answers"][0]["text"]["artifacts"][0];
+    assert_eq!(artifact["filename"], "artifact.png");
+    assert_eq!(artifact["path"], blob);
+    assert!(!String::from_utf8_lossy(&post.body).contains(&fixture.artifact_path));
+    let server = FakeServer::start();
+    let remote = Remote::from_server(&home, &server);
+    assert_ok(&remote.submit(&fixture.answers_arg, None));
+    assert!(!server.has_prefix("PUT", "/v1/blobs/"), "默认预览不得上传附件字节");
+    let post = server.command_request("homework.submit", 0);
+    let sent: Value = serde_json::from_slice(&post.body).unwrap();
+    assert_eq!(sent["dry_run"], false);
+    assert_eq!(sent["yes"], false);
+    let artifact = &sent["answers"]["answers"][0]["text"]["artifacts"][0];
+    assert_eq!(artifact["path"], blob);
+    assert!(!String::from_utf8_lossy(&post.body).contains(&fixture.artifact_path));
+}
+
+#[test]
+fn remote_cli_redacts_temp_root_path_on_asset_localization_failure() {
+    let home = TempHome::new("remote-asset-temp-error");
+    let server = FakeServer::start();
+    let remote = Remote::from_server(&home, &server);
+    let broken = home.path.join("broken-tmp");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(broken.join("xxt"), b"not a directory").unwrap();
+    let tmp = broken.to_string_lossy().to_string();
+    let mut command = remote.command(&["homework", "files", "1", "1"]);
+    command.env("TMP", &tmp).env("TEMP", &tmp).env("TMPDIR", &tmp);
+    let out = command.output().expect("执行 xxt 失败");
+    let value = assert_error(&out, "Internal", 1);
+    let message = error_message(&value);
+    assert!(message.contains("准备本机临时目录失败"), "{message}");
+    assert!(!message.contains(&tmp), "错误消息不得含 TEMP 路径：{message}");
+    assert!(!output_text(&out).contains(&tmp));
+}
 // ---------------------------------------------------------------------------
 // 进程内 fake HTTP server：只服务测试需要的路由，所有响应都要求 Bearer key。
 // ---------------------------------------------------------------------------
-
-#[derive(Debug)]
-struct LoggedRequest {
-    method: String,
-    target: String,
-    profile: Option<String>,
-}
-
+#[derive(Clone)]
+struct LoggedRequest { method: String, target: String, profile: Option<String>, body: Vec<u8> }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FakeMode {
     Default,
@@ -1650,219 +948,135 @@ enum FakeMode {
     OverwriteAsset,
     CorruptBlob,
     RateLimitEnvelope,
+    BlobPutFail,
+    CommandRejectAfterPut,
 }
-
-struct FakeServer {
-    addr: SocketAddr,
-    stop: Arc<AtomicBool>,
-    log: Arc<Mutex<Vec<LoggedRequest>>>,
-    join: Option<JoinHandle<()>>,
-}
-
+struct FakeServer { addr: SocketAddr, stop: Arc<AtomicBool>, log: Arc<Mutex<Vec<LoggedRequest>>>, join: Option<JoinHandle<()>> }
 impl FakeServer {
-    fn start() -> Self {
-        Self::start_with(FakeMode::Default)
-    }
-
+    fn start() -> Self { Self::start_with(FakeMode::Default) }
     fn start_with(mode: FakeMode) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("绑定 fake server 失败");
         listener.set_nonblocking(true).expect("设置非阻塞失败");
         let addr = listener.local_addr().expect("读取 fake server 地址失败");
         let stop = Arc::new(AtomicBool::new(false));
         let log = Arc::new(Mutex::new(Vec::new()));
-        let stop_thread = Arc::clone(&stop);
-        let log_thread = Arc::clone(&log);
+        let registry = Registry::builtin_with(packs::commands()).expect("构造测试注册表失败");
+        let manifest = serde_json::to_value(registry.manifest()).expect("序列化 manifest 失败");
+        let stop_t = Arc::clone(&stop);
+        let log_t = Arc::clone(&log);
         let join = thread::spawn(move || {
-            let registry = Registry::builtin_with(packs::commands()).expect("构造测试注册表失败");
-            let manifest = serde_json::to_value(registry.manifest()).expect("序列化 manifest 失败");
-            while !stop_thread.load(Ordering::SeqCst) {
+            while !stop_t.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                        let Some(request) = read_request(&mut stream) else {
-                            continue;
-                        };
-                        log_thread.lock().expect("log 锁").push(LoggedRequest {
-                            method: request.method.clone(),
-                            target: request.target.clone(),
-                            profile: request.headers.get("x-xxt-profile").cloned(),
+                        let Some(request) = read_request(&mut stream) else { continue; };
+                        log_t.lock().expect("log 锁").push(LoggedRequest {
+                            method: request.method.clone(), target: request.target.clone(),
+                            profile: request.headers.get("x-xxt-profile").cloned(), body: request.body.clone(),
                         });
-                        let (status, content_type, body, headers) =
-                            route(&registry, &manifest, &request, mode);
-                        write_response(&mut stream, status, content_type, &body, &headers);
+                        let (status, ty, body, headers) = route(&registry, &manifest, &request, mode);
+                        write_response(&mut stream, status, ty, &body, &headers);
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
                     Err(_) => break,
                 }
             }
         });
-        Self {
-            addr,
-            stop,
-            log,
-            join: Some(join),
-        }
+        Self { addr, stop, log, join: Some(join) }
     }
-
-    fn base_url(&self) -> String {
-        format!("http://{}", self.addr)
+    fn base_url(&self) -> String { format!("http://{}", self.addr) }
+    fn log(&self) -> Vec<LoggedRequest> { self.with_log(|l| l.to_vec()) }
+    fn with_log<T>(&self, f: impl FnOnce(&[LoggedRequest]) -> T) -> T { f(&self.log.lock().expect("log 锁")) }
+    fn has(&self, m: &str, t: &str) -> bool { self.count(m, t) > 0 }
+    fn has_prefix(&self, m: &str, p: &str) -> bool { self.count_prefix(m, p) > 0 }
+    fn count(&self, m: &str, t: &str) -> usize { self.with_log(|l| l.iter().filter(|r| hit(r, m, t)).count()) }
+    fn count_prefix(&self, m: &str, p: &str) -> usize { self.with_log(|l| l.iter().filter(|r| hit_prefix(r, m, p)).count()) }
+    fn position(&self, m: &str, t: &str) -> Option<usize> { self.with_log(|l| l.iter().position(|r| hit(r, m, t))) }
+    fn profile_seen(&self, profile: &str) -> bool { self.with_log(|l| l.iter().any(|r| r.profile.as_deref() == Some(profile))) }
+    fn command_request(&self, id: &str, n: usize) -> LoggedRequest {
+        let target = format!("/v1/commands/{id}");
+        self.with_log(|l| l.iter().filter(|r| hit(r, "POST", &target)).nth(n).cloned())
+            .unwrap_or_else(|| panic!("缺少第 {} 次 POST {target}", n + 1))
     }
-
-    fn log(&self) -> Vec<LoggedRequest> {
-        self.log
-            .lock()
-            .expect("log 锁")
-            .iter()
-            .map(|request| LoggedRequest {
-                method: request.method.clone(),
-                target: request.target.clone(),
-                profile: request.profile.clone(),
-            })
-            .collect()
+    fn body(&self, m: &str, t: &str) -> Option<Vec<u8>> {
+        self.with_log(|l| l.iter().find(|r| hit(r, m, t)).map(|r| r.body.clone()))
     }
 }
-
+fn hit(r: &LoggedRequest, m: &str, t: &str) -> bool { r.method == m && r.target == t }
+fn hit_prefix(r: &LoggedRequest, m: &str, p: &str) -> bool { r.method == m && r.target.starts_with(p) }
 impl Drop for FakeServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+        if let Some(join) = self.join.take() { let _ = join.join(); }
     }
 }
-
-struct Request {
-    method: String,
-    target: String,
-    headers: HashMap<String, String>,
-    #[allow(dead_code)]
-    body: Vec<u8>,
-}
-
+struct Request { method: String, target: String, headers: HashMap<String, String>, body: Vec<u8> }
 fn read_request(stream: &mut TcpStream) -> Option<Request> {
-    let mut buffer = Vec::new();
+    let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
-    let header_end;
-    loop {
+    let header_end = loop {
         let read = stream.read(&mut chunk).ok()?;
-        if read == 0 {
-            return None;
-        }
-        buffer.extend_from_slice(&chunk[..read]);
-        if let Some(position) = find_subslice(&buffer, b"\r\n\r\n") {
-            header_end = position + 4;
-            break;
-        }
-        if buffer.len() > 64 * 1024 {
-            return None;
-        }
-    }
-    let header_text = String::from_utf8_lossy(&buffer[..header_end - 4]).to_string();
+        if read == 0 { return None; }
+        buf.extend_from_slice(&chunk[..read]);
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") { break pos + 4; }
+        if buf.len() > 64 * 1024 { return None; }
+    };
+    let header_text = String::from_utf8_lossy(&buf[..header_end - 4]).to_string();
     let mut lines = header_text.split("\r\n");
-    let first = lines.next()?;
-    let mut parts = first.split_whitespace();
-    let method = parts.next()?.to_string();
-    let target = parts.next()?.to_string();
+    let mut first = lines.next()?.split_whitespace();
+    let method = first.next()?.to_string();
+    let target = first.next()?.to_string();
     let mut headers = HashMap::new();
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
         }
     }
-    let content_length = headers
-        .get("content-length")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
-    while buffer.len() < header_end + content_length {
+    let len = headers.get("content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    while buf.len() < header_end + len {
         let read = stream.read(&mut chunk).ok()?;
-        if read == 0 {
-            break;
-        }
-        buffer.extend_from_slice(&chunk[..read]);
+        if read == 0 { break; }
+        buf.extend_from_slice(&chunk[..read]);
     }
-    let end = (header_end + content_length).min(buffer.len());
-    Some(Request {
-        method,
-        target,
-        headers,
-        body: buffer[header_end..end].to_vec(),
-    })
+    let end = (header_end + len).min(buf.len());
+    Some(Request { method, target, headers, body: buf[header_end..end].to_vec() })
 }
-
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
-
-fn write_response(
-    stream: &mut TcpStream,
-    status: u16,
-    content_type: &str,
-    body: &[u8],
-    headers: &[(&str, String)],
-) {
-    let reason = match status {
-        200 => "OK",
-        401 => "Unauthorized",
-        404 => "Not Found",
-        429 => "Too Many Requests",
-        _ => "Error",
-    };
-    let mut extra = String::new();
-    for (name, value) in headers {
-        extra.push_str(name);
-        extra.push_str(": ");
-        extra.push_str(value);
-        extra.push_str("\r\n");
-    }
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
-        body.len()
-    );
+type Response = (u16, &'static str, Vec<u8>, Vec<(&'static str, String)>);
+fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8], headers: &[(&str, String)]) {
+    let reason = match status { 200 => "OK", 401 => "Unauthorized", 404 => "Not Found", 429 => "Too Many Requests", _ => "Error" };
+    let extra: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+    let head = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n", body.len());
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
 }
-
-fn route(
-    registry: &Registry,
-    manifest: &Value,
-    request: &Request,
-    mode: FakeMode,
-) -> (u16, &'static str, Vec<u8>, Vec<(&'static str, String)>) {
-    if request.headers.get("authorization").map(String::as_str)
-        != Some(&format!("Bearer {FAKE_KEY}"))
-    {
+fn json_response(status: u16, value: &Value) -> Response {
+    (status, "application/json", serde_json::to_vec(value).expect("序列化 fake 响应失败"), Vec::new())
+}
+fn error_response(status: u16, code: &str, message: &str) -> Response {
+    json_response(status, &json!({"schema_version": "xxt.error/v1", "ok": false, "error": {"code": code, "message": message, "retryable": false}}))
+}
+fn bytes_response(body: Vec<u8>) -> Response { (200, "application/octet-stream", body, Vec::new()) }
+fn route(registry: &Registry, manifest: &Value, request: &Request, mode: FakeMode) -> Response {
+    if request.headers.get("authorization").map(String::as_str) != Some(&format!("Bearer {FAKE_KEY}")) {
         return error_response(401, "Auth", "无效的 API key");
     }
-    let (path, _query) = request
-        .target
-        .split_once('?')
-        .unwrap_or((request.target.as_str(), ""));
+    let (path, _query) = request.target.split_once('?').unwrap_or((request.target.as_str(), ""));
     match (request.method.as_str(), path) {
         ("GET", "/v1/manifest") => {
+            let mut filtered = manifest.clone();
             if mode == FakeMode::ManifestWithoutAccountStatus {
-                let mut filtered = manifest.clone();
-                if let Some(commands) = filtered.get_mut("commands").and_then(Value::as_array_mut) {
-                    commands.retain(|command| command["id"] != "account.status");
+                if let Some(commands) = filtered["commands"].as_array_mut() {
+                    commands.retain(|c| c["id"] != "account.status");
                 }
-                json_response(200, &filtered)
-            } else {
-                json_response(200, manifest)
             }
+            json_response(200, &filtered)
         }
-        ("GET", "/v1/events") => json_response(
-            200,
-            &json!({
-                "schema_version": "xxt.events/v1",
-                "events": [],
-                "next_cursor": 0
-            }),
-        ),
+        ("GET", "/v1/events") => ok_json!({"schema_version": "xxt.events/v1", "events": [], "next_cursor": 0}),
         ("GET", path) if path.starts_with("/v1/schema/") => {
             let id = &path["/v1/schema/".len()..];
             match registry.schema(id) {
@@ -1870,340 +1084,125 @@ fn route(
                 None => error_response(404, "UnknownCommand", "未知命令"),
             }
         }
-        ("GET", path) if path.starts_with("/v1/runs/") => {
-            error_response(404, "NotFound", "run 不存在")
+        ("GET", path) if path.starts_with("/v1/runs/") => error_response(404, "NotFound", "run 不存在"),
+        ("PUT", path) if path.starts_with("/v1/blobs/") => {
+            let sha = &path["/v1/blobs/".len()..];
+            if mode == FakeMode::BlobPutFail {
+                error_response(500, "Internal", "blob 上传失败")
+            } else if sha256_hex(&request.body) != sha {
+                error_response(400, "BlobDigestMismatch", "blob 摘要不一致")
+            } else {
+                ok_json!({"schema_version": "xxt.blob/v1", "sha256": sha, "bytes": request.body.len(),
+                    "mime": "application/octet-stream", "reused": false})
+            }
         }
         ("GET", path) if path.starts_with("/v1/blobs/") => {
             let sha = &path["/v1/blobs/".len()..];
-            if sha == asset_sha256() {
-                json_response_bytes(200, "application/octet-stream", ASSET_BYTES.to_vec())
-            } else if mode == FakeMode::AssetBytesMismatch && sha == mismatch_asset_sha256() {
-                json_response_bytes(
-                    200,
-                    "application/octet-stream",
-                    MISMATCH_ASSET_BYTES.to_vec(),
-                )
-            } else if mode == FakeMode::OverwriteAsset && sha == overwrite_asset_sha256() {
-                json_response_bytes(
-                    200,
-                    "application/octet-stream",
-                    OVERWRITE_ASSET_BYTES.to_vec(),
-                )
-            } else if mode == FakeMode::CorruptBlob && sha == overwrite_asset_sha256() {
-                json_response_bytes(
-                    200,
-                    "application/octet-stream",
-                    CORRUPT_ASSET_BYTES.to_vec(),
-                )
-            } else {
-                error_response(404, "NotFound", "blob 不存在")
-            }
+            let blob = match mode {
+                FakeMode::AssetBytesMismatch if sha == mismatch_asset_sha256() => Some(MISMATCH_ASSET_BYTES),
+                FakeMode::OverwriteAsset if sha == overwrite_asset_sha256() => Some(OVERWRITE_ASSET_BYTES),
+                FakeMode::CorruptBlob if sha == overwrite_asset_sha256() => Some(CORRUPT_ASSET_BYTES),
+                _ if sha == asset_sha256() => Some(ASSET_BYTES),
+                _ => None,
+            };
+            blob.map(|bytes| bytes_response(bytes.to_vec())).unwrap_or_else(|| error_response(404, "NotFound", "blob 不存在"))
         }
         ("POST", path) if path.starts_with("/v1/commands/") => {
             let id = &path["/v1/commands/".len()..];
-            match id {
-                "account.status" if mode == FakeMode::RateLimitEnvelope => (
-                    429,
-                    "application/json",
-                    serde_json::to_vec(&json!({
-                        "schema_version": "xxt.error/v1",
-                        "ok": false,
-                        "error": {
-                            "code": "RateLimited",
-                            "message": "稍后重试",
-                            "retryable": true
-                        }
-                    }))
-                    .expect("序列化限流响应失败"),
-                    vec![("Retry-After", "7".to_string())],
-                ),
-                "account.status" => json_response(
-                    200,
-                    &json!({
-                        "schema_version": "xxt.account-status/v1",
-                        "selected_profile": 1,
-                        "profiles": [{
-                            "profile_id": 1,
-                            "phone_masked": "138****0000",
-                            "name": "测试用户",
-                            "uid": "u1",
-                            "fid": "f1",
-                            "session_present": false,
-                            "gates": [],
-                            "active_runs": []
-                        }]
-                    }),
-                ),
-                "study.pending" if mode == FakeMode::AgentTask => {
-                    json_response(200, &agent_pending_json())
-                }
-                "study.pending" => json_response(
-                    200,
-                    &json!({
-                        "schema_version": "xxt.study-pending/v1",
-                        "runs": [],
-                        "events_cursor": 0
-                    }),
-                ),
-                "study.claim" if mode == FakeMode::AgentTask => {
-                    let args: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
-                    json_response(200, &agent_claim_json(args.get("release").is_some()))
-                }
-                "study.files" if mode == FakeMode::AgentTask => json_response(
-                    200,
-                    &json!({
-                        "schema_version": "xxt.asset-manifest/v1",
-                        "assets": [],
-                        "stats": {"requested": 0, "materialized": 0, "failed": 0, "bytes": 0}
-                    }),
-                ),
-                "run.status" => json_response(
-                    200,
-                    &json!({"schema_version": "xxt.run-list/v1", "runs": []}),
-                ),
-                "checkin.list" => json_response(
-                    200,
-                    &json!({
-                        "schema_version": "xxt.checkin-list/v1",
-                        "course_id": "23456789",
-                        "class_id": "1122334",
-                        "items": [{
-                            "active_id": "900100001",
-                            "kind": "click",
-                            "name": "合成点击签到",
-                            "start_time": 1700000000000i64,
-                            "end_time": 1700003600000i64
-                        }]
-                    }),
-                ),
-                "checkin.answer" => json_response(
-                    200,
-                    &json!({
-                        "schema_version": "xxt.checkin-answer/v1",
-                        "active_id": "900100001",
-                        "kind": "click",
-                        "status": "signed"
-                    }),
-                ),
-                "checkin.location" => json_response(
-                    200,
-                    &json!({
-                        "schema_version": "xxt.checkin-location/v1",
-                        "latitude": 31.25,
-                        "longitude": 121.5,
-                        "address": "合成地址",
-                        "updated_at": 1700000000
-                    }),
-                ),
-                "homework.files" => {
-                    let (bytes, sha) = match mode {
-                        FakeMode::AssetBytesMismatch => {
-                            (MISMATCH_ASSET_BYTES.len(), mismatch_asset_sha256())
-                        }
-                        FakeMode::OverwriteAsset | FakeMode::CorruptBlob => {
-                            (OVERWRITE_ASSET_BYTES.len(), overwrite_asset_sha256())
-                        }
-                        _ => (ASSET_BYTES.len(), asset_sha256()),
-                    };
-                    let declared = if mode == FakeMode::AssetBytesMismatch {
-                        bytes + 1
-                    } else {
-                        bytes
-                    };
-                    json_response(
-                        200,
-                        &json!({
-                            "schema_version": "xxt.asset-manifest/v1",
-                            "assets": [
-                                {
-                                    "id": "a1",
-                                    "role": "stem_image",
-                                    "source": "objectid",
-                                    "status": "materialized",
-                                    "filename": "q.png",
-                                    "mime": "image/png",
-                                    "bytes": declared,
-                                    "sha256": sha
-                                },
-                                {
-                                    "id": "a2",
-                                    "role": "other",
-                                    "source": "direct_url",
-                                    "status": "failed",
-                                    "error": "远端物化失败"
-                                }
-                            ],
-                            "stats": {
-                                "requested": 2,
-                                "materialized": 1,
-                                "failed": 1,
-                                "bytes": bytes
-                            }
-                        }),
-                    )
-                }
-                "homework.result" => json_response(
-                    200,
-                    &json!({
-                        "schema_version": "xxt.homework-result/v1",
-                        "course": "数据结构",
-                        "index": 1,
-                        "status": "已完成",
-                        "title": "第一章 函数与极限 作业",
-                        "declared_count": 1,
-                        "full_score": "100",
-                        "window": null,
-                        "score": "88",
-                        "sections": [{
-                            "title": "一. 单选题（共1题，100分）",
-                            "count": 1,
-                            "full_score": "100"
-                        }],
-                        "questions": [{
-                            "number": 1,
-                            "qid": "9001",
-                            "kind": "单选题",
-                            "stem": "测试题",
-                            "options": [
-                                {"key": "A", "label": "A", "text": "甲"},
-                                {"key": "B", "label": "B", "text": "乙"}
-                            ],
-                            "my_answer": "A",
-                            "correct_answer": "A",
-                            "score": "100"
-                        }]
-                    }),
-                ),
-                "homework.show" => json_response(
-                    200,
-                    &json!({
-                        "schema_version": "xxt.asset-manifest/v1",
-                        "assets": [{
-                            "id": "a1",
-                            "role": "stem_image",
-                            "source": "objectid",
-                            "status": "materialized",
-                            "bytes": ASSET_BYTES.len(),
-                            "sha256": asset_sha256(),
-                            "cookie": "secret-cookie-value",
-                            "objectid": "remote-object-secret"
-                        }],
-                        "stats": {
-                            "requested": 1,
-                            "materialized": 1,
-                            "failed": 0,
-                            "bytes": ASSET_BYTES.len()
-                        }
-                    }),
-                ),
-                _ => error_response(404, "UnknownCommand", "未知命令"),
+            if id == "account.status" && mode == FakeMode::RateLimitEnvelope {
+                let raw = serde_json::to_vec(&json!({"schema_version": "xxt.error/v1", "ok": false,
+                    "error": {"code": "RateLimited", "message": "稍后重试", "retryable": true}}))
+                    .expect("序列化限流响应失败");
+                return (429, "application/json", raw, vec![("Retry-After", "7".to_string())]);
             }
+            command_response(id, request, mode)
         }
         _ => error_response(404, "NotFound", "未找到"),
     }
 }
-
-fn json_response(
-    status: u16,
-    value: &Value,
-) -> (u16, &'static str, Vec<u8>, Vec<(&'static str, String)>) {
-    (
-        status,
-        "application/json",
-        serde_json::to_vec(value).expect("序列化 fake 响应失败"),
-        Vec::new(),
-    )
-}
-
-fn json_response_bytes(
-    status: u16,
-    content_type: &'static str,
-    body: Vec<u8>,
-) -> (u16, &'static str, Vec<u8>, Vec<(&'static str, String)>) {
-    (status, content_type, body, Vec::new())
-}
-
-fn error_response(
-    status: u16,
-    code: &str,
-    message: &str,
-) -> (u16, &'static str, Vec<u8>, Vec<(&'static str, String)>) {
-    json_response(
-        status,
-        &json!({
-            "schema_version": "xxt.error/v1",
-            "ok": false,
-            "error": {
-                "code": code,
-                "message": message,
-                "retryable": false
-            }
-        }),
-    )
-}
-
-fn mismatch_asset_sha256() -> String {
-    hex(Sha256::digest(MISMATCH_ASSET_BYTES).as_ref())
-}
-
-fn overwrite_asset_sha256() -> String {
-    hex(Sha256::digest(OVERWRITE_ASSET_BYTES).as_ref())
-}
-
-fn agent_pending_json() -> Value {
-    json!({
-        "schema_version": "xxt.study-pending/v1",
-        "runs": [{
-            "run_id": "agent-run-1",
-            "task_point_key": "tp-1",
-            "question_set": agent_question_set_json(),
-            "claimable": true,
-            "blocked_reason": null,
-            "auto_attempts": 0,
-            "auto_attempts_limit": 3,
-            "events_cursor": 1
-        }],
-        "events_cursor": 1
-    })
-}
-
-fn agent_claim_json(released: bool) -> Value {
-    let now = unix_now_secs();
-    if released {
-        return json!({
-            "schema_version": "xxt.agent-claim/v1",
-            "claim": null,
-            "events_cursor": 1
-        });
+fn command_response(id: &str, request: &Request, mode: FakeMode) -> Response {
+    match id {
+        "account.status" => json_response(200, &account_status_json()),
+        "study.pending" if mode == FakeMode::AgentTask => json_response(200, &agent_pending_json()),
+        "study.pending" => ok_json!({"schema_version": "xxt.study-pending/v1", "runs": [], "events_cursor": 0}),
+        "study.claim" if mode == FakeMode::AgentTask => {
+            let args: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+            json_response(200, &agent_claim_json(args.get("release").is_some()))
+        }
+        "study.files" if mode == FakeMode::AgentTask => ok_json!({"schema_version": "xxt.asset-manifest/v1",
+            "assets": [], "stats": {"requested": 0, "materialized": 0, "failed": 0, "bytes": 0}}),
+        "run.status" => ok_json!({"schema_version": "xxt.run-list/v1", "runs": []}),
+        "checkin.list" => ok_json!({"schema_version": "xxt.checkin-list/v1", "course_id": "23456789", "class_id": "1122334",
+            "items": [{"active_id": "900100001", "kind": "click", "name": "合成点击签到", "start_time": 1700000000000i64, "end_time": 1700003600000i64}]}),
+        "checkin.answer" => ok_json!({"schema_version": "xxt.checkin-answer/v1", "active_id": "900100001", "kind": "click", "status": "signed"}),
+        "checkin.location" => ok_json!({"schema_version": "xxt.checkin-location/v1", "latitude": 31.25,
+            "longitude": 121.5, "address": "合成地址", "updated_at": 1700000000}),
+        "homework.submit" if mode == FakeMode::CommandRejectAfterPut => error_response(422, "ValidationFailed", "模拟命令校验失败"),
+        "homework.submit" => ok_json!({"schema_version": "xxt.write-preview/v1", "will_write": true}),
+        "study.answer" => ok_json!({"schema_version": "xxt.job-status/v1", "run_id": "run-remote-1", "state": "done"}),
+        "homework.files" => json_response(200, &homework_files_json(mode)),
+        "homework.result" => json_response(200, &homework_result_json()),
+        "homework.show" => json_response(200, &homework_show_json()),
+        _ => error_response(404, "UnknownCommand", "未知命令"),
     }
-    json!({
-        "schema_version": "xxt.agent-claim/v1",
-        "claim": {
-            "run": "agent-run-1",
-            "claim_token": "agent-claim-token-1",
-            "lease": 300,
-            "server_time": now,
-            "lease_until": now + 300,
-            "auto_attempts": 1,
-            "auto_attempts_limit": 3,
-            "question_set": agent_question_set_json(),
-            "answer_schema": {}
-        },
-        "events_cursor": 1
-    })
 }
-
+fn account_status_json() -> Value {
+    json!({"schema_version": "xxt.account-status/v1", "selected_profile": 1,
+        "profiles": [{"profile_id": 1, "phone_masked": "138****0000", "name": "测试用户", "uid": "u1", "fid": "f1",
+            "session_present": false, "gates": [], "active_runs": []}]})
+}
+fn homework_files_json(mode: FakeMode) -> Value {
+    let (bytes, sha) = match mode {
+        FakeMode::AssetBytesMismatch => (MISMATCH_ASSET_BYTES.len(), mismatch_asset_sha256()),
+        FakeMode::OverwriteAsset | FakeMode::CorruptBlob => (OVERWRITE_ASSET_BYTES.len(), overwrite_asset_sha256()),
+        _ => (ASSET_BYTES.len(), asset_sha256()),
+    };
+    let declared = if mode == FakeMode::AssetBytesMismatch { bytes + 1 } else { bytes };
+    json!({"schema_version": "xxt.asset-manifest/v1",
+        "assets": [
+            {"id": "a1", "role": "stem_image", "source": "objectid", "status": "materialized", "filename": "q.png",
+                "mime": "image/png", "bytes": declared, "sha256": sha},
+            {"id": "a2", "role": "other", "source": "direct_url", "status": "failed", "error": "远端物化失败"}
+        ],
+        "stats": {"requested": 2, "materialized": 1, "failed": 1, "bytes": bytes}})
+}
+fn homework_result_json() -> Value {
+    json!({"schema_version": "xxt.homework-result/v1", "course": "数据结构", "index": 1, "status": "已完成",
+        "title": "第一章 函数与极限 作业", "declared_count": 1, "full_score": "100", "window": null,
+        "score": "88", "sections": [{"title": "一. 单选题（共1题，100分）", "count": 1, "full_score": "100"}],
+        "questions": [{"number": 1, "qid": "9001", "kind": "单选题", "stem": "测试题",
+            "options": [{"key": "A", "label": "A", "text": "甲"}, {"key": "B", "label": "B", "text": "乙"}],
+            "my_answer": "A", "correct_answer": "A", "score": "100"}]})
+}
+fn homework_show_json() -> Value {
+    json!({"schema_version": "xxt.asset-manifest/v1",
+        "assets": [{"id": "a1", "role": "stem_image", "source": "objectid", "status": "materialized",
+            "bytes": ASSET_BYTES.len(), "sha256": asset_sha256(), "cookie": "secret-cookie-value", "objectid": "remote-object-secret"}],
+        "stats": {"requested": 1, "materialized": 1, "failed": 0, "bytes": ASSET_BYTES.len()}})
+}
+fn agent_pending_json() -> Value {
+    json!({"schema_version": "xxt.study-pending/v1",
+        "runs": [{"run_id": "agent-run-1", "task_point_key": "tp-1", "question_set": agent_question_set_json(),
+            "claimable": true, "blocked_reason": null, "auto_attempts": 0, "auto_attempts_limit": 3, "events_cursor": 1}],
+        "events_cursor": 1})
+}
+fn agent_claim_json(released: bool) -> Value {
+    if released { return json!({"schema_version": "xxt.agent-claim/v1", "claim": null, "events_cursor": 1}); }
+    let now = unix_now_secs();
+    json!({"schema_version": "xxt.agent-claim/v1",
+        "claim": {"run": "agent-run-1", "claim_token": "agent-claim-token-1", "lease": 300, "server_time": now,
+            "lease_until": now + 300, "auto_attempts": 1, "auto_attempts_limit": 3,
+            "question_set": agent_question_set_json(), "answer_schema": {}},
+        "events_cursor": 1})
+}
 fn agent_question_set_json() -> Value {
-    json!({
-        "schema_version": "xxt.question-set/v1",
-        "content_format": "plain_text_asset_refs_v1",
-        "questions": []
-    })
+    json!({"schema_version": "xxt.question-set/v1", "content_format": "plain_text_asset_refs_v1", "questions": []})
 }
-
 fn unix_now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+fn remote_artifact_answers(path: &Path) -> Value {
+    json!({"schema_version": "xxt.answer-set/v1",
+        "answers": [{"qid": "601", "text": {"text": "答案", "artifacts": [{"kind": "image", "path": path.to_string_lossy(),
+            "filename": "a.png", "mime": "image/png", "sha256": null}]}}]})
 }

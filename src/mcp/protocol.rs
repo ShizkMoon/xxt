@@ -1,9 +1,3 @@
-//! MCP stdio 传输：一行一条 JSON-RPC 2.0 消息，stdout 只写协议响应。
-//!
-//! 读线程按行切分（限制单行字节数）并为每条消息起独立任务，`events.wait` 等长调用
-//! 不会阻塞 `ping` / `tools/list`；所有响应经同一异步锁串行写 stdout。stdin EOF 后
-//! 等待已分发调用完成再退出；写 stdout 失败时取消未完成调用。
-
 use std::collections::VecDeque;
 use std::io::{self, Write as _};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,18 +11,13 @@ use tokio::task::JoinSet;
 use super::{Server, INSTRUCTIONS, LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS};
 use crate::kernel::error::KernelError;
 
-/// 单行输入上限（字节）：超过按解析错误处理并丢弃整行。
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
-/// tools/call 在途上限（单个或 batch 内条目共用同一信号量）。
 const MAX_INFLIGHT_TOOL_CALLS: usize = 16;
-/// 等待调度的顶层 tools/call 行上限；超出时立即返回繁忙错误，避免无界排队。
 const MAX_PENDING_TOOL_CALLS: usize = 256;
-/// stdin EOF 后留给已分发调用写出响应的宽限时间。
 const EOF_GRACE: Duration = Duration::from_millis(200);
 const BUSY_MESSAGE: &str = "服务繁忙：待处理的 tools/call 已达上限";
 
 const PARSE_ERROR: i64 = -32700;
-/// 按需求：非法请求与非法 params 统一返回 -32602。
 const INVALID_REQUEST: i64 = -32602;
 const INVALID_PARAMS: i64 = -32602;
 const METHOD_NOT_FOUND: i64 = -32601;
@@ -64,13 +53,7 @@ impl ServeShared {
         let shared = self.clone();
         tasks.spawn(async move {
             let response = handle_line(&shared.server, &bytes, &shared.tool_semaphore).await;
-            write_outcome(
-                &shared.writer,
-                &shared.failed,
-                &shared.shutdown_tx,
-                response,
-            )
-            .await;
+            shared.write_response(response).await;
         });
     }
 
@@ -93,13 +76,7 @@ impl ServeShared {
                 _ => None,
             };
             let response = handle_line(&shared.server, &queued.bytes, &shared.tool_semaphore).await;
-            write_outcome(
-                &shared.writer,
-                &shared.failed,
-                &shared.shutdown_tx,
-                response,
-            )
-            .await;
+            shared.write_response(response).await;
             drop(tool_permit);
             drop(_job_permit);
             let _ = shared.done_tx.send(());
@@ -108,15 +85,11 @@ impl ServeShared {
 
     fn spawn_response(&self, tasks: &mut JoinSet<()>, response: Option<Value>) {
         let shared = self.clone();
-        tasks.spawn(async move {
-            write_outcome(
-                &shared.writer,
-                &shared.failed,
-                &shared.shutdown_tx,
-                response,
-            )
-            .await;
-        });
+        tasks.spawn(async move { shared.write_response(response).await });
+    }
+
+    async fn write_response(&self, response: Option<Value>) {
+        write_outcome(&self.writer, &self.failed, &self.shutdown_tx, response).await;
     }
 
     fn dispatch_pending(&self, pending: &mut VecDeque<QueuedLine>, tasks: &mut JoinSet<()>) {
@@ -130,13 +103,11 @@ impl ServeShared {
     }
 }
 
-/// 运行 stdio 服务循环，直到 stdin EOF（或 stdout 写失败）。
 pub(crate) async fn serve(server: Arc<Server>) -> Result<(), KernelError> {
     let writer: SharedWriter = Arc::new(Mutex::new(std::io::stdout()));
     let failed = Arc::new(AtomicBool::new(false));
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let (line_tx, mut line_rx) = mpsc::unbounded_channel::<io::Result<LineEvent>>();
-    // stdin 用独立阻塞线程按行读取；tokio 未启用 io-std feature。
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let mut reader = LineReader::new(stdin.lock());
@@ -234,7 +205,6 @@ pub(crate) async fn serve(server: Arc<Server>) -> Result<(), KernelError> {
         return Err(KernelError::internal("写 MCP stdout 失败"));
     }
 
-    // EOF：放弃未调度的排队项，给已分发调用一个短宽限期写出响应后中止剩余任务。
     pending.clear();
     let grace = tokio::time::sleep(EOF_GRACE);
     tokio::pin!(grace);
@@ -268,11 +238,7 @@ pub(crate) async fn serve(server: Arc<Server>) -> Result<(), KernelError> {
 }
 
 fn is_tool_call_message(value: &Value) -> bool {
-    value
-        .as_object()
-        .and_then(|object| object.get("method"))
-        .and_then(Value::as_str)
-        == Some("tools/call")
+    value.get("method").and_then(Value::as_str) == Some("tools/call")
 }
 
 fn classify_line(bytes: &[u8]) -> LineKind {
@@ -351,7 +317,6 @@ async fn write_outcome(
     }
 }
 
-/// 一行输入的处理结果：先做 UTF-8 与 JSON 解析，再按单请求或 batch 分发。
 async fn handle_line(
     server: &Arc<Server>,
     bytes: &[u8],
@@ -479,41 +444,31 @@ async fn handle_single(server: &Arc<Server>, message: Value) -> Option<Value> {
             "Invalid Request: method 必须是字符串",
         ));
     };
-    // 形状合法的 notification（无 id）不回响应。
     if !id_present {
         return None;
     }
     let id = response_id;
 
     match method.as_str() {
-        "initialize" => match params_object(object.get("params")) {
-            Err(message) => Some(rpc_error(id, INVALID_PARAMS, message)),
-            Ok(params) => match initialize_result(&params) {
-                Ok(result) => Some(rpc_result(id, result)),
-                Err(message) => Some(rpc_error(id, INVALID_PARAMS, message)),
-            },
-        },
-        "ping" => match params_object(object.get("params")) {
-            Err(message) => Some(rpc_error(id, INVALID_PARAMS, message)),
-            Ok(_) => Some(rpc_result(id, json!({}))),
-        },
-        "tools/list" => match params_object(object.get("params")) {
-            Err(message) => Some(rpc_error(id, INVALID_PARAMS, message)),
-            Ok(_) => match server.catalog().await {
-                Ok(catalog) => Some(rpc_result(id, json!({"tools": catalog.to_tools_json()}))),
-                Err(err) => Some(kernel_rpc_error(id, &err)),
-            },
-        },
-        "tools/call" => match params_object(object.get("params")) {
-            Err(message) => Some(rpc_error(id, INVALID_PARAMS, message)),
-            Ok(params) => Some(tools_call(server, id, &params).await),
-        },
+        "initialize" | "ping" | "tools/list" | "tools/call" => {
+            let params = match params_object(object.get("params")) {
+                Ok(params) => params,
+                Err(message) => return Some(rpc_error(id, INVALID_PARAMS, message)),
+            };
+            Some(match method.as_str() {
+                "initialize" => match initialize_result(&params) {
+                    Ok(result) => rpc_result(id, result),
+                    Err(message) => rpc_error(id, INVALID_PARAMS, message),
+                },
+                "ping" | "notifications/initialized" => rpc_result(id, json!({})),
+                "tools/list" => match server.catalog().await {
+                    Ok(catalog) => rpc_result(id, json!({"tools": catalog.to_tools_json()})),
+                    Err(err) => kernel_rpc_error(id, &err),
+                },
+                _ => tools_call(server, id, &params).await,
+            })
+        }
         "notifications/initialized" => Some(rpc_result(id, json!({}))),
-        other if other.starts_with("notifications/") => Some(rpc_error(
-            id,
-            METHOD_NOT_FOUND,
-            format!("Method not found: {other}"),
-        )),
         other => Some(rpc_error(
             id,
             METHOD_NOT_FOUND,
@@ -618,7 +573,6 @@ enum LineEvent {
     Eof,
 }
 
-/// 有界按行读取：单行超过 [`MAX_LINE_BYTES`] 时丢弃到换行再报 `TooLong`。
 struct LineReader<R> {
     reader: R,
     finished: bool,
@@ -645,37 +599,32 @@ impl<R: std::io::BufRead> LineReader<R> {
                 if too_long {
                     return Ok(LineEvent::TooLong);
                 }
-                if line.is_empty() {
-                    return Ok(LineEvent::Eof);
-                }
-                return Ok(LineEvent::Line(line));
+                return Ok(if line.is_empty() {
+                    LineEvent::Eof
+                } else {
+                    LineEvent::Line(line)
+                });
             }
-            if let Some(pos) = available.iter().position(|&byte| byte == b'\n') {
-                if !too_long {
-                    if line.len().saturating_add(pos) > MAX_LINE_BYTES {
-                        too_long = true;
-                        line.clear();
-                    } else {
-                        line.extend_from_slice(&available[..pos]);
-                    }
+            let (chunk_len, consumed, newline) = match available.iter().position(|&b| b == b'\n') {
+                Some(pos) => (pos, pos + 1, true),
+                None => (available.len(), available.len(), false),
+            };
+            if !too_long {
+                if line.len().saturating_add(chunk_len) > MAX_LINE_BYTES {
+                    too_long = true;
+                    line.clear();
+                } else {
+                    line.extend_from_slice(&available[..chunk_len]);
                 }
-                self.reader.consume(pos + 1);
+            }
+            self.reader.consume(consumed);
+            if newline {
                 return Ok(if too_long {
                     LineEvent::TooLong
                 } else {
                     LineEvent::Line(line)
                 });
             }
-            let len = available.len();
-            if !too_long {
-                if line.len().saturating_add(len) > MAX_LINE_BYTES {
-                    too_long = true;
-                    line.clear();
-                } else {
-                    line.extend_from_slice(available);
-                }
-            }
-            self.reader.consume(len);
         }
     }
 }

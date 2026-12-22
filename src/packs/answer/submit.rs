@@ -1,35 +1,62 @@
 //! `homework.submit` 的写路径：写意图事务、单次 POST、挑战重规划与只读回查。
 
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::json;
 use xxt_core::contract::v2::events::{ChallengePendingData, RunEventData};
 use xxt_core::contract::v2::{
-    ChallengePayload, ChallengePurpose, ErrorCode, NextStep, WriteIntentStateView, WriteResult,
-    WriteResultVersion, WriteStatus, WriteTarget, WriteVerification, WriteVerificationState,
+    question_set_digest, ChallengePayload, ChallengePurpose, ErrorCode, NextStep,
+    WriteIntentStateView, WriteResult, WriteResultVersion, WriteStatus, WriteTarget,
+    WriteVerification, WriteVerificationState,
 };
 
 use crate::chaoxing::Platform;
 use crate::kernel::cas::Cas;
 use crate::kernel::challenge::{Challenge, Challenges, NewChallenge, DEFAULT_MAX_ATTEMPTS};
+use crate::kernel::config::NotifyConfig;
 use crate::kernel::dispatcher::Context;
 use crate::kernel::error::KernelError;
 use crate::kernel::events::{self, EventPayload};
-use crate::kernel::runs::{input_digest, sha256_hex};
+use crate::kernel::runs::{input_digest, sha256_hex, RunError, Runs};
 use crate::kernel::store::runs::{
     acquire_lease_in, find_active_run_in, insert_run_in, renew_lease_in, run_for_profile_in,
     run_in, update_run_if_leased_in, update_run_if_state_in, RunUpdate,
 };
-use crate::kernel::store::write_intents::{insert_in, resolve_reconcile_in};
+use crate::kernel::store::write_intents::{insert_in, load_in, resolve_reconcile_in};
 use crate::kernel::store::{
-    NewRun, NewWriteIntent, Run, RunKind, RunState, WriteIntent, WriteIntentState,
+    NewRun, NewWriteIntent, Run, RunKind, RunState, Store, WriteIntent, WriteIntentState,
 };
-use crate::proto::model::{Course, HomeworkItem};
+use crate::kernel::Clock;
+use crate::proto::model::{Course, HomeworkItem, SubmitOutcome, ValidationStatus};
+
+use super::super::library::question::build_question_set;
 
 use super::{
-    prepare_submit, readonly_verify, request_summary_from_path, serialize_result,
-    HomeworkSubmitArgs, Prepared, ReadonlyVerdict,
+    fill_form_with_embeds, pending_artifacts, prepare_submit, readonly_verify,
+    request_summary_from_path, resolve_or_upload_artifact, serialize_result, ArtifactAccess,
+    HomeworkSubmitArgs, Prepared, ReadonlyVerdict, UploadedArtifactRecord,
 };
+
+macro_rules! fin {
+    ($ctx:expr; $pid:expr; $run:expr; $owner:expr; $prepared:expr; $now:expr; $f:expr) => {
+        finish_result($ctx, $pid, $run, $owner, $prepared, $f, $now)
+    };
+}
+
+macro_rules! readback {
+    ($ctx:expr; $platform:expr; $pid:expr; $kw:expr; $prepared:expr; $run_id:expr; $owner:expr; $now:expr; $receipt:expr) => {
+        finish_after_accept_readback(
+            $ctx, $platform, $pid, $kw, $prepared, $run_id, $owner, $receipt, $now,
+        )
+        .await
+    };
+}
 
 const SUBMIT_OWNER_PREFIX: &str = "submit:";
 const SUBMIT_LEASE_MS: i64 = 120_000;
+const SUBMIT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const CHALLENGE_TTL_MS: i64 = 5 * 60 * 1000;
 const SOLVER_NAME: &str = "pending";
 const CHALLENGE_SCOPE_PREFIX: &str = "homework.submit";
@@ -51,9 +78,7 @@ pub(super) async fn commit(
         .homework_validate(&mut ctx.store, profile_id, prepared.form.clone())
         .await;
     match validation {
-        Ok(crate::proto::model::ValidationStatus::Ok)
-        | Ok(crate::proto::model::ValidationStatus::Warning)
-        | Ok(crate::proto::model::ValidationStatus::Skipped) => {
+        Ok(ValidationStatus::Ok | ValidationStatus::Warning | ValidationStatus::Skipped) => {
             send_first_attempt(
                 ctx,
                 platform,
@@ -66,7 +91,7 @@ pub(super) async fn commit(
             )
             .await
         }
-        Ok(crate::proto::model::ValidationStatus::NeedCaptcha) => {
+        Ok(ValidationStatus::NeedCaptcha) => {
             handle_challenge(
                 ctx,
                 platform,
@@ -80,13 +105,7 @@ pub(super) async fn commit(
             )
             .await
         }
-        Ok(crate::proto::model::ValidationStatus::AccountAbnormal) => Err(KernelError::new(
-            ErrorCode::ValidationFailed,
-            "平台提交前校验返回账号异常，本次不发送写请求",
-        )
-        .with_next(NextStep::Fix {
-            hint: "在平台确认账号状态后再试".to_string(),
-        })),
+        Ok(ValidationStatus::AccountAbnormal) => Err(account_abnormal()),
         Err(err) if err.code() == ErrorCode::Captcha => {
             handle_challenge(
                 ctx,
@@ -103,6 +122,10 @@ pub(super) async fn commit(
         }
         Err(err) => Err(err),
     }
+}
+
+fn account_abnormal() -> KernelError {
+    kerr! { ValidationFailed; "平台提交前校验返回账号异常，本次不发送写请求"; fix "在平台确认账号状态后再试" }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -131,8 +154,61 @@ async fn send_first_attempt(
             .await
         }
         Reserve::Ready { run, owner } => {
-            send_reserved(ctx, platform, profile_id, prepared, run, owner).await
+            send_reserved(
+                ctx,
+                platform,
+                profile_id,
+                course_keyword,
+                prepared,
+                run,
+                owner,
+            )
+            .await
         }
+    }
+}
+
+/// 旧版本留下的失败写意图：仅当失败发生在确定未写入时允许丢弃后重试。
+pub(super) fn should_retry_failed_intent(
+    ctx: &Context,
+    intent: &WriteIntent,
+) -> Result<bool, KernelError> {
+    if intent.state != WriteIntentState::Failed {
+        return Ok(false);
+    }
+    let Some(run) = ctx.store.run(&intent.run_id)? else {
+        return Ok(false);
+    };
+    let Some(raw) = run.result.as_deref() else {
+        return Ok(false);
+    };
+    let Ok(result) = serde_json::from_str::<WriteResult>(raw) else {
+        return Ok(false);
+    };
+    Ok(result.status == WriteStatus::Failed
+        && matches!(
+            result.verification.source.as_str(),
+            "artifact:upload_failed" | "platform:submit_auth"
+        ))
+}
+
+/// dry-run 预览前的 work/validate：只发 GET 校验，不创建 challenge/run/意图。
+pub(super) async fn validate_preview(
+    platform: &Platform,
+    store: &mut crate::kernel::store::Store,
+    profile_id: i64,
+    prepared: &Prepared,
+) -> Result<(), KernelError> {
+    match platform
+        .homework_validate(store, profile_id, prepared.form.clone())
+        .await
+    {
+        Ok(ValidationStatus::Ok | ValidationStatus::Warning | ValidationStatus::Skipped) => Ok(()),
+        Ok(ValidationStatus::NeedCaptcha) => Err(
+            kerr! { Captcha; "提交前校验要求图形验证码；dry-run 不创建挑战、不发送写请求"; fix "改用 --yes 提交以进入验证码流程；dry-run 仅做只读预览" },
+        ),
+        Ok(ValidationStatus::AccountAbnormal) => Err(account_abnormal()),
+        Err(err) => Err(err),
     }
 }
 
@@ -168,6 +244,71 @@ pub(super) fn checkpoint_json(
     Ok(raw)
 }
 
+fn not_found_run(run_id: &str) -> KernelError {
+    kerr! { NotFound; format!("找不到 submit run：{run_id}") }
+}
+
+fn cmd_next(args: &[&str]) -> NextStep {
+    NextStep::Command {
+        command: args.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+fn lock_submit_run(
+    tx: &rusqlite::Transaction<'_>,
+    profile_id: i64,
+    input: String,
+    checkpoint: String,
+    now: i64,
+    lease_hint: &str,
+) -> Result<(Run, String), KernelError> {
+    let new_run = NewRun {
+        id: crate::kernel::random_hex(16),
+        profile_id,
+        kind: RunKind::Submit,
+        input_digest: input,
+        checkpoint,
+    };
+    let run = match find_active_run_in(tx, profile_id, RunKind::Submit, &new_run.input_digest)? {
+        Some(existing) => existing,
+        None => insert_run_in(tx, &new_run, now)?,
+    };
+    if run.state != RunState::Running {
+        bail! { Conflict; "同一答案已有等待中的提交 run，请先处理它"; next cmd_next(&["run", "resume", &run.id]) }
+    }
+    let owner = format!("{SUBMIT_OWNER_PREFIX}{}", run.id);
+    if !acquire_lease_in(
+        tx,
+        &run.id,
+        &owner,
+        now.saturating_add(SUBMIT_LEASE_MS),
+        now,
+    )? {
+        bail! { Conflict; "同一答案的提交 run 正在被另一个执行者处理"; fix lease_hint }
+    }
+    let updated = run_in(tx, &run.id)?.ok_or_else(|| KernelError::internal("run 在事务内消失"))?;
+    Ok((updated, owner))
+}
+
+fn ensure_lease_held(
+    tx: &rusqlite::Transaction<'_>,
+    run: &Run,
+    owner: &str,
+    now: i64,
+) -> Result<(), KernelError> {
+    if run.lease_owner.as_deref() == Some(owner) && run.lease_until.is_some_and(|until| until > now)
+    {
+        return Ok(());
+    }
+    let until = now.saturating_add(SUBMIT_LEASE_MS);
+    if renew_lease_in(tx, &run.id, owner, until, now)?
+        || acquire_lease_in(tx, &run.id, owner, until, now)?
+    {
+        return Ok(());
+    }
+    Err(kerr! { Conflict; "submit run 租约已被其他执行者持有" })
+}
+
 fn reserve_new_or_active(
     ctx: &mut Context,
     profile_id: i64,
@@ -178,71 +319,23 @@ fn reserve_new_or_active(
     let input = submit_input_digest(prepared)?;
     let checkpoint = checkpoint_json(prepared, course_keyword)?;
     let tx = ctx.store.begin_immediate()?;
-    let run = match find_active_run_in(&tx, profile_id, RunKind::Submit, &input)? {
-        Some(existing) => {
-            if existing.state != RunState::Running {
-                return Err(KernelError::new(
-                    ErrorCode::Conflict,
-                    "同一答案已有等待中的提交 run，请先处理它",
-                )
-                .with_next(NextStep::Command {
-                    command: vec!["run".to_string(), "resume".to_string(), existing.id],
-                }));
-            }
-            existing
-        }
-        None => insert_run_in(
-            &tx,
-            &NewRun {
-                id: crate::kernel::random_hex(16),
-                profile_id,
-                kind: RunKind::Submit,
-                input_digest: input,
-                checkpoint,
-            },
-            now,
-        )?,
-    };
-    let owner = format!("{SUBMIT_OWNER_PREFIX}{}", run.id);
-    let acquired = acquire_lease_in(
+    let (run, owner) = lock_submit_run(
         &tx,
-        &run.id,
-        &owner,
-        now.saturating_add(SUBMIT_LEASE_MS),
+        profile_id,
+        input,
+        checkpoint,
         now,
+        "稍后用 xxt run status 查看该 run 或运行 xxt run resume",
     )?;
-    if !acquired {
-        return Err(KernelError::new(
-            ErrorCode::Conflict,
-            "同一答案的提交 run 正在被另一个执行者处理",
-        )
-        .with_next(NextStep::Fix {
-            hint: "稍后用 xxt run status 查看该 run 或运行 xxt run resume".to_string(),
-        }));
-    }
-    let outcome = insert_in(
-        &tx,
-        &NewWriteIntent {
-            profile_id,
-            business_key: prepared.business_key.clone(),
-            run_id: run.id.clone(),
-            step_key: "submit".to_string(),
-            request_digest: prepared.question_set_digest.clone(),
-        },
-        now,
-    )?;
-    if !outcome.created {
+    if let Some(intent) = load_in(&tx, profile_id, &prepared.business_key)
+        .map_err(crate::kernel::store::StoreError::from)?
+    {
         tx.rollback()
             .map_err(crate::kernel::store::StoreError::from)?;
-        return Ok(Reserve::Existing(outcome.intent));
+        return Ok(Reserve::Existing(intent));
     }
-    let updated = run_in(&tx, &run.id)?.ok_or_else(|| KernelError::internal("run 在事务内消失"))?;
-    tx.commit()
-        .map_err(crate::kernel::store::StoreError::from)?;
-    Ok(Reserve::Ready {
-        run: updated,
-        owner,
-    })
+    store_commit(tx)?;
+    Ok(Reserve::Ready { run, owner })
 }
 
 fn ensure_challenge_run(
@@ -255,53 +348,36 @@ fn ensure_challenge_run(
     let input = submit_input_digest(prepared)?;
     let checkpoint = checkpoint_json(prepared, course_keyword)?;
     let tx = ctx.store.begin_immediate()?;
-    let run = match find_active_run_in(&tx, profile_id, RunKind::Submit, &input)? {
-        Some(existing) => existing,
-        None => insert_run_in(
-            &tx,
-            &NewRun {
-                id: crate::kernel::random_hex(16),
-                profile_id,
-                kind: RunKind::Submit,
-                input_digest: input,
-                checkpoint,
-            },
-            now,
-        )?,
-    };
-    if run.state != RunState::Running {
-        return Err(KernelError::new(
-            ErrorCode::Conflict,
-            "同一答案已有等待中的提交 run，请先处理它",
-        )
-        .with_next(NextStep::Command {
-            command: vec!["run".to_string(), "resume".to_string(), run.id],
-        }));
-    }
-    let owner = format!("{SUBMIT_OWNER_PREFIX}{}", run.id);
-    let acquired = acquire_lease_in(
+    let (run, owner) = lock_submit_run(
         &tx,
-        &run.id,
-        &owner,
-        now.saturating_add(SUBMIT_LEASE_MS),
+        profile_id,
+        input,
+        checkpoint,
         now,
+        "稍后用 xxt run resume 查看该 run",
     )?;
-    if !acquired {
-        return Err(KernelError::new(
-            ErrorCode::Conflict,
-            "同一答案的提交 run 正在被另一个执行者处理",
-        )
-        .with_next(NextStep::Fix {
-            hint: "稍后用 xxt run resume 查看该 run".to_string(),
-        }));
-    }
-    let updated = run_in(&tx, &run.id)?.ok_or_else(|| KernelError::internal("run 在事务内消失"))?;
-    tx.commit()
-        .map_err(crate::kernel::store::StoreError::from)?;
-    Ok((updated, owner))
+    store_commit(tx)?;
+    Ok((run, owner))
 }
 
-fn reserve_on_run(
+fn renew_or_acquire_run_lease(
+    ctx: &mut Context,
+    run_id: &str,
+    owner: &str,
+    now: i64,
+) -> Result<(), KernelError> {
+    let tx = ctx.store.begin_immediate()?;
+    let run = run_in(&tx, run_id)?.ok_or_else(|| not_found_run(run_id))?;
+    if run.kind != RunKind::Submit || run.state != RunState::Running {
+        bail! { Conflict; "submit run 当前不可发送写请求" }
+    }
+    ensure_lease_held(&tx, &run, owner, now)?;
+    store_commit(tx)?;
+    Ok(())
+}
+
+/// 上传完成后、POST 前才登记写意图；已有同业务键意图时返回 `Existing`。
+fn insert_intent_on_run(
     ctx: &mut Context,
     profile_id: i64,
     prepared: &Prepared,
@@ -310,31 +386,12 @@ fn reserve_on_run(
     now: i64,
 ) -> Result<Reserve, KernelError> {
     let tx = ctx.store.begin_immediate()?;
-    let run = run_in(&tx, run_id)?.ok_or_else(|| {
-        KernelError::new(ErrorCode::NotFound, format!("找不到 submit run：{run_id}"))
-    })?;
+    let run = run_in(&tx, run_id)?.ok_or_else(|| not_found_run(run_id))?;
     if run.profile_id != profile_id || run.kind != RunKind::Submit || run.state != RunState::Running
     {
-        return Err(KernelError::new(
-            ErrorCode::Conflict,
-            "submit run 当前不可发送写请求",
-        ));
+        bail! { Conflict; "submit run 当前不可发送写请求" }
     }
-    let lease_ok = run.lease_owner.as_deref() == Some(owner)
-        && run.lease_until.is_some_and(|until| until > now);
-    if !lease_ok {
-        let renewed = renew_lease_in(&tx, run_id, owner, now.saturating_add(SUBMIT_LEASE_MS), now)?;
-        if !renewed {
-            let acquired =
-                acquire_lease_in(&tx, run_id, owner, now.saturating_add(SUBMIT_LEASE_MS), now)?;
-            if !acquired {
-                return Err(KernelError::new(
-                    ErrorCode::Conflict,
-                    "submit run 租约已被其他执行者持有",
-                ));
-            }
-        }
-    }
+    ensure_lease_held(&tx, &run, owner, now)?;
     let outcome = insert_in(
         &tx,
         &NewWriteIntent {
@@ -352,170 +409,381 @@ fn reserve_on_run(
         return Ok(Reserve::Existing(outcome.intent));
     }
     let updated = run_in(&tx, run_id)?.ok_or_else(|| KernelError::internal("run 在事务内消失"))?;
-    tx.commit()
-        .map_err(crate::kernel::store::StoreError::from)?;
+    store_commit(tx)?;
     Ok(Reserve::Ready {
         run: updated,
         owner: owner.to_string(),
     })
 }
 
+/// 附件上传期间的租约心跳：独立连接续租，LeaseLost 立即中止上传 future。
+struct SubmitLeaseHeartbeat {
+    store: Arc<Mutex<Store>>,
+    clock: Arc<dyn Clock>,
+    notify: NotifyConfig,
+    run_id: String,
+    owner: String,
+}
+
+impl SubmitLeaseHeartbeat {
+    fn new(ctx: &Context, run_id: &str, owner: &str) -> Result<Self, KernelError> {
+        let store = ctx.store.reopen().map_err(KernelError::from)?;
+        Ok(Self {
+            store: Arc::new(Mutex::new(store)),
+            clock: Arc::clone(&ctx.clock),
+            notify: ctx.config.notify.clone(),
+            run_id: run_id.to_string(),
+            owner: owner.to_string(),
+        })
+    }
+
+    fn heartbeat(&self) -> Result<(), KernelError> {
+        let mut store = self
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = self.clock.now_unix();
+        Runs::new(&mut store, &self.notify)
+            .renew_lease(&self.run_id, &self.owner, SUBMIT_LEASE_MS / 1_000, now)
+            .map(|_| ())
+            .map_err(|err| match err {
+                RunError::LeaseLost { run_id } => submit_lease_lost(&run_id),
+                other => other.into(),
+            })
+    }
+}
+
+fn submit_lease_lost(run_id: &str) -> KernelError {
+    kerr! { Conflict; format!("submit run {run_id} 租约已丢失"); details json!({ "run_id": run_id, "lease_heartbeat": "lost" }) }
+}
+
+fn is_submit_lease_lost(err: &KernelError) -> bool {
+    err.details()
+        .and_then(|details| details.get("lease_heartbeat"))
+        .and_then(serde_json::Value::as_str)
+        == Some("lost")
+}
+
+async fn await_upload_with_lease<T>(
+    lease: &SubmitLeaseHeartbeat,
+    wait: impl Future<Output = T>,
+) -> Result<T, KernelError> {
+    let mut wait = std::pin::pin!(wait);
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + SUBMIT_HEARTBEAT_INTERVAL,
+        SUBMIT_HEARTBEAT_INTERVAL,
+    );
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            result = &mut wait => return Ok(result),
+            _ = ticker.tick() => lease.heartbeat()?,
+        }
+    }
+}
+
 async fn send_reserved(
     ctx: &mut Context,
     platform: &Platform,
     profile_id: i64,
+    course_keyword: &str,
     prepared: &Prepared,
     run: Run,
     owner: String,
 ) -> Result<WriteResult, KernelError> {
-    let submit_result = platform
-        .homework_submit(&mut ctx.store, profile_id, prepared.form.clone())
+    renew_or_acquire_run_lease(ctx, &run.id, &owner, ctx.now())?;
+    let form = match prepare_artifact_form(ctx, platform, profile_id, prepared, &run, &owner).await
+    {
+        Ok(form) => form,
+        Err(err) => {
+            if is_submit_lease_lost(&err) {
+                return Err(err);
+            }
+            let f = fin_failed_no_intent(
+                "artifact:upload_failed",
+                Some(fix_next(
+                    "附件上传未完成，未发送提交请求；修正附件或网络后重新运行 xxt homework submit",
+                )),
+                vec![format!(
+                    "附件上传前置步骤失败（{}）；未登记写意图、未发送提交请求",
+                    err.code().as_str()
+                )],
+            );
+            let _ = fin! { ctx; profile_id; &run.id; &owner; prepared; ctx.now(); f };
+            return Err(err);
+        }
+    };
+    let now = ctx.now();
+    let reserve = match insert_intent_on_run(ctx, profile_id, prepared, &run.id, &owner, now) {
+        Ok(reserve) => reserve,
+        Err(err) => {
+            let f = fin_failed_no_intent(
+                "intent:insert_failed",
+                Some(rerun_next(course_keyword, prepared.target.index)),
+                vec!["写意图登记失败，未发送提交请求；修正后重跑同一答案".to_string()],
+            );
+            let _ = fin! { ctx; profile_id; &run.id; &owner; prepared; now; f };
+            return Err(err);
+        }
+    };
+    let (run, owner) = match reserve {
+        Reserve::Existing(intent) => {
+            let f = fin_failed_no_intent(
+                "intent:existing",
+                None,
+                vec!["同业务键写意图已存在，本次不发送提交请求".to_string()],
+            );
+            let _ = fin! { ctx; profile_id; &run.id; &owner; prepared; now; f };
+            return reconcile_known_intent(
+                ctx,
+                platform,
+                profile_id,
+                course_keyword,
+                &prepared.target,
+                prepared,
+                intent,
+            )
+            .await;
+        }
+        Reserve::Ready { run, owner } => (run, owner),
+    };
+    let outcome = platform
+        .homework_submit(&mut ctx.store, profile_id, form)
         .await;
     let now = ctx.now();
-    match submit_result {
-        Ok(crate::proto::model::SubmitOutcome::Accepted) => finish_result(
-            ctx,
-            profile_id,
-            &run.id,
-            &owner,
-            prepared,
-            Finish {
-                status: WriteStatus::Submitted,
-                intent_state: WriteIntentState::Confirmed,
-                verification: WriteVerificationState::Submitted,
-                source: "platform:submit_accepted",
-                run_state: RunState::Done,
-                next: None,
-                warnings: Vec::new(),
-                challenge: None,
-                response_intent: true,
-            },
-            now,
-        ),
-        Ok(crate::proto::model::SubmitOutcome::BackToTask { .. }) => finish_result(
-            ctx,
-            profile_id,
-            &run.id,
-            &owner,
-            prepared,
-            Finish {
-                status: WriteStatus::Submitted,
-                intent_state: WriteIntentState::Confirmed,
-                verification: WriteVerificationState::Submitted,
-                source: "platform:submit_back_to_task",
-                run_state: RunState::Done,
-                next: None,
-                warnings: Vec::new(),
-                challenge: None,
-                response_intent: true,
-            },
-            now,
-        ),
-        Ok(crate::proto::model::SubmitOutcome::Rejected { msg }) => {
+    match outcome {
+        Ok(SubmitOutcome::Accepted) => {
+            readback! { ctx; platform; profile_id; course_keyword; prepared; &run.id; &owner; now; "平台提交响应已接受" }
+        }
+        Ok(SubmitOutcome::BackToTask { .. }) => {
+            readback! { ctx; platform; profile_id; course_keyword; prepared; &run.id; &owner; now; "平台提交响应已回跳任务页" }
+        }
+        Ok(SubmitOutcome::Rejected { msg }) => {
             if looks_already_submitted(&msg) {
-                finish_result(
-                    ctx,
-                    profile_id,
-                    &run.id,
-                    &owner,
-                    prepared,
-                    Finish {
-                        status: WriteStatus::AlreadySubmitted,
-                        intent_state: WriteIntentState::Confirmed,
-                        verification: WriteVerificationState::Submitted,
-                        source: "platform:already_submitted",
-                        run_state: RunState::Done,
-                        next: None,
-                        warnings: vec!["平台提示该作业已提交，未再次发出写请求".to_string()],
-                        challenge: None,
-                        response_intent: true,
-                    },
-                    now,
-                )
+                let f = fin_already_submitted();
+                fin! { ctx; profile_id; &run.id; &owner; prepared; now; f }
             } else {
-                finish_result(
-                    ctx,
-                    profile_id,
-                    &run.id,
-                    &owner,
-                    prepared,
-                    Finish {
-                        status: WriteStatus::Rejected,
-                        intent_state: WriteIntentState::Failed,
-                        verification: WriteVerificationState::Rejected,
-                        source: "platform:submit_rejected",
-                        run_state: RunState::Failed,
-                        next: Some(NextStep::Fix {
-                            hint: "平台拒绝了提交；修正答案后重新运行 xxt homework submit"
-                                .to_string(),
-                        }),
-                        warnings: vec!["平台拒绝了本次提交，结果未确认成功".to_string()],
-                        challenge: None,
-                        response_intent: true,
-                    },
-                    now,
-                )
+                let f = fin_rejected(
+                    Some(fix_next(
+                        "平台拒绝了提交；修正答案后重新运行 xxt homework submit",
+                    )),
+                    vec!["平台拒绝了本次提交，结果未确认成功".to_string()],
+                );
+                fin! { ctx; profile_id; &run.id; &owner; prepared; now; f }
             }
         }
-        Ok(crate::proto::model::SubmitOutcome::Uncertain { .. }) => finish_result(
-            ctx,
-            profile_id,
-            &run.id,
-            &owner,
-            prepared,
-            Finish {
-                status: WriteStatus::Unknown,
-                intent_state: WriteIntentState::Unknown,
-                verification: WriteVerificationState::Unknown,
-                source: "platform:submit_uncertain",
-                run_state: RunState::Failed,
-                next: Some(NextStep::Command {
-                    command: vec!["run".to_string(), "resume".to_string(), run.id.clone()],
-                }),
-                warnings: vec!["提交响应不确定；不重放写请求，需只读回查".to_string()],
-                challenge: None,
-                response_intent: true,
-            },
-            now,
-        ),
+        Ok(SubmitOutcome::Uncertain { .. }) => {
+            let f = fin_unknown(
+                "platform:submit_uncertain",
+                Some(run_next(&run.id)),
+                vec!["提交响应不确定；不重放写请求，需只读回查".to_string()],
+            );
+            fin! { ctx; profile_id; &run.id; &owner; prepared; now; f }
+        }
         Err(err) => {
             let code = err.code();
-            let status = if code == ErrorCode::Unsupported {
-                WriteStatus::Failed
-            } else {
-                WriteStatus::Unknown
-            };
             let warnings = vec![format!(
                 "提交请求未取得可判定响应（{}）；不重放写请求，需只读回查",
                 code.as_str()
             )];
-            finish_result(
-                ctx,
-                profile_id,
-                &run.id,
-                &owner,
-                prepared,
-                Finish {
-                    status,
-                    intent_state: if status == WriteStatus::Failed {
-                        WriteIntentState::Failed
-                    } else {
-                        WriteIntentState::Unknown
-                    },
-                    verification: WriteVerificationState::Unknown,
-                    source: "platform:submit_error",
-                    run_state: RunState::Failed,
-                    next: Some(NextStep::Command {
-                        command: vec!["run".to_string(), "resume".to_string(), run.id.clone()],
-                    }),
-                    warnings,
-                    challenge: None,
-                    response_intent: true,
-                },
-                now,
-            )
+            if code == ErrorCode::Auth {
+                let f = fin_failed(
+                    "platform:submit_auth",
+                    Some(rerun_next(course_keyword, prepared.target.index)),
+                    vec!["提交跳转到登录页或鉴权失败，确定未写入；登录后重跑同一答案".to_string()],
+                );
+                return fin! { ctx; profile_id; &run.id; &owner; prepared; now; f };
+            }
+            let mut f = fin_unknown("platform:submit_error", Some(run_next(&run.id)), warnings);
+            if code == ErrorCode::Unsupported {
+                f.status = WriteStatus::Failed;
+                f.intent_state = WriteIntentState::Failed;
+            }
+            fin! { ctx; profile_id; &run.id; &owner; prepared; now; f }
         }
     }
+}
+
+/// 平台接受了提交响应仍不算确认：只读回查作业列表/页面，确认后才置 submitted。
+#[allow(clippy::too_many_arguments)]
+async fn finish_after_accept_readback(
+    ctx: &mut Context,
+    platform: &Platform,
+    profile_id: i64,
+    course_keyword: &str,
+    prepared: &Prepared,
+    run_id: &str,
+    owner: &str,
+    receipt: &str,
+    now: i64,
+) -> Result<WriteResult, KernelError> {
+    let (verdict, source) = match readonly_verify(
+        platform,
+        &mut ctx.store,
+        profile_id,
+        course_keyword,
+        &prepared.target,
+    )
+    .await
+    {
+        Ok((verdict, source)) => (verdict, source),
+        Err(_) => (ReadonlyVerdict::Pending, "readonly:unavailable".to_string()),
+    };
+    let finish = match verdict {
+        ReadonlyVerdict::Submitted => {
+            fin_submitted(&source, vec![format!("{receipt}；只读回查确认已提交")])
+        }
+        ReadonlyVerdict::Pending if source == "readonly:unavailable" => fin_unknown(
+            "readonly:unavailable",
+            Some(run_next(run_id)),
+            vec![format!(
+                "{receipt}，但只读回查失败；不重放写请求，请只读回查"
+            )],
+        ),
+        ReadonlyVerdict::Pending => fin_unknown(
+            "platform:submit_unverified",
+            Some(run_next(run_id)),
+            vec![format!(
+                "{receipt}，但只读回查未确认提交；不重放写请求，请只读回查"
+            )],
+        ),
+    };
+    fin! { ctx; profile_id; run_id; owner; prepared; now; finish }
+}
+
+fn checkpoint_uploads(run: &Run) -> Result<Vec<UploadedArtifactRecord>, KernelError> {
+    let checkpoint = checkpoint_fields(run)?;
+    match checkpoint.get("uploaded_artifacts") {
+        None => Ok(Vec::new()),
+        Some(value) => serde_json::from_value(value.clone()).map_err(|err| {
+            KernelError::new(
+                ErrorCode::Internal,
+                format!("checkpoint 附件上传记录无法解析：{err}"),
+            )
+        }),
+    }
+}
+
+fn persist_upload_records(
+    ctx: &mut Context,
+    run_id: &str,
+    owner: &str,
+    records: &[UploadedArtifactRecord],
+    now: i64,
+) -> Result<(), KernelError> {
+    let tx = ctx.store.begin_immediate()?;
+    let run = run_in(&tx, run_id)?.ok_or_else(|| {
+        KernelError::new(ErrorCode::NotFound, format!("找不到 submit run：{run_id}"))
+    })?;
+    if run.state != RunState::Running {
+        return Err(KernelError::new(
+            ErrorCode::Conflict,
+            "submit run 当前状态不允许写入附件上传记录",
+        ));
+    }
+    let mut checkpoint = checkpoint_fields(&run)?;
+    let value = serde_json::to_value(records)
+        .map_err(|err| KernelError::internal(format!("附件上传记录序列化失败：{err}")))?;
+    checkpoint.insert("uploaded_artifacts".to_string(), value);
+    let raw = serde_json::to_string(&serde_json::Value::Object(checkpoint))
+        .map_err(|err| KernelError::internal(format!("附件上传 checkpoint 序列化失败：{err}")))?;
+    crate::kernel::runs::validate_checkpoint(&raw).map_err(KernelError::from)?;
+    let mut update = RunUpdate::from_run(&run);
+    update.checkpoint = &raw;
+    let changed = update_run_if_leased_in(&tx, run_id, RunState::Running, owner, &update, now)?;
+    if !changed {
+        return Err(KernelError::new(
+            ErrorCode::WriteUnknown,
+            "附件上传记录落库时租约已失效；请用 run resume 只读回查",
+        ));
+    }
+    tx.commit()
+        .map_err(crate::kernel::store::StoreError::from)?;
+    Ok(())
+}
+
+/// 真正 POST 前重拉作答页，用最新 UploadContext 上传附件并重建表单。
+async fn prepare_artifact_form(
+    ctx: &mut Context,
+    platform: &Platform,
+    profile_id: i64,
+    prepared: &Prepared,
+    run: &Run,
+    owner: &str,
+) -> Result<crate::proto::model::SubmitForm, KernelError> {
+    let access = ArtifactAccess::new(ctx, profile_id);
+    let pending = pending_artifacts(&prepared.validated, &access)?;
+    if pending.is_empty() {
+        return Ok(prepared.form.clone());
+    }
+    if prepared.task_url.trim().is_empty() {
+        return Err(KernelError::new(
+            ErrorCode::Internal,
+            "缺少作答页地址，无法上传附件",
+        ));
+    }
+    let question_set = prepared
+        .question_set
+        .as_ref()
+        .ok_or_else(|| KernelError::new(ErrorCode::Internal, "缺少题目集，无法上传附件"))?;
+    let lease = SubmitLeaseHeartbeat::new(ctx, &run.id, owner)?;
+    let fresh = await_upload_with_lease(
+        &lease,
+        platform.homework_work_page(&mut ctx.store, profile_id, prepared.task_url.clone()),
+    )
+    .await??
+    .ok_or_else(|| {
+        KernelError::new(
+            ErrorCode::Conflict,
+            "提交前重新拉取作答页失败：作业当前不可作答",
+        )
+    })?;
+    let fresh_set = build_question_set(Some(&fresh.page))?;
+    if fresh_set.questions != question_set.questions
+        || question_set_digest(&fresh_set) != prepared.question_set_digest
+    {
+        return Err(KernelError::new(
+            ErrorCode::ParseDrift,
+            "提交前重新拉取的题目集与已校验题目集不一致",
+        ));
+    }
+    let mut records = checkpoint_uploads(run)?;
+    let mut embeds = std::collections::BTreeMap::new();
+    for item in &pending {
+        lease.heartbeat()?;
+        let result = await_upload_with_lease(
+            &lease,
+            resolve_or_upload_artifact(
+                platform,
+                &mut ctx.store,
+                profile_id,
+                &fresh.upload,
+                &fresh.url,
+                item,
+                &mut records,
+                &access,
+            ),
+        )
+        .await;
+        let embed = match result {
+            Ok(Ok(embed)) => embed,
+            Ok(Err(err)) => {
+                let now = ctx.now();
+                let _ = persist_upload_records(ctx, &run.id, owner, &records, now);
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+        embeds.insert((item.owner.clone(), item.slot), embed);
+        let now = ctx.now();
+        persist_upload_records(ctx, &run.id, owner, &records, now)?;
+    }
+    let mut form =
+        fill_form_with_embeds(&fresh.form, &prepared.validated, question_set, &embeds)?.0;
+    if !prepared.form.work_times_enc.is_empty() {
+        form.set_work_times_enc(&prepared.form.work_times_enc);
+    }
+    Ok(form)
 }
 
 fn looks_already_submitted(msg: &str) -> bool {
@@ -534,6 +802,91 @@ struct Finish<'a> {
     warnings: Vec<String>,
     challenge: Option<xxt_core::contract::v2::ChallengeResponse>,
     response_intent: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_result(
+    prepared: &Prepared,
+    run_id: &str,
+    now: i64,
+    cursor: i64,
+    status: WriteStatus,
+    verification: (WriteVerificationState, &str),
+    intent_state: WriteIntentState,
+    challenge: Option<xxt_core::contract::v2::ChallengeResponse>,
+    next: Option<NextStep>,
+    warnings: Vec<String>,
+) -> WriteResult {
+    WriteResult {
+        schema_version: WriteResultVersion,
+        run_id: run_id.to_string(),
+        target: prepared.target.clone(),
+        business_key: prepared.business_key.clone(),
+        answer_set_digest: prepared.answer_set_digest.clone(),
+        status,
+        verification: WriteVerification {
+            state: verification.0,
+            source: verification.1.to_string(),
+        },
+        write_intent_state: intent_view(intent_state),
+        request: prepared.request.clone(),
+        challenge,
+        events_cursor: cursor,
+        updated_at: now,
+        next,
+        warnings,
+    }
+}
+
+fn terminal_update<'a>(
+    state: RunState,
+    checkpoint: &'a str,
+    result: &'a str,
+    attempts: i64,
+) -> RunUpdate<'a> {
+    RunUpdate {
+        state,
+        waiting_reason: None,
+        not_before: None,
+        checkpoint,
+        result: Some(result),
+        attempts,
+        lease_owner: None,
+        lease_until: None,
+    }
+}
+
+fn store_commit(tx: rusqlite::Transaction<'_>) -> Result<(), KernelError> {
+    tx.commit()
+        .map_err(crate::kernel::store::StoreError::from)
+        .map_err(KernelError::from)
+}
+
+fn store_commit_notify(tx: rusqlite::Transaction<'_>) -> Result<(), KernelError> {
+    store_commit(tx)?;
+    crate::kernel::events::notify_event_written();
+    Ok(())
+}
+
+fn update_reconciled(
+    tx: &rusqlite::Transaction<'_>,
+    current: &Run,
+    update: &RunUpdate<'_>,
+    now: i64,
+) -> Result<(), KernelError> {
+    let changed = if current.state == RunState::Running {
+        let owner = current.lease_owner.as_deref().unwrap_or("");
+        update_run_if_leased_in(tx, &current.id, RunState::Running, owner, update, now)?
+    } else {
+        update_run_if_state_in(tx, &current.id, current.state, update, now)?
+    };
+    if !changed {
+        return Err(KernelError::new(
+            ErrorCode::Conflict,
+            "submit run 状态已变化，请稍后重试只读回查",
+        ));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -582,41 +935,25 @@ fn finish_result(
         run_id
     );
     let response_ref = sha256_hex(response_ref.as_bytes());
-    let result = WriteResult {
-        schema_version: WriteResultVersion,
-        run_id: run_id.to_string(),
-        target: prepared.target.clone(),
-        business_key: prepared.business_key.clone(),
-        answer_set_digest: prepared.answer_set_digest.clone(),
-        status: finish.status,
-        verification: WriteVerification {
-            state: finish.verification,
-            source: finish.source.to_string(),
-        },
-        write_intent_state: intent_view(finish.intent_state),
-        request: prepared.request.clone(),
-        challenge: finish.challenge,
-        events_cursor: event.seq,
-        updated_at: now,
-        next: finish.next.clone(),
-        warnings: finish.warnings.clone(),
-    };
+    let result = submit_result(
+        prepared,
+        run_id,
+        now,
+        event.seq,
+        finish.status,
+        (finish.verification, finish.source),
+        finish.intent_state,
+        finish.challenge,
+        finish.next.clone(),
+        finish.warnings.clone(),
+    );
     let result_json = serialize_result(&result)?;
     let attempts = if finish.run_state == RunState::Failed {
         run.attempts.saturating_add(1)
     } else {
         run.attempts
     };
-    let update = RunUpdate {
-        state: finish.run_state,
-        waiting_reason: None,
-        not_before: None,
-        checkpoint: &run.checkpoint,
-        result: Some(result_json.as_str()),
-        attempts,
-        lease_owner: None,
-        lease_until: None,
-    };
+    let update = terminal_update(finish.run_state, &run.checkpoint, &result_json, attempts);
     let changed = update_run_if_leased_in(&tx, run_id, RunState::Running, owner, &update, now)?;
     if !changed {
         return Err(KernelError::new(
@@ -641,9 +978,7 @@ fn finish_result(
             now,
         )?;
     }
-    tx.commit()
-        .map_err(crate::kernel::store::StoreError::from)?;
-    crate::kernel::events::notify_event_written();
+    store_commit_notify(tx)?;
     Ok(result)
 }
 
@@ -764,6 +1099,7 @@ async fn handle_challenge(
                 match verify {
                     Ok(outcome) if outcome.verified => {
                         complete_challenge(ctx, &challenge.id, now)?;
+                        let access = ArtifactAccess::new(ctx, profile_id);
                         let refreshed = match prepare_submit(
                             platform,
                             &mut ctx.store,
@@ -772,6 +1108,7 @@ async fn handle_challenge(
                             item,
                             current.target.index,
                             &args.answers,
+                            &access,
                         )
                         .await
                         {
@@ -805,35 +1142,21 @@ async fn handle_challenge(
                             Ok(crate::proto::model::ValidationStatus::Ok)
                             | Ok(crate::proto::model::ValidationStatus::Warning)
                             | Ok(crate::proto::model::ValidationStatus::Skipped) => {
-                                match reserve_on_run(
-                                    ctx, profile_id, &refreshed, &run.id, &owner, next_now,
-                                )? {
-                                    Reserve::Existing(intent) => {
-                                        return reconcile_known_intent(
-                                            ctx,
-                                            platform,
-                                            profile_id,
-                                            course_keyword,
-                                            &refreshed.target,
-                                            &refreshed,
-                                            intent,
-                                        )
-                                        .await;
-                                    }
-                                    Reserve::Ready { run, owner } => {
-                                        return send_reserved(
-                                            ctx, platform, profile_id, &refreshed, run, owner,
-                                        )
-                                        .await;
-                                    }
-                                }
+                                return send_reserved(
+                                    ctx,
+                                    platform,
+                                    profile_id,
+                                    course_keyword,
+                                    &refreshed,
+                                    run.clone(),
+                                    owner.clone(),
+                                )
+                                .await;
                             }
                             Ok(crate::proto::model::ValidationStatus::NeedCaptcha) => {
                                 current = refreshed;
-                                initial_warning = Some(
-                                    "验证码已通过，但重新校验后平台再次要求验证；这不能证明未写入，继续按写意图处理"
-                                        .to_string(),
-                                );
+                                initial_warning =
+                                    Some("验证码已通过，但重新校验后平台再次要求验证；这不能证明未写入，继续按写意图处理".to_string());
                                 continue;
                             }
                             Ok(crate::proto::model::ValidationStatus::AccountAbnormal) => {
@@ -1079,6 +1402,92 @@ fn current_challenge_for_run(
     Ok(open.into_iter().next())
 }
 
+fn fix_next(hint: &str) -> NextStep {
+    NextStep::Fix {
+        hint: hint.to_string(),
+    }
+}
+
+fn run_next(run_id: &str) -> NextStep {
+    cmd_next(&["run", "resume", run_id])
+}
+
+fn fin_failed(source: &str, next: Option<NextStep>, warnings: Vec<String>) -> Finish<'_> {
+    Finish {
+        status: WriteStatus::Failed,
+        intent_state: WriteIntentState::Failed,
+        verification: WriteVerificationState::Pending,
+        source,
+        run_state: RunState::Failed,
+        next,
+        warnings,
+        challenge: None,
+        response_intent: true,
+    }
+}
+
+fn fin_failed_no_intent(source: &str, next: Option<NextStep>, warnings: Vec<String>) -> Finish<'_> {
+    let mut f = fin_failed(source, next, warnings);
+    f.response_intent = false;
+    f
+}
+
+fn fin_submitted(source: &str, warnings: Vec<String>) -> Finish<'_> {
+    Finish {
+        status: WriteStatus::Submitted,
+        intent_state: WriteIntentState::Confirmed,
+        verification: WriteVerificationState::Submitted,
+        source,
+        run_state: RunState::Done,
+        next: None,
+        warnings,
+        challenge: None,
+        response_intent: true,
+    }
+}
+
+fn fin_already_submitted() -> Finish<'static> {
+    Finish {
+        status: WriteStatus::AlreadySubmitted,
+        intent_state: WriteIntentState::Confirmed,
+        verification: WriteVerificationState::Submitted,
+        source: "platform:already_submitted",
+        run_state: RunState::Done,
+        next: None,
+        warnings: vec!["平台提示该作业已提交，未再次发出写请求".to_string()],
+        challenge: None,
+        response_intent: true,
+    }
+}
+
+fn fin_rejected(next: Option<NextStep>, warnings: Vec<String>) -> Finish<'static> {
+    Finish {
+        status: WriteStatus::Rejected,
+        intent_state: WriteIntentState::Failed,
+        verification: WriteVerificationState::Rejected,
+        source: "platform:submit_rejected",
+        run_state: RunState::Failed,
+        next,
+        warnings,
+        challenge: None,
+        response_intent: true,
+    }
+}
+
+fn fin_unknown(source: &str, next: Option<NextStep>, warnings: Vec<String>) -> Finish<'_> {
+    Finish {
+        status: WriteStatus::Unknown,
+        intent_state: WriteIntentState::Unknown,
+        verification: WriteVerificationState::Unknown,
+        source,
+        run_state: RunState::Failed,
+        next,
+        warnings,
+        challenge: None,
+        response_intent: true,
+    }
+}
+
 fn rerun_next(course_keyword: &str, index: u32) -> NextStep {
     NextStep::Command {
         command: vec![
@@ -1128,25 +1537,21 @@ fn finalize_handoff(
         now,
     )
     .map_err(KernelError::from)?;
-    let result = WriteResult {
-        schema_version: WriteResultVersion,
-        run_id: run_id.to_string(),
-        target: prepared.target.clone(),
-        business_key: prepared.business_key.clone(),
-        answer_set_digest: prepared.answer_set_digest.clone(),
-        status: WriteStatus::ChallengeRequired,
-        verification: WriteVerification {
-            state: WriteVerificationState::Pending,
-            source: "platform:challenge_pending".to_string(),
-        },
-        write_intent_state: WriteIntentStateView::Intent,
-        request: prepared.request.clone(),
-        challenge: challenge_response,
-        events_cursor: event.seq,
-        updated_at: now,
-        next: Some(rerun),
+    let result = submit_result(
+        prepared,
+        run_id,
+        now,
+        event.seq,
+        WriteStatus::ChallengeRequired,
+        (
+            WriteVerificationState::Pending,
+            "platform:challenge_pending",
+        ),
+        WriteIntentState::Intent,
+        challenge_response,
+        Some(rerun),
         warnings,
-    };
+    );
     let result_json = serialize_result(&result)?;
     let update = RunUpdate {
         state: RunState::Failed,
@@ -1165,9 +1570,7 @@ fn finalize_handoff(
             "submit run 租约已失效，无法记录挑战失败状态",
         ));
     }
-    tx.commit()
-        .map_err(crate::kernel::store::StoreError::from)?;
-    crate::kernel::events::notify_event_written();
+    store_commit_notify(tx)?;
     Ok(result)
 }
 
@@ -1274,6 +1677,9 @@ fn prepared_from_checkpoint(run: &Run) -> Result<Prepared, KernelError> {
             page_enc: String::new(),
             slots: Vec::new(),
         },
+        validated: Vec::new(),
+        question_set: None,
+        task_url: String::new(),
     })
 }
 
@@ -1347,28 +1753,22 @@ async fn reconcile_known_intent(
                     return Ok(result);
                 }
             }
-            Ok(WriteResult {
-                schema_version: WriteResultVersion,
-                run_id: run.id,
-                target: prepared.target.clone(),
-                business_key: prepared.business_key.clone(),
-                answer_set_digest: prepared.answer_set_digest.clone(),
-                status: WriteStatus::Rejected,
-                verification: WriteVerification {
-                    state: WriteVerificationState::Rejected,
-                    source: "platform:submit_rejected".to_string(),
-                },
-                write_intent_state: WriteIntentStateView::Failed,
-                request: prepared.request.clone(),
-                challenge: None,
-                events_cursor: crate::kernel::events::latest_seq(&ctx.store, profile_id)
-                    .map_err(KernelError::from)?,
-                updated_at: now,
-                next: Some(NextStep::Fix {
+            let cursor = crate::kernel::events::latest_seq(&ctx.store, profile_id)
+                .map_err(KernelError::from)?;
+            Ok(submit_result(
+                prepared,
+                &run.id,
+                now,
+                cursor,
+                WriteStatus::Rejected,
+                (WriteVerificationState::Rejected, "platform:submit_rejected"),
+                WriteIntentState::Failed,
+                None,
+                Some(NextStep::Fix {
                     hint: "修正答案后重新运行 xxt homework submit".to_string(),
                 }),
-                warnings: vec!["平台曾拒绝该提交，未重放写请求".to_string()],
-            })
+                vec!["平台曾拒绝该提交，未重放写请求".to_string()],
+            ))
         }
         (WriteIntentState::Confirmed, ReadonlyVerdict::Pending) => {
             // confirmed 必须有可返回的原结果；无法恢复时仍不发写请求。
@@ -1377,26 +1777,20 @@ async fn reconcile_known_intent(
                     return Ok(result);
                 }
             }
-            Ok(WriteResult {
-                schema_version: WriteResultVersion,
-                run_id: run.id,
-                target: prepared.target.clone(),
-                business_key: prepared.business_key.clone(),
-                answer_set_digest: prepared.answer_set_digest.clone(),
-                status: WriteStatus::AlreadySubmitted,
-                verification: WriteVerification {
-                    state: WriteVerificationState::Submitted,
-                    source: "write_intent:confirmed".to_string(),
-                },
-                write_intent_state: WriteIntentStateView::Confirmed,
-                request: prepared.request.clone(),
-                challenge: None,
-                events_cursor: crate::kernel::events::latest_seq(&ctx.store, profile_id)
-                    .map_err(KernelError::from)?,
-                updated_at: now,
-                next: None,
-                warnings: vec!["业务键已确认提交，未再次发出写请求".to_string()],
-            })
+            let cursor = crate::kernel::events::latest_seq(&ctx.store, profile_id)
+                .map_err(KernelError::from)?;
+            Ok(submit_result(
+                prepared,
+                &run.id,
+                now,
+                cursor,
+                WriteStatus::AlreadySubmitted,
+                (WriteVerificationState::Submitted, "write_intent:confirmed"),
+                WriteIntentState::Confirmed,
+                None,
+                None,
+                vec!["业务键已确认提交，未再次发出写请求".to_string()],
+            ))
         }
     }
 }
@@ -1435,53 +1829,26 @@ fn confirm_reconciled(
         now,
     )
     .map_err(KernelError::from)?;
-    let result = WriteResult {
-        schema_version: WriteResultVersion,
-        run_id: current.id.clone(),
-        target: prepared.target.clone(),
-        business_key: prepared.business_key.clone(),
-        answer_set_digest: prepared.answer_set_digest.clone(),
-        status: WriteStatus::AlreadySubmitted,
-        verification: WriteVerification {
-            state: WriteVerificationState::Submitted,
-            source: source.to_string(),
-        },
-        write_intent_state: WriteIntentStateView::Confirmed,
-        request: prepared.request.clone(),
-        challenge: None,
-        events_cursor: event.seq,
-        updated_at: now,
-        next: None,
-        warnings: vec!["只读回查确认已提交，未重放写请求".to_string()],
-    };
+    let result = submit_result(
+        prepared,
+        &current.id,
+        now,
+        event.seq,
+        WriteStatus::AlreadySubmitted,
+        (WriteVerificationState::Submitted, source),
+        WriteIntentState::Confirmed,
+        None,
+        None,
+        vec!["只读回查确认已提交，未重放写请求".to_string()],
+    );
     let result_json = serialize_result(&result)?;
     let checkpoint = if prepared.form.fields.is_empty() {
         current.checkpoint.clone()
     } else {
         checkpoint_json(prepared, source).unwrap_or_else(|_| current.checkpoint.clone())
     };
-    let update = RunUpdate {
-        state: RunState::Done,
-        waiting_reason: None,
-        not_before: None,
-        checkpoint: &checkpoint,
-        result: Some(result_json.as_str()),
-        attempts: current.attempts,
-        lease_owner: None,
-        lease_until: None,
-    };
-    let changed = if current.state == RunState::Running {
-        let owner = current.lease_owner.as_deref().unwrap_or("");
-        update_run_if_leased_in(&tx, &current.id, RunState::Running, owner, &update, now)?
-    } else {
-        update_run_if_state_in(&tx, &current.id, current.state, &update, now)?
-    };
-    if !changed {
-        return Err(KernelError::new(
-            ErrorCode::Conflict,
-            "submit run 状态已变化，请稍后重试只读回查",
-        ));
-    }
+    let update = terminal_update(RunState::Done, &checkpoint, &result_json, current.attempts);
+    update_reconciled(&tx, &current, &update, now)?;
     if intent.state != WriteIntentState::Confirmed {
         resolve_reconcile_in(
             &tx,
@@ -1492,9 +1859,7 @@ fn confirm_reconciled(
             now,
         )?;
     }
-    tx.commit()
-        .map_err(crate::kernel::store::StoreError::from)?;
-    crate::kernel::events::notify_event_written();
+    store_commit_notify(tx)?;
     Ok(result)
 }
 
@@ -1539,48 +1904,26 @@ fn unknown_reconciled(
     )
     .map_err(KernelError::from)?;
     let response_ref = sha256_hex(format!("unknown:{}:{}", current.id, source).as_bytes());
-    let result = WriteResult {
-        schema_version: WriteResultVersion,
-        run_id: current.id.clone(),
-        target: prepared.target.clone(),
-        business_key: prepared.business_key.clone(),
-        answer_set_digest: prepared.answer_set_digest.clone(),
-        status: WriteStatus::Unknown,
-        verification: WriteVerification {
-            state: WriteVerificationState::Unknown,
-            source: source.to_string(),
-        },
-        write_intent_state: WriteIntentStateView::Unknown,
-        request: prepared.request.clone(),
-        challenge: None,
-        events_cursor: event.seq,
-        updated_at: now,
-        next: Some(next),
-        warnings: vec!["只读回查未确认提交；不重放写请求".to_string()],
-    };
+    let result = submit_result(
+        prepared,
+        &current.id,
+        now,
+        event.seq,
+        WriteStatus::Unknown,
+        (WriteVerificationState::Unknown, source),
+        WriteIntentState::Unknown,
+        None,
+        Some(next),
+        vec!["只读回查未确认提交；不重放写请求".to_string()],
+    );
     let result_json = serialize_result(&result)?;
-    let update = RunUpdate {
-        state: RunState::Failed,
-        waiting_reason: None,
-        not_before: None,
-        checkpoint: &current.checkpoint,
-        result: Some(result_json.as_str()),
-        attempts: current.attempts.saturating_add(1),
-        lease_owner: None,
-        lease_until: None,
-    };
-    let changed = if current.state == RunState::Running {
-        let owner = current.lease_owner.as_deref().unwrap_or("");
-        update_run_if_leased_in(&tx, &current.id, RunState::Running, owner, &update, now)?
-    } else {
-        update_run_if_state_in(&tx, &current.id, current.state, &update, now)?
-    };
-    if !changed {
-        return Err(KernelError::new(
-            ErrorCode::Conflict,
-            "submit run 状态已变化，请稍后重试只读回查",
-        ));
-    }
+    let update = terminal_update(
+        RunState::Failed,
+        &current.checkpoint,
+        &result_json,
+        current.attempts.saturating_add(1),
+    );
+    update_reconciled(&tx, &current, &update, now)?;
     if intent.state == WriteIntentState::Intent {
         resolve_reconcile_in(
             &tx,
@@ -1591,9 +1934,7 @@ fn unknown_reconciled(
             now,
         )?;
     }
-    tx.commit()
-        .map_err(crate::kernel::store::StoreError::from)?;
-    crate::kernel::events::notify_event_written();
+    store_commit_notify(tx)?;
     Ok(result)
 }
 
@@ -1695,6 +2036,9 @@ pub async fn resume_submit_run_for_profile(
             page_enc: String::new(),
             slots: Vec::new(),
         },
+        validated: Vec::new(),
+        question_set: None,
+        task_url: String::new(),
     };
     reconcile_known_intent(
         ctx,

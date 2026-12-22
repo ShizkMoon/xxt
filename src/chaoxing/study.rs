@@ -1,19 +1,8 @@
-//! `Platform` 的 study 侧出网方法：章节目录 → 任务卡 → 媒体元数据 → 进度上报。
-//!
-//! 全部走 `Platform::with_session`（Gate Permit 在 `GateTransport` 里取），packs 拿不到
-//! 裸 HTTP 客户端。请求形状只复用已取证链：
-//! - 章节目录 `mooc2-ans/mycourse/studentcourse?courseid&clazzid&vc=1&cpi`（探针同口径）；
-//! - 任务卡 `mooc-ans/knowledge/cards?clazzid&courseid&knowledgeid&num&ut=s&cpi&v=2025-0424-1038-3&mooc2=1`
-//!   （参考 `chaoxing/api/base.py:616-640`：`num` 0..6 累加、按卡去重；响应「章节未开放」fail-closed）；
-//! - 媒体元数据 `ananas/status/{objectid}?k={fid}&flag=normal`，必须带任务卡 Referer；
-//!   仅主 host 明确不可用时改试 `mooc1-api` 备选（带 `_dc`）；
-//! - 进度上报 `multimedia/log/a/{cpi}/{dtoken}` 单发不重放（`send_once`）；
-//! - 文档/阅读任务点完成上报 `ananas/job/document`、`ananas/job/readv2` 单发不重放。
-
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use super::require_profile;
 use crate::chaoxing::platform::{proto_error_to_kernel, Platform};
 use crate::kernel::error::{ErrorCode, KernelError};
 use crate::kernel::store::Store;
@@ -27,7 +16,6 @@ use crate::proto::transport::{
     is_antispider_response, is_login_location, is_login_page, Method, Request, Response, Transport,
 };
 
-/// 单次状态查询（不带读退避）：只用于只读 `ananas/status` 主备切换。
 async fn media_status_once<T: Transport>(
     session: &mut crate::proto::session::Session<T>,
     url: &str,
@@ -56,7 +44,6 @@ async fn media_status_once<T: Transport>(
     Ok(response)
 }
 
-/// 明确的连接层主机不可用；超时/重置等不确定失败不在此列（不重试、不切备选）。
 fn host_unavailable_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     if lower.contains("timed out") || lower.contains("timeout") || lower.contains("超时") {
@@ -84,14 +71,10 @@ fn epoch_ms() -> u128 {
         .unwrap_or(0)
 }
 
-/// 单章节任务卡聚合上限。超过上限时发现阶段返回 `Conflict`，不截断。
 pub const MAX_KNOWLEDGE_CARDS: usize = 256;
 
-/// 单个任务卡页面等待期间的续租间隔；必须明显小于 worker 租约 15 s。
 const PAGE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 
-/// 在等待一次请求完成期间周期性调用 `heartbeat`；请求完成/出错/被取消时
-/// 立即返回并释放 ticker，不派生后台任务。心跳失败会取消请求并原样返回错误。
 async fn await_with_heartbeat<T, E, F>(
     request: impl Future<Output = Result<T, E>>,
     heartbeat: &mut F,
@@ -113,12 +96,10 @@ where
     }
 }
 
-/// 任务卡地址（同时作为 `ananas/status` 的 Referer）。参数顺序照探针已取证调用。
 pub fn knowledge_cards_url(course: &Course, knowledge_id: &str) -> String {
     knowledge_cards_url_page(course, knowledge_id, 0)
 }
 
-/// 指定页 `num` 的任务卡地址；`num` 取 `0..=KNOWLEDGE_CARDS_MAX_NUM`。
 pub fn knowledge_cards_url_page(course: &Course, knowledge_id: &str, num: u8) -> String {
     format!(
         "{}?clazzid={}&courseid={}&knowledgeid={}&num={}&ut=s&cpi={}&v={}&mooc2=1",
@@ -132,18 +113,15 @@ pub fn knowledge_cards_url_page(course: &Course, knowledge_id: &str, num: u8) ->
     )
 }
 
-/// 一次文档任务点完成上报的输入。`knowledge_id` 是章节节点 id（`nodeId_<id>-`）。
 pub struct DocumentJobRequest<'a> {
     pub clazz_id: &'a str,
     pub course_id: &'a str,
     pub knowledge_id: &'a str,
     pub job_id: &'a str,
     pub jtoken: &'a str,
-    /// `_dc` 毫秒时间戳，由调用方从时钟传入（测试可注入）。
     pub now_ms: u128,
 }
 
-/// 一次阅读任务点完成上报的输入。
 pub struct ReadingJobRequest<'a> {
     pub clazz_id: &'a str,
     pub course_id: &'a str,
@@ -152,7 +130,6 @@ pub struct ReadingJobRequest<'a> {
     pub jtoken: &'a str,
 }
 
-/// 一次媒体进度上报的全部输入。`user_id` 由平台从 profile 读取，不经过调用方。
 pub struct MediaReportRequest<'a> {
     pub prefix: MediaLogPrefix,
     pub cpi: &'a str,
@@ -167,19 +144,13 @@ pub struct MediaReportRequest<'a> {
     pub isdrag: u8,
     pub other_info: &'a str,
     pub dtype: &'a str,
-    /// 卡片 `rt`（`property.rt` / `otherInfo -rt_d|-rt_1`）；`None` 回落 0.9。
     pub rt: Option<&'a str>,
-    /// 卡片 `attDuration`；有值才发。
     pub att_duration: Option<&'a str>,
-    /// 卡片 `attDurationEnc`；有值才发。
     pub att_duration_enc: Option<&'a str>,
-    /// 卡片 `videoFaceCaptureEnc`；为空也发空值参数。
     pub video_face_capture_enc: Option<&'a str>,
-    /// `_t` 毫秒时间戳，由调用方从时钟传入（测试可注入）。
     pub now_ms: u128,
 }
 
-/// 请求单页任务卡并完成解析；每页请求前与请求等待期间都续租。
 async fn fetch_knowledge_cards_page<F>(
     session: &mut crate::proto::session::Session<crate::chaoxing::transport::GateTransport>,
     course: &Course,
@@ -193,19 +164,11 @@ where
     F: FnMut() -> Result<(), KernelError>,
 {
     heartbeat()?;
-    let query = vec![
-        ("clazzid".to_string(), course.clazzid.clone()),
-        ("courseid".to_string(), course.courseid.clone()),
-        ("knowledgeid".to_string(), knowledge_id.to_owned()),
-        ("num".to_string(), num.to_string()),
-        ("ut".to_string(), "s".to_string()),
-        ("cpi".to_string(), course.cpi.clone()),
-        (
-            "v".to_string(),
-            endpoints::KNOWLEDGE_CARDS_VERSION.to_string(),
-        ),
-        ("mooc2".to_string(), "1".to_string()),
-    ];
+    let query = pairs! {
+        "clazzid" => &course.clazzid, "courseid" => &course.courseid, "knowledgeid" => knowledge_id,
+        "num" => num, "ut" => "s", "cpi" => &course.cpi, "v" => endpoints::KNOWLEDGE_CARDS_VERSION,
+        "mooc2" => "1",
+    };
     let response = await_with_heartbeat(
         session.call_url(
             Method::Get,
@@ -222,7 +185,6 @@ where
 }
 
 impl Platform {
-    /// 章节目录页里的全部 `knowledgeid`（按页面顺序去重）。
     pub async fn chapter_knowledge_ids(
         &self,
         store: &mut Store,
@@ -237,7 +199,6 @@ impl Platform {
             .collect())
     }
 
-    /// 章节目录条目及其完成状态；只采信页面明确标记，未见标记保持 `Unknown`。
     pub async fn chapter_entries(
         &self,
         store: &mut Store,
@@ -251,12 +212,10 @@ impl Platform {
             "读取章节目录",
             move |session, phone| {
                 Box::pin(async move {
-                    let query = vec![
-                        ("courseid".to_string(), course.courseid.clone()),
-                        ("clazzid".to_string(), course.clazzid.clone()),
-                        ("vc".to_string(), "1".to_string()),
-                        ("cpi".to_string(), course.cpi.clone()),
-                    ];
+                    let query = pairs! {
+                        "courseid" => &course.courseid, "clazzid" => &course.clazzid,
+                        "vc" => "1", "cpi" => &course.cpi,
+                    };
                     let response = session
                         .call_url(Method::Get, endpoints::CHAPTER.url.to_owned(), query, None)
                         .await
@@ -270,10 +229,6 @@ impl Platform {
         .await
     }
 
-    /// 拉取一个章节的完整任务卡：`num` 0..=6 全量逐页请求，按卡片唯一键去重；
-    /// 连续空页/占位页/重复页都不作为结束信号，平台没有可靠的结束信号。
-    /// 唯一卡超过 [`MAX_KNOWLEDGE_CARDS`] 时返回 `Conflict`，不截断；响应「章节未开放」
-    /// 由解析层 fail-closed 成错误，立即停止翻页。
     pub async fn knowledge_cards(
         &self,
         store: &mut Store,
@@ -285,8 +240,6 @@ impl Platform {
             .await
     }
 
-    /// 同 [`Self::knowledge_cards`]，但每页请求前后调用 `heartbeat`（用于长翻页期间续租）。
-    /// `heartbeat` 返回错误时立即停止翻页并把错误带回调用方，不继续请求后续页。
     pub async fn knowledge_cards_with_heartbeat<F>(
         &self,
         store: &mut Store,
@@ -304,8 +257,6 @@ impl Platform {
         Ok(pages.into_iter().map(|(card, _)| card).collect())
     }
 
-    /// 同 [`Self::knowledge_cards_with_heartbeat`]，但保留每张卡来自的页号 `num`，
-    /// 供后续回查直接命中来源页，避免整章重扫。
     pub async fn knowledge_cards_with_pages<F>(
         &self,
         store: &mut Store,
@@ -368,7 +319,6 @@ impl Platform {
         .await
     }
 
-    /// 只请求一个任务卡页面（无语义化续租），用于已记录来源页的定向回查。
     pub async fn knowledge_cards_page(
         &self,
         store: &mut Store,
@@ -388,7 +338,6 @@ impl Platform {
         .await
     }
 
-    /// 只请求一个任务卡页面，并在请求等待期间续租。
     pub async fn knowledge_cards_page_with_heartbeat<F>(
         &self,
         store: &mut Store,
@@ -432,9 +381,6 @@ impl Platform {
         .await
     }
 
-    /// `ananas/status/{objectid}?k={fid}&flag=normal`，带任务卡 Referer。
-    /// 主 host 明确不可用（404/405/连接拒绝）时改试 `mooc1-api` 备选（附 `_dc`）；
-    /// 只读单次尝试，不因超时/5xx 等不确定失败重试或切主机。
     pub async fn media_status(
         &self,
         store: &mut Store,
@@ -442,15 +388,7 @@ impl Platform {
         object_id: &str,
         referer: &str,
     ) -> Result<MediaStatus, KernelError> {
-        let fid = store
-            .profile(profile_id)?
-            .ok_or_else(|| {
-                KernelError::new(
-                    crate::kernel::error::ErrorCode::NotFound,
-                    format!("找不到 profile：{profile_id}"),
-                )
-            })?
-            .fid;
+        let fid = require_profile(store, profile_id)?.fid;
         let object_id = object_id.to_owned();
         let referer = referer.to_owned();
         self.with_session(
@@ -459,10 +397,7 @@ impl Platform {
             "读取媒体元数据",
             move |session, phone| {
                 Box::pin(async move {
-                    let params = vec![
-                        ("k".to_string(), fid),
-                        ("flag".to_string(), "normal".to_string()),
-                    ];
+                    let params = pairs! { "k" => fid, "flag" => "normal" };
                     let primary_url = endpoints::media_status_url(&object_id);
                     let primary =
                         media_status_once(session, &primary_url, params.clone(), &referer).await;
@@ -494,7 +429,6 @@ impl Platform {
         .await
     }
 
-    /// 发一次文档任务点完成上报（单发，不重放）。返回原始响应，状态分类留给 worker。
     pub async fn document_job(
         &self,
         store: &mut Store,
@@ -513,14 +447,10 @@ impl Platform {
             "上报文档任务点",
             move |session, phone| {
                 Box::pin(async move {
-                    let query = vec![
-                        ("jobid".to_string(), job_id),
-                        ("knowledgeid".to_string(), knowledge_id),
-                        ("courseid".to_string(), course_id),
-                        ("clazzid".to_string(), clazz_id),
-                        ("jtoken".to_string(), jtoken),
-                        ("_dc".to_string(), now_ms.to_string()),
-                    ];
+                    let query = pairs! {
+                        "jobid" => job_id, "knowledgeid" => knowledge_id, "courseid" => course_id,
+                        "clazzid" => clazz_id, "jtoken" => jtoken, "_dc" => now_ms,
+                    };
                     let request = Request {
                         method: Method::Get,
                         url: endpoints::DOCUMENT_JOB.url.to_owned(),
@@ -538,7 +468,6 @@ impl Platform {
         .await
     }
 
-    /// 发一次阅读任务点完成上报（单发，不重放）。返回原始响应，状态分类留给 worker。
     pub async fn reading_job(
         &self,
         store: &mut Store,
@@ -556,13 +485,10 @@ impl Platform {
             "上报阅读任务点",
             move |session, phone| {
                 Box::pin(async move {
-                    let query = vec![
-                        ("jobid".to_string(), job_id),
-                        ("knowledgeid".to_string(), knowledge_id),
-                        ("jtoken".to_string(), jtoken),
-                        ("courseid".to_string(), course_id),
-                        ("clazzid".to_string(), clazz_id),
-                    ];
+                    let query = pairs! {
+                        "jobid" => job_id, "knowledgeid" => knowledge_id, "jtoken" => jtoken,
+                        "courseid" => course_id, "clazzid" => clazz_id,
+                    };
                     let request = Request {
                         method: Method::Get,
                         url: endpoints::READ_JOB.url.to_owned(),
@@ -580,22 +506,13 @@ impl Platform {
         .await
     }
 
-    /// 发一次媒体进度上报（单发，不重放）。返回原始响应，状态分类留给 worker。
     pub async fn media_report(
         &self,
         store: &mut Store,
         profile_id: i64,
         report: MediaReportRequest<'_>,
     ) -> Result<Response, KernelError> {
-        let uid = store
-            .profile(profile_id)?
-            .ok_or_else(|| {
-                KernelError::new(
-                    crate::kernel::error::ErrorCode::NotFound,
-                    format!("找不到 profile：{profile_id}"),
-                )
-            })?
-            .uid;
+        let uid = require_profile(store, profile_id)?.uid;
         let prefix = report.prefix;
         let cpi = report.cpi.to_owned();
         let dtoken = report.dtoken.to_owned();

@@ -24,7 +24,8 @@ use crate::kernel::waiter::{TokioWaiter, Waiter};
 use crate::packs::study::state::random_token_hex;
 
 use super::resume::{
-    answer_required, dispatch_active, ensure_bound_challenge_cleared, fresh_status, map_lease_error,
+    answer_required, dispatch_active, ensure_bound_challenge_cleared, fresh_status,
+    map_lease_error, waiting_answer_unknown_reconcilable,
 };
 
 /// 按 kind 调度的执行器缝：生产用 [`PackExecutor`]，测试可注入记录 / 阻塞型实现。
@@ -116,6 +117,12 @@ pub async fn run_worker_with_owner(
     let profile_id = run.profile_id;
     let now = ctx.now();
     let owner = owner.to_string();
+
+    if run.state == StoreRunState::Waiting
+        && waiting_answer_unknown_reconcilable(ctx, profile_id, &run)?
+    {
+        return crate::packs::study::resume_study_run(ctx, profile_id, run_id).await;
+    }
 
     match run.state {
         StoreRunState::Done

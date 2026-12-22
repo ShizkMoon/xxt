@@ -1,19 +1,12 @@
 //! CLI 输入侧：`--input` JSON 读取、密码读取、profile 解析。
 
-use std::io::{BufRead, IsTerminal as _, Read, Write};
-use std::path::Path;
-
-use serde_json::Value;
-
 use crate::kernel::error::{ErrorCode, KernelError};
 use crate::kernel::store::{Profile, Store};
-
-/// 非 TTY 密码首行的读取上限（字节）：只读首行，管道未关闭也立即返回。
+use serde_json::Value;
+use std::io::{BufRead, IsTerminal as _, Read, Write};
+use std::path::Path;
 const MAX_PASSWORD_BYTES: u64 = 1024;
-/// TTY 密码提示（写 stderr；密码本身不回显）。
 const PASSWORD_PROMPT: &str = "密码: ";
-
-/// 读取 `--input <file|->` 的 JSON；文件不存在/不可读与 JSON 语法错误都返回 `KernelError`。
 pub fn read_json_input(spec: &str) -> Result<Value, KernelError> {
     let text = if spec == "-" {
         let mut text = String::new();
@@ -36,8 +29,6 @@ pub fn read_json_input(spec: &str) -> Result<Value, KernelError> {
         )
     })
 }
-
-/// 从 stdin 读取密码：TTY 隐藏回显；非 TTY 只读首行。密码不进 argv 与错误。
 pub fn read_password() -> Result<String, KernelError> {
     let password = if std::io::stdin().is_terminal() {
         read_password_tty()?
@@ -49,15 +40,11 @@ pub fn read_password() -> Result<String, KernelError> {
     }
     Ok(password)
 }
-
-/// 推断密码读取时用于关闭/恢复回显的守卫。
 #[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
 trait EchoGuard {
     fn disable(&mut self) -> Result<(), KernelError>;
     fn restore(&mut self);
 }
-
-/// 密码输入核心流程：先写提示到 stderr，关闭回显，只读一行，随后恢复回显。
 #[cfg_attr(not(any(unix, test)), allow(dead_code))]
 fn read_password_tty_with<R: BufRead, W: Write, G: EchoGuard>(
     reader: &mut R,
@@ -81,7 +68,6 @@ fn read_password_tty_with<R: BufRead, W: Write, G: EchoGuard>(
     })?;
     Ok(strip_line_ending(line))
 }
-
 fn strip_line_ending(mut text: String) -> String {
     if text.ends_with('\n') {
         text.pop();
@@ -93,13 +79,11 @@ fn strip_line_ending(mut text: String) -> String {
     }
     text
 }
-
 fn read_password_pipe() -> Result<String, KernelError> {
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
     read_password_from_pipe(&mut reader)
 }
-
 fn read_password_from_pipe<R: BufRead>(reader: &mut R) -> Result<String, KernelError> {
     let mut limited = reader.take(MAX_PASSWORD_BYTES);
     let mut bytes = Vec::new();
@@ -107,48 +91,39 @@ fn read_password_from_pipe<R: BufRead>(reader: &mut R) -> Result<String, KernelE
         KernelError::new(ErrorCode::InputMissing, format!("读取 stdin 失败：{err}"))
     })?;
     if bytes.len() as u64 >= MAX_PASSWORD_BYTES && !bytes.ends_with(b"\n") {
-        return Err(KernelError::invalid_args(format!(
-            "密码行超过 {MAX_PASSWORD_BYTES} 字节上限"
-        )));
+        fail! { KernelError::invalid_args(format! ("密码行超过 {MAX_PASSWORD_BYTES} 字节上限"),) };
     }
     let text = String::from_utf8(bytes)
         .map_err(|_| KernelError::new(ErrorCode::InputMissing, "密码不是合法 UTF-8"))?;
     Ok(strip_line_ending(text))
 }
-
 #[cfg(unix)]
 mod unix_termios {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, Ordering};
-
     const STDIN_FD: i32 = 0;
     const TCSANOW: i32 = 0;
     const SIGHUP: i32 = 1;
     const SIGINT: i32 = 2;
     const SIGTERM: i32 = 15;
     const SIGNALS: [i32; 3] = [SIGHUP, SIGINT, SIGTERM];
-
     #[repr(C, align(16))]
     #[derive(Clone, Copy)]
     pub struct TermiosState([u8; 256]);
-
     impl TermiosState {
         pub const fn zeroed() -> Self {
             Self([0; 256])
         }
     }
-
     extern "C" {
         fn tcgetattr(fd: i32, termios: *mut c_void) -> i32;
         fn tcsetattr(fd: i32, optional_actions: i32, termios: *const c_void) -> i32;
         fn signal(signum: i32, handler: usize) -> usize;
         fn raise(signum: i32) -> i32;
     }
-
     static mut SAVED_TERMIOS: TermiosState = TermiosState::zeroed();
     static mut PREV_HANDLERS: [usize; 3] = [0; 3];
     static ACTIVE: AtomicBool = AtomicBool::new(false);
-
     extern "C" fn restore_and_reraise(signum: i32) {
         unsafe {
             if ACTIVE.swap(false, Ordering::SeqCst) {
@@ -163,24 +138,20 @@ mod unix_termios {
             raise(signum);
         }
     }
-
     pub fn save() -> Option<TermiosState> {
         let mut state = TermiosState::zeroed();
         let state_ptr = std::ptr::addr_of_mut!(state).cast::<c_void>();
         (unsafe { tcgetattr(STDIN_FD, state_ptr) } == 0).then_some(state)
     }
-
     pub fn restore(state: &TermiosState) {
         let state_ptr = std::ptr::addr_of!(state).cast::<c_void>();
         unsafe {
             tcsetattr(STDIN_FD, TCSANOW, state_ptr);
         }
     }
-
     pub struct SignalGuard {
         installed: bool,
     }
-
     impl SignalGuard {
         pub fn install(state: &TermiosState) -> Self {
             unsafe {
@@ -193,7 +164,6 @@ mod unix_termios {
             Self { installed: true }
         }
     }
-
     impl Drop for SignalGuard {
         fn drop(&mut self) {
             if self.installed {
@@ -207,7 +177,6 @@ mod unix_termios {
         }
     }
 }
-
 #[cfg(unix)]
 struct UnixEchoGuard {
     saved_stty: String,
@@ -215,7 +184,6 @@ struct UnixEchoGuard {
     signal_guard: Option<unix_termios::SignalGuard>,
     restored: bool,
 }
-
 #[cfg(unix)]
 impl UnixEchoGuard {
     fn new() -> Result<Self, KernelError> {
@@ -241,7 +209,6 @@ impl UnixEchoGuard {
         })
     }
 }
-
 #[cfg(unix)]
 impl EchoGuard for UnixEchoGuard {
     fn disable(&mut self) -> Result<(), KernelError> {
@@ -259,7 +226,6 @@ impl EchoGuard for UnixEchoGuard {
             }
         }
     }
-
     fn restore(&mut self) {
         if self.restored {
             return;
@@ -276,14 +242,12 @@ impl EchoGuard for UnixEchoGuard {
         self.signal_guard.take();
     }
 }
-
 #[cfg(unix)]
 impl Drop for UnixEchoGuard {
     fn drop(&mut self) {
         self.restore();
     }
 }
-
 #[cfg(unix)]
 fn read_password_tty() -> Result<String, KernelError> {
     let mut guard = UnixEchoGuard::new()?;
@@ -293,7 +257,6 @@ fn read_password_tty() -> Result<String, KernelError> {
     let mut err = stderr.lock();
     read_password_tty_with(&mut reader, &mut err, &mut guard)
 }
-
 #[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
@@ -308,20 +271,17 @@ extern "system" {
         lp_reserved: *mut std::ffi::c_void,
     ) -> i32;
 }
-
 #[cfg(windows)]
 struct WindowsEchoGuard {
     handle: *mut std::ffi::c_void,
     mode: u32,
     restored: bool,
 }
-
 #[cfg(windows)]
 impl WindowsEchoGuard {
     const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
     const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
     const ENABLE_ECHO_INPUT: u32 = 0x0004;
-
     fn new() -> Result<Self, KernelError> {
         let handle = unsafe { GetStdHandle(Self::STD_INPUT_HANDLE) };
         let mut mode = 0u32;
@@ -335,7 +295,6 @@ impl WindowsEchoGuard {
         })
     }
 }
-
 #[cfg(windows)]
 impl EchoGuard for WindowsEchoGuard {
     fn disable(&mut self) -> Result<(), KernelError> {
@@ -345,7 +304,6 @@ impl EchoGuard for WindowsEchoGuard {
         }
         Ok(())
     }
-
     fn restore(&mut self) {
         if self.restored {
             return;
@@ -356,19 +314,16 @@ impl EchoGuard for WindowsEchoGuard {
         }
     }
 }
-
 #[cfg(windows)]
 impl Drop for WindowsEchoGuard {
     fn drop(&mut self) {
         self.restore();
     }
 }
-
 #[cfg(windows)]
 fn read_password_tty() -> Result<String, KernelError> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStringExt;
-
     let mut guard = WindowsEchoGuard::new()?;
     {
         let stderr = std::io::stderr();
@@ -405,7 +360,6 @@ fn read_password_tty() -> Result<String, KernelError> {
     }
     Ok(strip_line_ending(text))
 }
-
 #[cfg(not(any(unix, windows)))]
 fn read_password_tty() -> Result<String, KernelError> {
     let stderr = std::io::stderr();
@@ -420,7 +374,6 @@ fn read_password_tty() -> Result<String, KernelError> {
     })?;
     Ok(strip_line_ending(line))
 }
-
 /// 解析 `--profile`：数字 id 必须存在；否则按 name/phone 唯一匹配。
 pub fn resolve_profile_id(store: &Store, raw: &str) -> Result<i64, KernelError> {
     let raw = raw.trim();
@@ -449,8 +402,6 @@ pub fn resolve_profile_id(store: &Store, raw: &str) -> Result<i64, KernelError> 
         )),
     }
 }
-
-/// 解析并取出完整 profile。
 pub fn resolve_profile(store: &Store, raw: &str) -> Result<Profile, KernelError> {
     let id = resolve_profile_id(store, raw)?;
     store
@@ -458,8 +409,6 @@ pub fn resolve_profile(store: &Store, raw: &str) -> Result<Profile, KernelError>
         .map_err(KernelError::from)?
         .ok_or_else(|| KernelError::new(ErrorCode::NotFound, format!("找不到 profile：{id}")))
 }
-
-/// 读取 key 文件或环境变量；只返回去空白后的明文，不打印。
 pub fn load_api_key(key_file: Option<&Path>) -> Result<String, KernelError> {
     if let Some(path) = key_file {
         let text = std::fs::read_to_string(path).map_err(|err| {
@@ -479,24 +428,19 @@ pub fn load_api_key(key_file: Option<&Path>) -> Result<String, KernelError> {
         .trim()
         .to_string();
     if key.is_empty() {
-        return Err(KernelError::invalid_args(
-            "远程模式需要 --key-file 或 XXT_API_KEY",
-        ));
+        fail! { KernelError::invalid_args("远程模式需要 --key-file 或 XXT_API_KEY",) };
     }
     Ok(key)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, Cursor, Read};
-
     use super::*;
-
+    use std::io::{BufRead, Cursor, Read};
     struct FakeEcho {
         events: Vec<&'static str>,
         fail: bool,
     }
-
     impl EchoGuard for FakeEcho {
         fn disable(&mut self) -> Result<(), KernelError> {
             self.events.push("disable");
@@ -506,12 +450,10 @@ mod tests {
                 Ok(())
             }
         }
-
         fn restore(&mut self) {
             self.events.push("restore");
         }
     }
-
     #[test]
     fn tty_path_prompts_hides_then_restores_echo_and_strips_line_end() {
         let mut reader = Cursor::new(b"secret-pass\r\n".to_vec());
@@ -525,7 +467,6 @@ mod tests {
         assert_eq!(String::from_utf8(err).expect("stderr"), "密码: \n");
         assert_eq!(echo.events, ["disable", "restore"]);
     }
-
     #[test]
     fn tty_path_restores_echo_when_disable_fails() {
         let mut reader = Cursor::new(b"secret-pass\n".to_vec());
@@ -538,7 +479,6 @@ mod tests {
         assert!(error.message().contains("关闭回显失败"));
         assert_eq!(echo.events, ["disable", "restore"]);
     }
-
     #[test]
     fn pipe_mode_stops_at_first_line_without_waiting_for_eof() {
         struct OpenPipe {
@@ -549,10 +489,7 @@ mod tests {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
                 let available = &self.data[self.pos..];
                 if available.is_empty() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        "写端尚未关闭",
-                    ));
+                    fail! { std::io::Error::new(std::io::ErrorKind::WouldBlock, "写端尚未关闭",) };
                 }
                 let count = available.len().min(buf.len());
                 buf[..count].copy_from_slice(&available[..count]);
@@ -564,19 +501,14 @@ mod tests {
             fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
                 let available = &self.data[self.pos..];
                 if available.is_empty() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        "写端尚未关闭",
-                    ));
+                    fail! { std::io::Error::new(std::io::ErrorKind::WouldBlock, "写端尚未关闭",) };
                 }
                 Ok(available)
             }
-
             fn consume(&mut self, amount: usize) {
                 self.pos += amount;
             }
         }
-
         let mut pipe = OpenPipe {
             data: b"first-line\r\nsecond-line\n",
             pos: 0,
@@ -585,12 +517,10 @@ mod tests {
         assert_eq!(password, "first-line");
         assert_eq!(&pipe.data[pipe.pos..], b"second-line\n");
     }
-
     #[test]
     fn pipe_mode_rejects_empty_or_oversize_line_as_configured() {
         let mut reader = Cursor::new(b"\nrest\n".to_vec());
         assert_eq!(read_password_from_pipe(&mut reader).expect("空行"), "");
-
         let mut oversize = vec![b'a'; MAX_PASSWORD_BYTES as usize + 1];
         oversize.push(b'\n');
         let mut reader = Cursor::new(oversize);

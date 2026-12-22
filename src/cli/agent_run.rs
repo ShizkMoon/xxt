@@ -1,12 +1,6 @@
 //! `xxt agent run`：本机 dispatcher 端口或远程 HTTP 端口驱动 AgentRunner。
 //! stdout 只输出 `xxt.agent-pass/v1` NDJSON；诊断与错误只写 stderr。
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-
-use serde_json::json;
-use xxt_core::contract::v2::AccountStatus;
-
 use crate::agent::{
     local_port, remote_port, AgentDriver, AgentError, AgentOptions, AgentPort, AgentRunner,
 };
@@ -19,7 +13,10 @@ use crate::kernel::store::Store;
 use crate::kernel::temp::TempRoot;
 use crate::kernel::SystemClock;
 use crate::serve::RemoteClient;
-
+use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use xxt_core::contract::v2::AccountStatus;
 pub async fn run(cli: &Cli, command: &AgentCommand) -> Result<(), CliError> {
     let AgentCommand::Run {
         driver,
@@ -29,7 +26,6 @@ pub async fn run(cli: &Cli, command: &AgentCommand) -> Result<(), CliError> {
     } = command;
     let locations = crate::cli::local::locations(cli).map_err(kernel_failure)?;
     let once = *once;
-
     if cli.server.is_some() {
         let server = cli.server.as_deref().unwrap_or_default();
         let base_url = validate_server_url(server, cli.allow_insecure).map_err(kernel_failure)?;
@@ -82,7 +78,6 @@ pub async fn run(cli: &Cli, command: &AgentCommand) -> Result<(), CliError> {
         let port = remote_port(base_url, api_key, cli.profile.clone()).map_err(agent_failure)?;
         return run_agent(options, port, once).await;
     }
-
     let store = Store::open(locations.db_file())
         .map_err(KernelError::from)
         .map_err(kernel_failure)?;
@@ -112,7 +107,6 @@ pub async fn run(cli: &Cli, command: &AgentCommand) -> Result<(), CliError> {
     let port = local_port(dispatcher, ctx, profile_id);
     run_agent(options, port, once).await
 }
-
 fn apply_overrides(
     options: &mut AgentOptions,
     driver: Option<AgentDriverArg>,
@@ -131,7 +125,6 @@ fn apply_overrides(
     }
     options.driver_args.extend(driver_args.iter().cloned());
 }
-
 async fn run_agent<P: AgentPort>(
     options: AgentOptions,
     port: P,
@@ -192,15 +185,12 @@ async fn run_agent<P: AgentPort>(
         }
     }
 }
-
-/// agent run 的诊断只写 stderr；stdout 留给 NDJSON pass 流。
 fn kernel_failure(error: KernelError) -> CliError {
     let line =
         serde_json::to_string(&error.envelope()).unwrap_or_else(|_| error.message().to_string());
     eprintln!("{line}");
     CliError::Silent(error.exit_code())
 }
-
 fn agent_failure(error: AgentError) -> CliError {
     let raw = error.error_code();
     let code = match raw.as_str() {

@@ -24,8 +24,7 @@ use crate::kernel::error::{ErrorCode, KernelError};
 use crate::kernel::registry::Registry;
 use crate::kernel::runs::{RunError, Runs, WORKER_LEASE_SECS};
 use crate::kernel::store::{
-    CaptchaState, Run, RunKind as StoreRunKind, RunState as StoreRunState, WaitingReason,
-    WriteIntentState,
+    Run, RunKind as StoreRunKind, RunState as StoreRunState, WaitingReason, WriteIntentState,
 };
 use crate::packs::answer::resume_submit_run_for_profile;
 use crate::packs::library::run_materialize;
@@ -91,7 +90,12 @@ pub async fn resume_run(
     let now = ctx.now();
     match run.state {
         StoreRunState::Waiting => match run.waiting_reason {
-            Some(WaitingReason::Answer) => Err(answer_required(run_id)),
+            Some(WaitingReason::Answer) => {
+                if waiting_answer_unknown_reconcilable(ctx, profile_id, &run)? {
+                    return resume_study_run(ctx, profile_id, run_id).await;
+                }
+                Err(answer_required(run_id))
+            }
             Some(
                 WaitingReason::Window
                 | WaitingReason::Rate
@@ -233,6 +237,19 @@ fn is_write_unknown(ctx: &Context, profile_id: i64, run: &Run) -> Result<bool, K
         .any(|intent| intent.state == WriteIntentState::Unknown))
 }
 
+/// 旧版本可能遗留 `waiting(answer)` + `unknown` 写意图：允许 resume/worker 走 study 的只读对账；
+/// 其他 waiting(answer) 仍拒绝 run.resume，必须由 study.answer 提交。
+pub(crate) fn waiting_answer_unknown_reconcilable(
+    ctx: &Context,
+    profile_id: i64,
+    run: &Run,
+) -> Result<bool, KernelError> {
+    if run.kind != StoreRunKind::Study || run.waiting_reason != Some(WaitingReason::Answer) {
+        return Ok(false);
+    }
+    is_write_unknown(ctx, profile_id, run)
+}
+
 /// 绑定 challenge 必须已消费或过期；否则保持等待并返回 409。
 pub(crate) fn ensure_bound_challenge_cleared(
     ctx: &mut Context,
@@ -242,43 +259,36 @@ pub(crate) fn ensure_bound_challenge_cleared(
 ) -> Result<(), KernelError> {
     let Some(challenge) = ctx
         .store
-        .latest_captcha_for_run(profile_id, run_id)
+        .open_challenge_for_run(profile_id, run_id, now)
         .map_err(KernelError::from)?
     else {
-        // 没有登记在案的绑定 challenge（例如平台直接回挑战页）：没有待决挑战，可按 not_before 推进。
+        // 无开放绑定 challenge（未登记、已消费/失败/过期或已到期）：可按 not_before 推进。
         return Ok(());
     };
-    let cleared = challenge.state == CaptchaState::Consumed
-        || challenge.state == CaptchaState::Expired
-        || challenge.expires_at <= now;
-    if cleared {
-        Ok(())
-    } else {
-        Err(KernelError::new(
-            ErrorCode::Conflict,
-            format!(
-                "run {run_id} 等待验证码挑战 {}（{}），尚未消费或过期",
-                challenge.id,
-                challenge.state.as_str()
-            ),
-        )
-        .with_next(NextStep::Command {
-            command: vec![
-                "captcha".to_string(),
-                "pending".to_string(),
-                "--run".to_string(),
-                run_id.to_string(),
-            ],
-        })
-        .with_details(json!({
-            "run_id": run_id,
-            "state": "waiting",
-            "waiting_reason": "captcha",
-            "challenge_id": challenge.id,
-            "challenge_state": challenge.state.as_str(),
-            "expires_at": challenge.expires_at,
-        })))
-    }
+    Err(KernelError::new(
+        ErrorCode::Conflict,
+        format!(
+            "run {run_id} 等待验证码挑战 {}（{}），尚未消费或过期",
+            challenge.id,
+            challenge.state.as_str()
+        ),
+    )
+    .with_next(NextStep::Command {
+        command: vec![
+            "captcha".to_string(),
+            "pending".to_string(),
+            "--run".to_string(),
+            run_id.to_string(),
+        ],
+    })
+    .with_details(json!({
+        "run_id": run_id,
+        "state": "waiting",
+        "waiting_reason": "captcha",
+        "challenge_id": challenge.id,
+        "challenge_state": challenge.state.as_str(),
+        "expires_at": challenge.expires_at,
+    })))
 }
 
 pub(crate) fn fresh_status(

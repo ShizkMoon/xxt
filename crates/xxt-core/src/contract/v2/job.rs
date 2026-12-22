@@ -9,74 +9,26 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::manifest::PauseKind;
-use super::{JobStatusVersion, RunListVersion};
+use super::{wire_enum, JobStatusVersion, RunListVersion};
 
-/// `runs.kind`：三种 durable 执行。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum RunKind {
-    Study,
-    Submit,
-    Materialize,
-}
-
-impl RunKind {
-    pub const ALL: [RunKind; 3] = [RunKind::Study, RunKind::Submit, RunKind::Materialize];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            RunKind::Study => "study",
-            RunKind::Submit => "submit",
-            RunKind::Materialize => "materialize",
-        }
+wire_enum!(all_parse
+    /// `runs.kind`：三种 durable 执行。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    pub enum RunKind {
+        Study => "study", Submit => "submit", Materialize => "materialize",
     }
+);
 
-    pub fn parse(raw: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|kind| kind.as_str() == raw)
+wire_enum!(all_parse
+    /// `runs.state`：六态机。`running` / `waiting` 占活跃唯一索引，其余为终态（`failed` 允许
+    /// `run resume` 对 `WriteUnknown` 做只读回查后转 `done` / `waiting(answer)`）。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    pub enum RunState {
+        Running => "running", Waiting => "waiting", Done => "done", Failed => "failed", Dead => "dead", Cancelled => "cancelled",
     }
-}
-
-/// `runs.state`：六态机。`running` / `waiting` 占活跃唯一索引，其余为终态（`failed` 允许
-/// `run resume` 对 `WriteUnknown` 做只读回查后转 `done` / `waiting(answer)`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum RunState {
-    Running,
-    Waiting,
-    Done,
-    Failed,
-    Dead,
-    Cancelled,
-}
+);
 
 impl RunState {
-    pub const ALL: [RunState; 6] = [
-        RunState::Running,
-        RunState::Waiting,
-        RunState::Done,
-        RunState::Failed,
-        RunState::Dead,
-        RunState::Cancelled,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            RunState::Running => "running",
-            RunState::Waiting => "waiting",
-            RunState::Done => "done",
-            RunState::Failed => "failed",
-            RunState::Dead => "dead",
-            RunState::Cancelled => "cancelled",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .copied()
-            .find(|state| state.as_str() == raw)
-    }
-
     /// 是否占用 `runs_active` 部分唯一索引。
     pub const fn is_active(self) -> bool {
         matches!(self, RunState::Running | RunState::Waiting)

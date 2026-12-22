@@ -9,73 +9,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    ChallengeListVersion, ChallengeResultVersion, ChallengeVersion, NextStep, SolverAnswerVersion,
-    SolverRequestVersion,
+    wire_enum, ChallengeListVersion, ChallengeResultVersion, ChallengeVersion, NextStep,
+    SolverAnswerVersion, SolverRequestVersion,
 };
 
-/// `captchas.purpose`：平台风控挑战或登录二次校验。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ChallengePurpose {
-    Platform,
-    Login,
-}
-
-impl ChallengePurpose {
-    pub const ALL: [ChallengePurpose; 2] = [ChallengePurpose::Platform, ChallengePurpose::Login];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            ChallengePurpose::Platform => "platform",
-            ChallengePurpose::Login => "login",
-        }
+wire_enum!(all_parse
+    /// `captchas.purpose`：平台风控挑战或登录二次校验。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    pub enum ChallengePurpose {
+        Platform => "platform", Login => "login",
     }
+);
 
-    pub fn parse(raw: &str) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .copied()
-            .find(|purpose| purpose.as_str() == raw)
+wire_enum!(all_parse
+    /// `captchas.state`：五态机。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    pub enum ChallengeState {
+        Pending => "pending", Solving => "solving", Consumed => "consumed", Failed => "failed", Expired => "expired",
     }
-}
-
-/// `captchas.state`：五态机。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ChallengeState {
-    Pending,
-    Solving,
-    Consumed,
-    Failed,
-    Expired,
-}
+);
 
 impl ChallengeState {
-    pub const ALL: [ChallengeState; 5] = [
-        ChallengeState::Pending,
-        ChallengeState::Solving,
-        ChallengeState::Consumed,
-        ChallengeState::Failed,
-        ChallengeState::Expired,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            ChallengeState::Pending => "pending",
-            ChallengeState::Solving => "solving",
-            ChallengeState::Consumed => "consumed",
-            ChallengeState::Failed => "failed",
-            ChallengeState::Expired => "expired",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .copied()
-            .find(|state| state.as_str() == raw)
-    }
-
     pub const fn is_terminal(self) -> bool {
         matches!(
             self,

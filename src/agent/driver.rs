@@ -1,25 +1,16 @@
 //! Driver 适配与子进程执行：固定非交互参数、env 白名单、独立进程组/Job Object 与超时杀树。
 
-use std::ffi::OsStr;
+use super::error::AgentError;
+use super::options::AgentOptions;
+use crate::kernel::config::AgentDriver;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::time::{Duration, SystemTime};
-
 use tokio::process::Command;
-
-use crate::kernel::config::AgentDriver;
-
-use super::error::AgentError;
-use super::options::AgentOptions;
-
-/// 子进程截止时间相对租约的余量（设计 §5.3：`lease_until - server_time - 30 s`）。
 pub const LEASE_MARGIN_SECS: i64 = 30;
-
-/// 工作区 `prompt.md` 的固定内容：只要求读本地文件并写 `out/answers.json`。
 pub const PROMPT_MD: &str = r#"读取当前工作区内的 task.json、question-set.json 与 answer.schema.json，按题目作答。
-
 要求：
 1. 答案写入 out/answers.json，格式符合 answer.schema.json（xxt.answer-set/v1）。
 2. 每个 qid 恰好一条答案；选项使用 option key，不使用显示字母。
@@ -27,38 +18,31 @@ pub const PROMPT_MD: &str = r#"读取当前工作区内的 task.json、question-
 4. 不要创建 out/attachments 或 out 下的其他文件。
 5. 不要访问工作区之外的文件或网络。
 "#;
-
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(unix)]
 const DEFAULT_TERM_GRACE: Duration = Duration::from_millis(150);
-/// 杀进程树后等待整棵树退出（Job ActiveProcesses==0 / Unix 进程组消失）的有界预算。
 const TREE_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const TREE_EXIT_POLL_STEP: Duration = Duration::from_millis(10);
-
 struct DriverSpec {
     program: PathBuf,
     args: Vec<String>,
 }
-
-/// 驱动可执行文件的解析路径与元信息；变化时缓存失效并重新探测。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DriverFingerprint {
     pub path: PathBuf,
     pub len: u64,
     pub modified: Option<SystemTime>,
 }
-
-/// 计算当前配置指向的 driver 指纹；无法解析时返回 None（调用方会按未缓存处理）。
+fn default_program(options: &AgentOptions, fallback: &str) -> PathBuf {
+    options
+        .driver_path
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(fallback))
+}
 pub(crate) fn driver_fingerprint(options: &AgentOptions) -> Option<DriverFingerprint> {
     let raw = match options.driver {
-        AgentDriver::Pi => options
-            .driver_path
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("pi")),
-        AgentDriver::Codex => options
-            .driver_path
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("codex")),
+        AgentDriver::Pi => default_program(options, "pi"),
+        AgentDriver::Codex => default_program(options, "codex"),
         AgentDriver::Command => options.driver_path.clone().or_else(|| {
             options
                 .command_argv
@@ -76,8 +60,6 @@ pub(crate) fn driver_fingerprint(options: &AgentOptions) -> Option<DriverFingerp
         modified: meta.modified().ok(),
     })
 }
-
-/// 以独立进程组/Job Object 启动子进程；失败时清理已启动的直接子进程。
 pub(super) async fn spawn_with_tree<F, G>(
     mut command: Command,
     on_spawn: F,
@@ -99,10 +81,7 @@ where
         unsafe {
             command.pre_exec(move || {
                 if sys_getppid() != parent_pid {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        "parent exited before exec",
-                    ));
+                    fail! { std::io::Error::new(std::io::ErrorKind::Other, "parent exited before exec",) };
                 }
                 if sys_prctl(1, 9, 0, 0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
@@ -113,36 +92,23 @@ where
     }
     #[cfg(windows)]
     {
-        // CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP：先入 Job Object 再恢复执行。
         command.creation_flags(0x0000_0004 | 0x0000_0200);
     }
-
     #[cfg(windows)]
     let job = win_job::JobObject::create().map_err(&on_internal)?;
-
     let mut child = command.spawn().map_err(on_spawn)?;
-
     #[cfg(windows)]
     let tree = {
-        let raw = match child.raw_handle() {
-            Some(raw) => raw,
-            None => {
-                job.terminate();
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(on_internal("子进程句柄不可用".to_string()));
-            }
+        let Some(raw) = child.raw_handle() else {
+            abort_spawn(&mut child, &job).await;
+            return Err(on_internal("子进程句柄不可用".to_string()));
         };
         if let Err(message) = job.assign(raw) {
-            job.terminate();
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            abort_spawn(&mut child, &job).await;
             return Err(on_internal(format!("Job Object 绑定失败：{message}")));
         }
         if let Err(message) = win_job::resume_process(raw) {
-            job.terminate();
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            abort_spawn(&mut child, &job).await;
             return Err(on_internal(format!("恢复挂起子进程失败：{message}")));
         }
         ProcessTree::new(child.id().map(|pid| pid as i32), job)
@@ -151,8 +117,12 @@ where
     let tree = ProcessTree::new(child.id().map(|pid| pid as i32));
     Ok((child, tree))
 }
-
-/// 启动前校验 driver 可用性（设计 §5.3：先校验 driver，再 `study claim`）。
+#[cfg(windows)]
+async fn abort_spawn(child: &mut tokio::process::Child, job: &win_job::JobObject) {
+    job.terminate();
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
 pub async fn validate_driver<C: Future<Output = ()> + Send>(
     options: &AgentOptions,
     cancel: &mut Pin<Box<C>>,
@@ -163,12 +133,9 @@ pub async fn validate_driver<C: Future<Output = ()> + Send>(
             Ok(())
         }
         AgentDriver::Pi => {
-            let program = options
-                .driver_path
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("pi"));
+            let program = default_program(options, "pi");
             let resolved = resolve_program(&program).ok_or_else(|| {
-                AgentError::Config("找不到 pi 可执行文件：请安装 Pi 或配置 driver_path".to_string())
+                AgentError::config("找不到 pi 可执行文件：请安装 Pi 或配置 driver_path")
             })?;
             let output = probe_output(&resolved, &["--help"], options, "pi", cancel).await?;
             let required = [
@@ -183,14 +150,9 @@ pub async fn validate_driver<C: Future<Output = ()> + Send>(
             Ok(())
         }
         AgentDriver::Codex => {
-            let program = options
-                .driver_path
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("codex"));
+            let program = default_program(options, "codex");
             let resolved = resolve_program(&program).ok_or_else(|| {
-                AgentError::Config(
-                    "找不到 codex 可执行文件：请安装 Codex 或配置 driver_path".to_string(),
-                )
+                AgentError::config("找不到 codex 可执行文件：请安装 Codex 或配置 driver_path")
             })?;
             let output = probe_output(
                 &resolved,
@@ -211,7 +173,6 @@ pub async fn validate_driver<C: Future<Output = ()> + Send>(
         }
     }
 }
-
 async fn probe_output<C: Future<Output = ()> + Send>(
     program: &Path,
     args: &[&str],
@@ -220,7 +181,6 @@ async fn probe_output<C: Future<Output = ()> + Send>(
     cancel: &mut Pin<Box<C>>,
 ) -> Result<String, AgentError> {
     use tokio::io::AsyncReadExt as _;
-
     let mut command = Command::new(program);
     command
         .args(args)
@@ -229,11 +189,11 @@ async fn probe_output<C: Future<Output = ()> + Send>(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     apply_minimal_env(&mut command, options)?;
-    let probe_error = || AgentError::Config(format!("{label} 探测失败"));
+    let probe_error = || AgentError::config(format!("{label} 探测失败"));
     let (mut child, tree) = spawn_with_tree(
         command,
         |_| probe_error(),
-        |message| AgentError::Config(format!("{label} 探测失败：{message}")),
+        |message| AgentError::config(format!("{label} 探测失败：{message}")),
     )
     .await?;
     let mut stdout_pipe = child.stdout.take();
@@ -252,19 +212,15 @@ async fn probe_output<C: Future<Output = ()> + Send>(
         }
         buf
     });
-
     let waited = tokio::select! {
         biased;
         _ = cancel.as_mut() => {
-            tree.terminate_signal().await;
-            let _ = child.wait().await;
-            tree.wait_for_exit().await;
+            tree.terminate_child(&mut child).await;
             drop(tree);
             Err(AgentError::Cancelled)
         }
         result = tokio::time::timeout(PROBE_TIMEOUT, child.wait()) => match result {
             Ok(Ok(status)) => {
-                // 探测进程正常退出也可能留下后台孙进程；先清理整棵树再收输出。
                 tree.kill_and_wait().await;
                 drop(tree);
                 Ok(status)
@@ -272,17 +228,12 @@ async fn probe_output<C: Future<Output = ()> + Send>(
             Ok(Err(_)) => {
                 tree.kill_and_wait().await;
                 drop(tree);
-                Err(AgentError::Config(format!("{label} 探测失败")))
+                Err(AgentError::config(format!("{label} 探测失败")))
             }
             Err(_) => {
-                tree.terminate_signal().await;
-                let _ = child.wait().await;
-                tree.wait_for_exit().await;
+                tree.terminate_child(&mut child).await;
                 drop(tree);
-                Err(AgentError::Config(format!(
-                    "{label} 探测超时（{}）",
-                    PROBE_TIMEOUT.as_secs()
-                )))
+                Err(AgentError::config(format! ( "{label} 探测超时（{}）", PROBE_TIMEOUT.as_secs() )))
             }
         },
     };
@@ -290,16 +241,12 @@ async fn probe_output<C: Future<Output = ()> + Send>(
     let stderr = stderr_task.await.unwrap_or_default();
     let status = waited?;
     if !status.success() {
-        return Err(AgentError::Config(format!(
-            "{label} 探测退出码非零：{:?}",
-            status.code()
-        )));
+        fail! { AgentError::config(format! ("{label} 探测退出码非零：{:?}", status.code()),) };
     }
     let mut text = String::from_utf8_lossy(&stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&stderr));
     Ok(text)
 }
-
 fn ensure_flags(help: &str, required: &[&str], label: &str) -> Result<(), AgentError> {
     let missing: Vec<&str> = required
         .iter()
@@ -309,15 +256,12 @@ fn ensure_flags(help: &str, required: &[&str], label: &str) -> Result<(), AgentE
     if missing.is_empty() {
         Ok(())
     } else {
-        Err(AgentError::Config(format!(
+        Err(AgentError::config(format!(
             "{label} 缺少所需非交互参数：{}",
             missing.join(", ")
         )))
     }
 }
-
-/// 执行 driver；工作区为 cwd，env 白名单重建，stdout/stderr 不继承父进程。
-///
 /// 超时或取消时杀整个进程树（Unix 进程组 SIGTERM→SIGKILL；Windows Job Object terminate）。
 pub async fn run_driver<C: Future<Output = ()> + Send>(
     options: &AgentOptions,
@@ -331,7 +275,6 @@ pub async fn run_driver<C: Future<Output = ()> + Send>(
         AgentDriver::Codex => codex_spec(options, prompt)?,
         AgentDriver::Command => command_spec(options, workspace)?,
     };
-
     let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)
@@ -344,26 +287,22 @@ pub async fn run_driver<C: Future<Output = ()> + Send>(
     let program_display = spec.program.display().to_string();
     let (mut child, tree) = spawn_with_tree(
         command,
-        |err| AgentError::DriverUnavailable(format!("无法启动驱动 {program_display}：{err}")),
+        |err| AgentError::driver_unavailable(format!("无法启动驱动 {program_display}：{err}")),
         AgentError::Internal,
     )
     .await?;
-
     enum Stop {
         Timeout,
         Cancelled,
     }
-
     let stop = async {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => Stop::Timeout,
             _ = cancel.as_mut() => Stop::Cancelled,
         }
     };
-
     tokio::select! {
         status = child.wait() => {
-            // 正常退出也可能留下后台孙进程；先强杀并等待整棵树退出，再清理工作区。
             tree.kill_and_wait().await;
             drop(tree);
             let status = status.map_err(AgentError::Io)?;
@@ -374,9 +313,7 @@ pub async fn run_driver<C: Future<Output = ()> + Send>(
             }
         }
         reason = stop => {
-            tree.terminate_signal().await;
-            let _ = child.wait().await;
-            tree.wait_for_exit().await;
+            tree.terminate_child(&mut child).await;
             drop(tree);
             match reason {
                 Stop::Timeout => Err(AgentError::Timeout),
@@ -385,73 +322,70 @@ pub async fn run_driver<C: Future<Output = ()> + Send>(
         }
     }
 }
-
+fn base_spec(
+    options: &AgentOptions,
+    fallback: &str,
+    base: &[&str],
+) -> Result<DriverSpec, AgentError> {
+    let program = resolve_program(&default_program(options, fallback))
+        .ok_or_else(|| AgentError::config(format!("找不到 {fallback} 可执行文件")))?;
+    let mut args: Vec<String> = base.iter().map(|value| value.to_string()).collect();
+    args.extend(options.driver_args.iter().cloned());
+    Ok(DriverSpec { program, args })
+}
 fn pi_spec(options: &AgentOptions, prompt: &str) -> Result<DriverSpec, AgentError> {
-    let raw = options
-        .driver_path
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("pi"));
-    let program = resolve_program(&raw)
-        .ok_or_else(|| AgentError::Config("找不到 pi 可执行文件".to_string()))?;
-    let mut args = vec![
-        "-p".to_string(),
-        "--mode".to_string(),
-        "json".to_string(),
-        "--no-session".to_string(),
-        "--no-extensions".to_string(),
-        "--no-mcp".to_string(),
-        "--no-skills".to_string(),
-        "--no-context-files".to_string(),
-    ];
-    args.extend(options.driver_args.iter().cloned());
-    args.push("--".to_string());
-    args.push(prompt.to_string());
-    Ok(DriverSpec { program, args })
+    let mut spec = base_spec(
+        options,
+        "pi",
+        &[
+            "-p",
+            "--mode",
+            "json",
+            "--no-session",
+            "--no-extensions",
+            "--no-mcp",
+            "--no-skills",
+            "--no-context-files",
+        ],
+    )?;
+    spec.args.push("--".to_string());
+    spec.args.push(prompt.to_string());
+    Ok(spec)
 }
-
 fn codex_spec(options: &AgentOptions, prompt: &str) -> Result<DriverSpec, AgentError> {
-    let raw = options
-        .driver_path
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("codex"));
-    let program = resolve_program(&raw)
-        .ok_or_else(|| AgentError::Config("找不到 codex 可执行文件".to_string()))?;
-    let mut args = vec![
-        "exec".to_string(),
-        "--sandbox".to_string(),
-        "workspace-write".to_string(),
-        "--output-schema".to_string(),
-        "answer.schema.json".to_string(),
-        "--output-last-message".to_string(),
-        "out/answers.json".to_string(),
-    ];
-    args.extend(options.driver_args.iter().cloned());
-    args.push(prompt.to_string());
-    Ok(DriverSpec { program, args })
+    let mut spec = base_spec(
+        options,
+        "codex",
+        &[
+            "exec",
+            "--sandbox",
+            "workspace-write",
+            "--output-schema",
+            "answer.schema.json",
+            "--output-last-message",
+            "out/answers.json",
+        ],
+    )?;
+    spec.args.push(prompt.to_string());
+    Ok(spec)
 }
-
 fn command_spec(options: &AgentOptions, workspace: &Path) -> Result<DriverSpec, AgentError> {
     if options.command_argv.is_empty() || options.command_argv[0].is_empty() {
-        return Err(AgentError::Config(
-            "driver = \"command\" 时需要非空的 agent.command.argv 模板".to_string(),
-        ));
+        fail! { AgentError::config("driver = \"command\" 时需要非空的 agent.command.argv 模板",) };
     }
     let workspace_text = workspace.to_string_lossy();
     let expand = |value: &str| value.replace("{workspace}", &workspace_text);
-
     let template: Vec<String> = options.command_argv.iter().map(|arg| expand(arg)).collect();
     let program_input = options
         .driver_path
         .clone()
         .unwrap_or_else(|| PathBuf::from(&template[0]));
     let program = resolve_program(&program_input)
-        .ok_or_else(|| AgentError::Config("找不到 command driver 可执行文件".to_string()))?;
-    // argv[0] 永远是程序本身；模板第一项只在没有 driver_path 时充当程序路径，不再传给子进程。
+        .ok_or_else(|| AgentError::config("找不到 command driver 可执行文件"))?;
     let mut args: Vec<String> = template[1..].to_vec();
     args.extend(options.driver_args.iter().map(|arg| expand(arg)));
     Ok(DriverSpec { program, args })
 }
-
 pub(crate) fn resolve_program(program: &Path) -> Option<PathBuf> {
     if is_path_like(program) {
         if !is_executable_file(program) {
@@ -470,7 +404,6 @@ pub(crate) fn resolve_program(program: &Path) -> Option<PathBuf> {
     }
     None
 }
-
 fn is_path_like(program: &Path) -> bool {
     program.is_absolute()
         || program.components().any(|component| {
@@ -482,39 +415,30 @@ fn is_path_like(program: &Path) -> bool {
         || program.to_string_lossy().contains('/')
         || program.to_string_lossy().contains('\\')
 }
-
 #[cfg(not(windows))]
 fn find_in_dir(dir: &Path, program: &Path) -> Option<PathBuf> {
     let candidate = dir.join(program);
     is_executable_file(&candidate).then_some(candidate)
 }
-
 #[cfg(windows)]
 fn find_in_dir(dir: &Path, program: &Path) -> Option<PathBuf> {
     let name = program.to_string_lossy();
-    let has_ext = Path::new(name.as_ref()).extension().is_some();
     let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT".to_string());
-    let mut extensions: Vec<String> = Vec::new();
-    if has_ext {
-        extensions.push(String::new());
-    } else {
-        extensions.push(String::new());
-        for ext in pathext.split(';') {
-            let ext = ext.trim();
-            if !ext.is_empty() {
-                extensions.push(ext.to_string());
-            }
-        }
+    let mut extensions = vec![String::new()];
+    if Path::new(name.as_ref()).extension().is_none() {
+        extensions.extend(
+            pathext
+                .split(';')
+                .map(str::trim)
+                .filter(|ext| !ext.is_empty())
+                .map(str::to_owned),
+        );
     }
-    for ext in extensions {
-        let candidate = dir.join(format!("{name}{ext}"));
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+    extensions
+        .into_iter()
+        .map(|ext| dir.join(format!("{name}{ext}")))
+        .find(|candidate| is_executable_file(candidate))
 }
-
 #[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
@@ -522,15 +446,12 @@ fn is_executable_file(path: &Path) -> bool {
         .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
         .unwrap_or(false)
 }
-
 #[cfg(not(unix))]
 fn is_executable_file(path: &Path) -> bool {
     std::fs::metadata(path)
         .map(|meta| meta.is_file())
         .unwrap_or(false)
 }
-
-/// 按白名单重建子进程环境，剥离 `XXT_*`、`CHAOXING_*` 与其他父进程变量。
 pub fn apply_minimal_env(command: &mut Command, options: &AgentOptions) -> Result<(), AgentError> {
     command.env_clear();
     let allowed = [
@@ -565,13 +486,10 @@ pub fn apply_minimal_env(command: &mut Command, options: &AgentOptions) -> Resul
         command.env("TEMP", &temp);
         command.env("TMP", &temp);
     }
-
     for name in &options.pass_env {
         let upper = name.to_ascii_uppercase();
         if upper.starts_with("XXT_") || upper.starts_with("CHAOXING_") {
-            return Err(AgentError::Config(format!(
-                "pass_env 不得透传 xxt 或平台凭据变量：{name}"
-            )));
+            fail! { AgentError::config(format! ("pass_env 不得透传 xxt 或平台凭据变量：{name}"),) };
         }
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
@@ -579,7 +497,6 @@ pub fn apply_minimal_env(command: &mut Command, options: &AgentOptions) -> Resul
     }
     Ok(())
 }
-
 pub(super) struct ProcessTree {
     #[cfg(unix)]
     pgid: Option<i32>,
@@ -588,13 +505,11 @@ pub(super) struct ProcessTree {
     #[allow(dead_code)]
     _private: (),
 }
-
 impl ProcessTree {
     #[cfg(unix)]
     fn new(pgid: Option<i32>) -> Self {
         Self { pgid, _private: () }
     }
-
     #[cfg(windows)]
     fn new(_pid: Option<i32>, job: win_job::JobObject) -> Self {
         Self {
@@ -602,8 +517,12 @@ impl ProcessTree {
             _private: (),
         }
     }
-
-    /// 发送终止信号/终止 Job，但不等待（调用方需先 child.wait 回收直接子进程，再 wait_for_exit）。
+    /// 超时/取消路径：终止整棵树、回收直接子进程并等待残留退出。
+    pub(super) async fn terminate_child(&self, child: &mut tokio::process::Child) {
+        self.terminate_signal().await;
+        let _ = child.wait().await;
+        self.wait_for_exit().await;
+    }
     pub(super) async fn terminate_signal(&self) {
         #[cfg(unix)]
         {
@@ -620,8 +539,6 @@ impl ProcessTree {
             }
         }
     }
-
-    /// 正常退出后的兜底：强杀同组/同 Job 的残留孙进程并等待其退出。
     pub(super) async fn kill_and_wait(&self) {
         #[cfg(unix)]
         {
@@ -637,8 +554,6 @@ impl ProcessTree {
         }
         self.wait_for_exit().await;
     }
-
-    /// 有界等待整棵树退出：Windows 轮询 Job ActiveProcesses==0；Unix 轮询进程组 ESRCH。
     pub(super) async fn wait_for_exit(&self) {
         #[cfg(unix)]
         if let Some(pgid) = self.pgid {
@@ -658,23 +573,19 @@ impl ProcessTree {
         }
     }
 }
-
 impl Drop for ProcessTree {
     fn drop(&mut self) {
         #[cfg(unix)]
         if let Some(pgid) = self.pgid {
             signal_group(pgid, 9);
         }
-        // Windows: JobObject 的 Drop 关闭句柄；KILL_ON_JOB_CLOSE 会终止残留子进程。
     }
 }
-
 #[cfg(unix)]
 extern "C" {
     #[link_name = "kill"]
     fn sys_kill(pid: i32, sig: i32) -> i32;
 }
-
 #[cfg(target_os = "linux")]
 extern "C" {
     fn getppid() -> i32;
@@ -686,12 +597,10 @@ extern "C" {
         arg5: std::ffi::c_ulong,
     ) -> i32;
 }
-
 #[cfg(target_os = "linux")]
 fn sys_getppid() -> i32 {
     unsafe { getppid() }
 }
-
 #[cfg(target_os = "linux")]
 fn sys_prctl(
     option: i32,
@@ -702,17 +611,14 @@ fn sys_prctl(
 ) -> i32 {
     unsafe { prctl(option, arg2, arg3, arg4, arg5) }
 }
-
 #[cfg(unix)]
 fn signal_group(pgid: i32, signal: i32) {
     if pgid > 0 {
-        // 负 pid 向整组发送信号；失败（ESRCH）说明进程组已不存在。
         unsafe {
             let _ = sys_kill(-pgid, signal);
         }
     }
 }
-
 #[cfg(unix)]
 fn group_exists(pgid: i32) -> bool {
     if pgid <= 0 {
@@ -726,18 +632,14 @@ fn group_exists(pgid: i32) -> bool {
         std::io::Error::last_os_error().raw_os_error() != Some(3)
     }
 }
-
 #[cfg(windows)]
 mod win_job {
     use std::ffi::c_void;
     use std::os::windows::io::RawHandle;
     use std::ptr;
-
     type Handle = *mut c_void;
-
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
-
     #[repr(C)]
     #[derive(Default)]
     struct IoCounters {
@@ -748,7 +650,6 @@ mod win_job {
         write_transfer_count: u64,
         other_transfer_count: u64,
     }
-
     #[repr(C)]
     #[derive(Default)]
     struct BasicLimitInformation {
@@ -762,7 +663,6 @@ mod win_job {
         priority_class: u32,
         scheduling_class: u32,
     }
-
     #[repr(C)]
     #[derive(Default)]
     struct ExtendedLimitInformation {
@@ -773,35 +673,21 @@ mod win_job {
         peak_process_memory_used: usize,
         peak_job_memory_used: usize,
     }
-
     #[link(name = "ntdll")]
     extern "system" {
         fn NtResumeProcess(process: Handle) -> i32;
     }
-
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
-        fn SetInformationJobObject(
-            job: Handle,
-            info_class: u32,
-            info: *const c_void,
-            info_length: u32,
-        ) -> i32;
+        fn SetInformationJobObject(j: Handle, c: u32, i: *const c_void, l: u32) -> i32;
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
         fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
-        fn QueryInformationJobObject(
-            job: Handle,
-            info_class: u32,
-            info: *mut c_void,
-            info_length: u32,
-            return_length: *mut u32,
-        ) -> i32;
+        fn QueryInformationJobObject(j: Handle, c: u32, i: *mut c_void, l: u32, r: *mut u32)
+            -> i32;
         fn CloseHandle(handle: Handle) -> i32;
     }
-
     const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: u32 = 1;
-
     #[repr(C)]
     #[derive(Default)]
     struct BasicAccountingInformation {
@@ -814,15 +700,11 @@ mod win_job {
         active_processes: u32,
         total_terminated_processes: u32,
     }
-
     pub struct JobObject {
         handle: Handle,
     }
-
-    // 句柄只在持有它的线程/互斥保护下使用；runner 串行持有，async 方法按 &self 等待。
     unsafe impl Send for JobObject {}
     unsafe impl Sync for JobObject {}
-
     pub fn resume_process(process: RawHandle) -> Result<(), String> {
         unsafe {
             let status = NtResumeProcess(process as Handle);
@@ -832,18 +714,13 @@ mod win_job {
         }
         Ok(())
     }
-
     impl JobObject {
         pub fn create() -> Result<Self, String> {
             unsafe {
                 let handle = CreateJobObjectW(ptr::null_mut(), ptr::null());
                 if handle.is_null() {
-                    return Err(format!(
-                        "CreateJobObjectW 失败：{}",
-                        std::io::Error::last_os_error()
-                    ));
+                    fail! { format! ("CreateJobObjectW 失败：{}", std::io::Error::last_os_error()), };
                 }
-
                 let mut info = ExtendedLimitInformation::default();
                 info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
                 let ok = SetInformationJobObject(
@@ -860,25 +737,19 @@ mod win_job {
                 Ok(Self { handle })
             }
         }
-
         pub fn assign(&self, process: RawHandle) -> Result<(), String> {
             unsafe {
                 if AssignProcessToJobObject(self.handle, process as Handle) == 0 {
-                    return Err(format!(
-                        "AssignProcessToJobObject 失败：{}",
-                        std::io::Error::last_os_error()
-                    ));
+                    fail! { format! ("AssignProcessToJobObject 失败：{}", std::io::Error::last_os_error()), };
                 }
             }
             Ok(())
         }
-
         pub fn terminate(&self) {
             unsafe {
                 let _ = TerminateJobObject(self.handle, 1);
             }
         }
-
         pub fn active_processes(&self) -> Option<u32> {
             let mut info = BasicAccountingInformation::default();
             let ok = unsafe {
@@ -893,7 +764,6 @@ mod win_job {
             (ok != 0).then_some(info.active_processes)
         }
     }
-
     impl Drop for JobObject {
         fn drop(&mut self) {
             unsafe {
@@ -901,10 +771,4 @@ mod win_job {
             }
         }
     }
-}
-
-/// 仅用于让 `OsStr` 导入在非 Windows 平台保持使用痕迹（路径展示用）。
-#[allow(dead_code)]
-fn _os_str_len(value: &OsStr) -> usize {
-    value.len()
 }

@@ -1,21 +1,15 @@
 //! 课表：学期信息 + 每周的课。
-//!
-//! 服务端的 `getMyLessons` 不带参数只回「当前周」的课（每条的 `weeks` 就是那一周），
-//! 带 `week=N` 才回第 N 周。所以「全学期」是逐周拉再按课合并，周次在这里用 `Vec<u32>`
-//! 累加——不压成 `"1-16"` 字符串再解析回来，少一次编解码和一类边界错。
 
 use std::collections::BTreeSet;
 
 use super::civil::{Date, DateTime};
 
-/// 一节课的上下课钟点（自零点的分钟数）。来自学校的真实节次表，不本地猜。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SectionTime {
     pub start: u32,
     pub end: u32,
 }
 
-/// 学期信息。`firstWeekDate` 是第 1 周周一的毫秒时间戳，周次与日期全靠它换算。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Curriculum {
     pub first_week_ms: Option<i64>,
@@ -27,7 +21,6 @@ pub struct Curriculum {
     pub sections: Vec<SectionTime>,
 }
 
-/// 课表里的一节课。`weeks` 为空按「每周」处理（单周响应偶尔不带该字段）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Lesson {
     pub lesson_id: String,
@@ -40,7 +33,6 @@ pub struct Lesson {
     pub weeks: Vec<u32>,
 }
 
-/// 一节课在某周某天的具体时刻。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Occurrence {
     pub lesson: Lesson,
@@ -55,21 +47,17 @@ pub struct Schedule {
 }
 
 impl Schedule {
-    /// 第 1 周周一。
     pub fn first_monday(&self) -> Option<Date> {
         self.curriculum
             .first_week_ms
             .map(|ms| Date::from_unix_secs(ms.div_euclid(1000)))
     }
 
-    /// 第 N 周的周一；缺 `firstWeekDate` 时没有答案。
     pub fn week_monday(&self, week: u32) -> Option<Date> {
         let first = self.first_monday()?;
         Some(first.add_days((week.max(1) as i64 - 1) * 7))
     }
 
-    /// `day` 落在第几教学周。优先由 `firstWeekDate` 推（缓存里的周数会过期，日期不会），
-    /// 超出学期范围或没有起始日期时回退服务端给的周数。
     pub fn week_of(&self, day: Date) -> u32 {
         if let Some(first) = self.first_monday() {
             let week = (day.to_days() - first.to_days()).div_euclid(7) + 1;
@@ -84,8 +72,6 @@ impl Schedule {
             .unwrap_or(0)
     }
 
-    /// 本周课表里的课名（`courses --json` 的 `active` 判据，旧读侧 `_active_names`）。
-    /// 空名字要剔除：空串是「任何课名都包含它」的通配符。
     pub fn active_names(&self) -> BTreeSet<&str> {
         self.lessons
             .iter()
@@ -94,7 +80,6 @@ impl Schedule {
             .collect()
     }
 
-    /// 第 `week` 周的全部上课时刻，按（星期，上课时间）排序。
     pub fn occurrences(&self, week: u32) -> Vec<Occurrence> {
         let Some(monday) = self.week_monday(week) else {
             return Vec::new();
@@ -123,8 +108,6 @@ impl Schedule {
         out
     }
 
-    /// 把某一周拉回来的课并进全学期视图：同一节课（除周次外每个字段都相同）累加周次。
-    /// 教室或老师中途变动的课会自然拆成两行——它们在课表上本来就是两条记录。
     pub fn absorb_week(&mut self, week: u32, lessons: Vec<Lesson>) {
         for lesson in lessons {
             match self
@@ -146,15 +129,12 @@ impl Schedule {
         }
     }
 
-    /// 第 `number` 节的开始时刻（自零点起的分钟）。节次表从 1 起数。
     pub fn section_start(&self, number: u32) -> Option<u32> {
         let index = (number.max(1) - 1) as usize;
         self.curriculum.sections.get(index).map(|s| s.start)
     }
 
-    /// 第 `number` 节的结束时刻。跨节的课按最后一节的收尾算，越界时取节次表末条。
     pub fn section_end(&self, number: u32) -> Option<u32> {
-        // 最后一节跨节的课按节次表末条收尾，不越界。
         let index =
             (number.max(1) as usize - 1).min(self.curriculum.sections.len().checked_sub(1)?);
         self.curriculum.sections.get(index).map(|s| s.end)
@@ -178,7 +158,6 @@ fn same_class(left: &Lesson, right: &Lesson) -> bool {
         && left.name == right.name
 }
 
-/// `"1,2,3"` / `"1-16"` / `"1-5,8,10-12"` → 周次列表。
 pub fn expand_weeks(text: &str) -> Vec<u32> {
     let mut weeks: BTreeSet<u32> = BTreeSet::new();
     for part in text.split(',') {
@@ -201,7 +180,6 @@ mod tests {
     fn schedule() -> Schedule {
         Schedule {
             curriculum: Curriculum {
-                // 2026-09-07 是周一
                 first_week_ms: Some(1_788_739_200_000),
                 max_week: Some(18),
                 current_week: Some(2),
@@ -244,7 +222,6 @@ mod tests {
         assert_eq!(monday.weekday(), 1);
         assert_eq!(schedule.week_of(monday), 1);
         assert_eq!(schedule.week_of(monday.add_days(7)), 2);
-        // 跨节的课按节次表末条收尾：第 1 节起 2 节 → 08:00-09:35
         let first = schedule.occurrences(1).remove(0);
         assert_eq!(first.start.iso_minute(), "2026-09-07 08:00");
         assert_eq!(first.end.clock(), "09:35");

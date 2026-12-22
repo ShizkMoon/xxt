@@ -1,23 +1,12 @@
 //! 章节任务卡（`mooc-ans/knowledge/cards`）解析：`mArg = {...}` 里的 `attachments[]`。
-//!
-//! 页面把 `mArg` 先写成空串再在 `try{}` 里赋值（`mArg = ""; try { mArg = {...} }`），
-//! 所以只认「标记后（可隔空白）紧跟 `{`」的那一次出现。字段读取照已取证的任务卡
-//! 探针口径：`objectId`、`jobid`、`otherInfo`、`attDuration` /
-//! `property.duration`；`property.module` 与 `isPassed` 作为可选判别/回查字段保留。
-//! 另按 `chaoxing/api/decode.py:239-241,381-382` 从 `property._jobid` / `property.workid`
-//! 识作业卡 job id，并按 `base.py:699-769` 透传播放起点与上报可选参数。
-//!
-//! 「章节未开放」响应（`decode.py:159-161`）是独立的 fail-closed 信号，不能当作空任务卡。
 
 use serde_json::Value;
 
+use super::json;
 use crate::proto::endpoints;
 use crate::proto::error::ProtoError;
 use crate::proto::model::{CardAttachment, JobOutcome};
 
-/// 解析任务卡页面。空响应体与 `mArg = $mArg` 模板占位按 0 张卡处理（翻页继续到上限）；
-/// 缺 `mArg`、JSON 非法或缺少 `attachments` 数组仍按漂移报错：静默成空列表会把
-/// 「页面改版 / 签名失效」伪装成「本章没有任务点」。
 pub fn parse_knowledge_cards(html: &str) -> Result<Vec<CardAttachment>, ProtoError> {
     let endpoint = endpoints::KNOWLEDGE_CARDS.id;
     if html.trim().is_empty() {
@@ -41,72 +30,61 @@ pub fn parse_knowledge_cards(html: &str) -> Result<Vec<CardAttachment>, ProtoErr
     Ok(items.iter().filter_map(attachment).collect())
 }
 
-/// 响应是否声明「章节未开放」（`chaoxing/api/decode.py:159-161`）。
 pub fn cards_page_unopened(html: &str) -> bool {
     html.contains("章节未开放")
 }
 
-/// 响应是否是 `mArg = $mArg` 这类未替换模板占位（无 JSON 对象时按 0 张卡）。
+fn m_arg_values(html: &str) -> impl Iterator<Item = &str> {
+    html.match_indices("mArg").filter_map(move |(pos, _)| {
+        html[pos + "mArg".len()..]
+            .trim_start()
+            .strip_prefix('=')
+            .map(|after_eq| after_eq.trim_start())
+    })
+}
+
 fn cards_page_placeholder(html: &str) -> bool {
-    for (pos, _) in html.match_indices("mArg") {
-        let rest = &html[pos + "mArg".len()..];
-        let after_name = rest.trim_start();
-        let Some(after_eq) = after_name.strip_prefix('=') else {
-            continue;
-        };
-        let after_eq = after_eq.trim_start();
+    m_arg_values(html).any(|after_eq| {
         let value = after_eq
             .strip_prefix('"')
             .or_else(|| after_eq.strip_prefix('\''))
             .unwrap_or(after_eq);
-        let Some(after_placeholder) = value.strip_prefix("$mArg") else {
-            continue;
-        };
-        let next = after_placeholder.chars().next();
-        if next.is_none_or(|ch| !(ch.is_alphanumeric() || ch == '_' || ch == '$')) {
-            return true;
-        }
-    }
-    false
+        value.strip_prefix("$mArg").is_some_and(|after| {
+            after
+                .chars()
+                .next()
+                .is_none_or(|ch| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
+        })
+    })
 }
 
-/// 从页面截出 `mArg` 赋值后第一个配平的 JSON 对象（认字符串转义）。
-/// 兼容 `mArg = {` 与压缩页面常见的 `mArg={` 两种写法。
 pub fn extract_m_arg(html: &str) -> Option<&str> {
-    for (pos, _) in html.match_indices("mArg") {
-        let rest = &html[pos + "mArg".len()..];
-        let after_name = rest.trim_start();
-        let Some(after_eq) = after_name.strip_prefix('=') else {
-            continue;
-        };
-        let after_eq = after_eq.trim_start();
+    for after_eq in m_arg_values(html) {
         if !after_eq.starts_with('{') {
             continue;
         }
-        let open = rest.len() - after_eq.len();
-        let bytes = rest.as_bytes();
+        let bytes = after_eq.as_bytes();
         let mut depth = 0usize;
         let mut in_string = false;
         let mut escaped = false;
-        for (offset, byte) in bytes.iter().enumerate().skip(open) {
-            let ch = *byte;
+        for (offset, &byte) in bytes.iter().enumerate() {
             if in_string {
                 if escaped {
                     escaped = false;
-                } else if ch == b'\\' {
+                } else if byte == b'\\' {
                     escaped = true;
-                } else if ch == b'"' {
+                } else if byte == b'"' {
                     in_string = false;
                 }
                 continue;
             }
-            match ch {
+            match byte {
                 b'"' => in_string = true,
                 b'{' => depth += 1,
                 b'}' => {
                     depth = depth.saturating_sub(1);
                     if depth == 0 {
-                        return Some(&rest[open..=offset]);
+                        return Some(&after_eq[..=offset]);
                     }
                 }
                 _ => {}
@@ -116,10 +94,6 @@ pub fn extract_m_arg(html: &str) -> Option<&str> {
     None
 }
 
-/// 解析文档/阅读任务点的完成上报响应。只有显式正向标志（`status`/`success`/`isPassed`
-/// 为真或 `code` 为成功码）才返回 [`JobOutcome::Confirmed`]；`error` 非空、成功标志为假
-/// 或 `code` 非成功码都按业务失败；非 JSON、非对象或没有正向标志（仅有 `msg`/`message`
-/// 也一样）按响应漂移报错。
 pub fn parse_job_response(body: &str, endpoint: &'static str) -> Result<JobOutcome, ProtoError> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -203,14 +177,12 @@ fn truthy(value: &Value) -> bool {
 
 fn truthiness(value: &Value) -> Option<bool> {
     match value {
-        Value::Bool(flag) => Some(*flag),
-        Value::Number(number) => number.as_i64().map(|n| n != 0),
         Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "ok" | "success" => Some(true),
             "false" | "0" | "no" => Some(false),
             _ => None,
         },
-        _ => None,
+        _ => json::bool_strict(Some(value)),
     }
 }
 
@@ -222,35 +194,18 @@ fn short_value(value: &Value) -> String {
     text.chars().take(120).collect()
 }
 
-/// `base.py:710-717` 的 Python 真值口径：数值 0、空串、null 不发，其余按原值转串。
-fn truthy_scalar(value: &Value) -> Option<String> {
-    match value {
+fn truthy_scalar(value: Option<&Value>) -> Option<String> {
+    match value? {
         Value::Number(number) => {
             let truthy = number
                 .as_i64()
                 .map_or_else(|| number.as_f64().is_some_and(|n| n != 0.0), |n| n != 0);
             truthy.then(|| number.to_string())
         }
-        Value::String(text) => {
-            let trimmed = text.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        }
-        _ => None,
+        other => json::trimmed_string(Some(other)),
     }
 }
 
-/// `playTime` 毫秒：数字或数字字符串。
-fn scalar_u64(value: &Value) -> Option<u64> {
-    match value {
-        Value::Number(number) => number
-            .as_u64()
-            .or_else(|| number.as_f64().filter(|n| *n >= 0.0).map(|n| n as u64)),
-        Value::String(text) => text.trim().parse::<u64>().ok(),
-        _ => None,
-    }
-}
-
-/// `otherInfo` 里的 `-rt_d` / `-rt_1`（`base.py:756-760`）：d→`0.9`，1→`1`。
 fn rt_from_other_info(other_info: &str) -> Option<String> {
     other_info
         .match_indices("-rt_")
@@ -263,108 +218,36 @@ fn rt_from_other_info(other_info: &str) -> Option<String> {
         )
 }
 
-fn scalar_string(value: &Value) -> Option<String> {
-    match value {
-        Value::String(text) => {
-            let trimmed = text.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        }
-        Value::Number(number) => Some(number.to_string()),
-        _ => None,
-    }
-}
-
-fn bool_value(value: &Value) -> Option<bool> {
-    match value {
-        Value::Bool(flag) => Some(*flag),
-        Value::Number(number) => number.as_i64().map(|n| n != 0),
-        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
-            "true" | "1" => Some(true),
-            "false" | "0" => Some(false),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 fn attachment(item: &Value) -> Option<CardAttachment> {
     let object = item.as_object()?;
     let raw_fingerprint = item.to_string();
-    let string = |key: &str| {
-        object
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-    };
-    let jtoken = object.get("jtoken").and_then(scalar_string);
-    let card_type = string("type").map(|value| value.to_ascii_lowercase());
-    let job = object.get("job").and_then(bool_value);
-    let property = object.get("property");
-    let jobid = object.get("jobid").and_then(scalar_string).or_else(|| {
-        property.and_then(|value| {
-            value
-                .get("_jobid")
-                .and_then(scalar_string)
-                .or_else(|| value.get("workid").and_then(scalar_string))
-        })
-    });
-    let object_id = string("objectId").or_else(|| {
-        property
-            .and_then(|value| value.get("objectid"))
-            .and_then(scalar_string)
-    });
-    let module = property
-        .and_then(|value| value.get("module"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_ascii_lowercase);
-    let property_read = property
-        .and_then(|value| value.get("read"))
-        .and_then(bool_value);
-    let duration = object
-        .get("attDuration")
-        .and_then(scalar_u64)
-        .filter(|secs| *secs > 0)
-        .or_else(|| {
-            property
-                .and_then(|value| value.get("duration"))
-                .and_then(scalar_u64)
-        })
-        .map(|secs| u32::try_from(secs).unwrap_or(u32::MAX));
-    let is_passed = object.get("isPassed").and_then(bool_value);
-    let other_info = string("otherInfo");
-    let play_time_ms = object.get("playTime").and_then(scalar_u64);
-    let rt = property
-        .and_then(|value| value.get("rt"))
-        .and_then(scalar_string)
-        .or_else(|| other_info.as_deref().and_then(rt_from_other_info));
-    let att_duration = object.get("attDuration").and_then(truthy_scalar);
-    let att_duration_enc = object.get("attDurationEnc").and_then(truthy_scalar);
-    let video_face_capture_enc = object.get("videoFaceCaptureEnc").and_then(scalar_string);
+    let string = |key: &str| json::trimmed_string(object.get(key));
+    let prop = |key: &str| object.get("property").and_then(|value| value.get(key));
+    let jobid = json::scalar_string(object.get("jobid"))
+        .or_else(|| json::scalar_string(prop("_jobid")))
+        .or_else(|| json::scalar_string(prop("workid")));
     let attachment = CardAttachment {
-        object_id,
+        object_id: string("objectId").or_else(|| json::scalar_string(prop("objectid"))),
         jobid,
-        other_info,
-        module,
-        duration_secs: duration,
-        is_passed,
-        card_type,
-        jtoken,
-        job,
-        property_read,
-        play_time_ms,
-        rt,
-        att_duration,
-        att_duration_enc,
-        video_face_capture_enc,
+        other_info: string("otherInfo"),
+        module: json::trimmed_string(prop("module")).map(|value| value.to_ascii_lowercase()),
+        duration_secs: json::u64(object.get("attDuration"))
+            .filter(|secs| *secs > 0)
+            .or_else(|| json::u64(prop("duration")))
+            .map(|secs| u32::try_from(secs).unwrap_or(u32::MAX)),
+        is_passed: json::bool_strict(object.get("isPassed")),
+        card_type: string("type").map(|value| value.to_ascii_lowercase()),
+        jtoken: json::scalar_string(object.get("jtoken")),
+        job: json::bool_strict(object.get("job")),
+        property_read: json::bool_strict(prop("read")),
+        play_time_ms: json::u64(object.get("playTime")),
+        rt: json::scalar_string(prop("rt"))
+            .or_else(|| string("otherInfo").as_deref().and_then(rt_from_other_info)),
+        att_duration: truthy_scalar(object.get("attDuration")),
+        att_duration_enc: truthy_scalar(object.get("attDurationEnc")),
+        video_face_capture_enc: json::scalar_string(object.get("videoFaceCaptureEnc")),
         raw_fingerprint,
     };
-    // 既没有 objectId/jobid 也没有 module 的条目不是任务点（例如纯文本附件占位）；
-    // workid 作业卡、hyperlink/live 卡片及显式 `job=true` 的未知类型卡即使这些字段全无
-    // 也保留，后续由 `TaskPoint::from_card` 判定是否任务点（未知类型只阻断、不冒充完成）。
     let explicit_card_type = matches!(
         attachment.card_type.as_deref(),
         Some("workid" | "hyperlink" | "insertlink" | "link" | "live" | "insertlive")
@@ -379,7 +262,6 @@ fn attachment(item: &Value) -> Option<CardAttachment> {
     }
     Some(attachment)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,11 +388,8 @@ mod tests {
             r#"{"code":"200"}"#,
             r#"{"error":false,"status":1}"#,
         ] {
-            assert_eq!(
-                parse_job_response(body, endpoint).unwrap(),
-                JobOutcome::Confirmed,
-                "应确认成功：{body}"
-            );
+            let result = parse_job_response(body, endpoint).unwrap();
+            assert_eq!(result, JobOutcome::Confirmed, "应确认成功：{body}");
         }
     }
 
@@ -525,10 +404,11 @@ mod tests {
             r#"{"success":"false"}"#,
             r#"{"code":500,"msg":"fail"}"#,
         ] {
-            match parse_job_response(body, endpoint).unwrap() {
-                JobOutcome::Rejected { .. } => {}
-                other => panic!("{body} 应判业务失败，实际 {other:?}"),
-            }
+            let result = parse_job_response(body, endpoint).unwrap();
+            assert!(
+                matches!(result, JobOutcome::Rejected { .. }),
+                "{body} 实际 {result:?}"
+            );
         }
     }
 
@@ -549,7 +429,7 @@ mod tests {
             let err = parse_job_response(body, endpoint).unwrap_err();
             assert!(
                 matches!(err, ProtoError::ParseDrift { .. }),
-                "{body} 应报漂移，实际 {err:?}"
+                "{body} 实际 {err:?}"
             );
         }
     }

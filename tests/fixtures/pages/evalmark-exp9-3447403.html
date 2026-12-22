@@ -1,132 +1,11 @@
 <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
 <html xmlns="http://www.w3.org/1999/xhtml">
-
-<script>
-    _HOST_ = "//mooc1.chaoxing.com";
-    _CP_ = "/mooc-ans";
-    _HOST_CP1_ = "//mooc1.chaoxing.com/mooc-ans";
-    // _HOST_CP2_ = _HOST_ + _CP_;
-    _HOST_CP2_ = _CP_;
-</script><head>
-<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+<head>
 <title>互评批阅</title>
-<link rel="stylesheet" type="text/css" href="//mooc1.chaoxing.com/mooc-ans/mooc2/css/pop.css"/>
-<link rel="stylesheet" type="text/css" href="//mooc1.chaoxing.com/mooc-ans/mooc2/css/common.css?v=2025-0424-1038" />
-<link rel="stylesheet" type="text/css" href="//mooc1.chaoxing.com/mooc-ans/mooc2/css/marking_icon.css" />
-<link rel="stylesheet" type="text/css" href="//mooc1.chaoxing.com/mooc-ans/mooc2/css/eval-mark.css?v=2023-0824-1430"/>
-<link href="//mooc1.chaoxing.com/mooc-ans/mooc2/css/font.css?v=2026-0731-1434" rel="stylesheet" type="text/css" />
-<script type="text/javascript" src="//mooc-res2.chaoxing.com/mooc-ans/js/common/jquery.min.js"></script>
-<script type="text/javascript" src="//mooc-res2.chaoxing.com/mooc-ans/js/common/jquery-migrate.min.js"></script><script type="text/javascript" src="//mooc1.chaoxing.com/mooc-ans/js/jquery.nicescroll.min.js"></script>
-<script type="text/javascript" src="//mooc1.chaoxing.com/mooc-ans/mooc2/js/viewStudent.js?v=2020-0821-1100"></script>
-<script type="text/javascript" src="//mooc1.chaoxing.com/mooc-ans/mooc2/js/poptoast.js"></script>
-<script type="text/javascript" src="//mooc1.chaoxing.com/mooc-ans/mooc2/js/poplayout.js"></script>
-<script type="text/javascript" src="//mooc1.chaoxing.com/mooc-ans/js/fontBold.js"></script>
-<script type="text/javascript" src="//mooc1.chaoxing.com/mooc-ans/js/jquery.jqote2.min.js"></script>
-<script type="text/javascript" src="//mooc1.chaoxing.com/mooc-ans/static/js/domain.js"></script>
-<script src="//mooc1.chaoxing.com/mooc-ans/space/new/js/right.js"></script>
-<script type="text/javascript">
-$(function(){
-   $('.prohibitdl').mouseover(function(){
-		window.ATTACH__NO_DOWNLOAD_PATH =  '/examattach/read';
-   });
-   $('.prohibitdl').mouseout(function(){
-        window.ATTACH__NO_DOWNLOAD_PATH = '';
-   });
-});
-</script><script src="//mooc1.chaoxing.com/mooc-ans/space/work/js/eval-attach.js?v=2026-1111-1600"></script><link href="//mooc1.chaoxing.com/mooc-ans/css/work/viewer.min.css?v=2021-0830-1700" rel="stylesheet" type="text/css" />
-<script type="text/javascript" src="//mooc1.chaoxing.com/mooc-ans/js/jquery.md5.js"></script>
-<script type="text/javascript" src="//mooc1.chaoxing.com/mooc-ans/space/work/js/viewer-jquery.min.js?v=2025-1128-1511"></script>
-<script type="text/javascript">
-try{
-	$(function(){
-		var imgList = $(".TiMu").find("div img:not(.workAttach img, .attach img, .attachNew img, .stuAnswerArea img, .popClose img, .ans-formula-moudle, .no_view)");
-		for (var i = 0, len = imgList.size(); i < len; i++) {
-			 var src = imgList.eq(i).attr("src");
-			 if(src){
-    			var index = src.indexOf("375_1024");
-    			if (index != -1) {
-    				src = src.replace("375_1024", "origin");
-    			}
-                 var index2 = src.indexOf("750_1024");
-                 if (index2 != -1) {
-                     src = src.replace("750_1024", "origin");
-                 }
-    			imgList.eq(i).attr("data-original", src);
-		   }
-		}
-        $(".TiMu").find("div img:not(.workAttach img, .attach img, .attachNew img, .stuAnswerArea img, .popClose img, .no_view)").viewer({
-			url : 'data-original',
-		});
-	})
-  }catch(error){}
-</script><link type="text/css" href="//mooc1.chaoxing.com/mooc-ans/css/newEditor.css?v=2023-1123-1137" rel="stylesheet" />
-	<script>
-		window["uid"] = '100000001';
-		window["currentTime"] = '1796163312842';
-		window["uploadEnc"] = 'c7354587916e776b048f62e8a0a9135e';
-	</script>
 </head>
-<style>
-	.TiMu img {max-width: 100%;}
-</style>
 <body>
-
-<script type="text/javascript" charset="utf-8" src="//mooc1.chaoxing.com/mooc-ans/js/ServerHost.js?v=2020-1225-1627"></script>
-<script type="text/javascript" charset="utf-8" src="//mooc1.chaoxing.com/mooc-ans/mooc2/js/editor/ueditor.config.js?v=2025-0904-2027"></script>
-<script type="text/javascript" charset="utf-8" src="//mooc1.chaoxing.com/mooc-ans/mooc2/js/editor/ueditor.all.min.js?v=2026-1117-1800"></script>
-<script>
-    function getcookie(objname){
-    	var arrstr = document.cookie.split("; ");
-    	for(var i = 0;i < arrstr.length;i ++){
-    		var temp = arrstr[i].split("=");
-    		if(temp[0] == objname){ 
-    			return unescape(temp[1]);
-    		}
-    	}
-    }
-
-		window["uid"] = '100000001';
-	window["currentTime"] = '1796163312842';
-	window["uploadEnc"] = 'c7354587916e776b048f62e8a0a9135e';
-	window["uploadType"] = 'work';
-	window.UEDITOR_CONFIG.forbidDownload = '';
-	window.UEDITOR_CONFIG.scaleEnabled = false;
-	window.UEDITOR_CONFIG.imageUrl = ServerHost.uploadDomain + "/ueditorupload/upload?t=1796163312842&enc2=c7354587916e776b048f62e8a0a9135e&uid=100000001&uploadtype=work";
-	window.UEDITOR_CONFIG.fileUrl = ServerHost.uploadDomain + "/ueditorupload/attachment?uploadtype=work";
-	window.UEDITOR_CONFIG.lang = 'zh-cn';
-	window.fycourseDomain = "mobile3.chaoxing.com";
-
-	var isMirror = "false";
-	if (isMirror == "true") {
-		window.UEDITOR_CONFIG.toolbars = [['removeformat', 'formatmatch', 'paragraph', 'fontfamily', 'fontsize', 'bold', 'italic', 'underline', 'forecolor', 'justifyleft', 'justifycenter', 'justifyright', 'spechars', 'inserttable', 'mathml', 'edrawmath', 'insertimage', 'attachment_new', 'recording', 'audio', 'drawingboard', 'insertcodedefined']];
-	}
-
-	    	var toolbars = window.UEDITOR_CONFIG.toolbars[0];
-		if($.inArray('mathml', toolbars) >= 0){
-            toolbars.splice($.inArray('mathml', toolbars) , 1,'latex');
-            window.UEDITOR_CONFIG.toolbars[0] = toolbars;
-            window.UEDITOR_CONFIG.latexMode = 1;
-		}
-	
-		    window.UEDITOR_CONFIG._mathpix2latex = '300000008-300000007-100000002-s_3ca1e2b3fb4286cbf596b7a394d746de';
-	
-	
-	
-			var toolBars = window.UEDITOR_CONFIG.toolbars[0];
-	var moudesArray = "".split(",");
-	for (var toolIndex = toolBars.length - 1; toolIndex >= 0; toolIndex--) {
-		if (moudesArray.indexOf(toolBars[toolIndex]) !== -1) {
-			toolBars.splice(toolIndex, 1);
-		}
-	}
-	
-	
-</script>
-
-
 <div class="subNav">互评批阅</div>
 <div class="het40"></div>
-
 <form action="/mooc-ans/mooc2/work/eval-save" id="evalForm" name="evalForm" method="post">
 <input type="hidden" id="courseId" name="courseId" value="300000008" />
 <input type="hidden" id="classId" name="classId" value="300000007" />
@@ -149,55 +28,41 @@ try{
 <input type="hidden" id="markScoreMax" value="-1" />
 <input type="hidden" id="studentId" value="100000004" />
 <input type="hidden" id="allowDownloadAttachment" value="1" />
-
 <input type="hidden" id="setMarkScoreRange" value="0" />
-
 <div class="fanyaMarking ans-cc fontLabel" id="fanyaMarking">
 	<div class="fanyaMarking_left">
 		<h2 class="mark_title">实验9</h2>
-		
 				<div style="width: 790px; border: 1px solid #F0F3F7; border-left: 5px solid #e1e7f0; margin: 0 auto; margin-top: 30px; padding: 10px 15px;">
 			<h2 style="font-size: 14px;color: #181E33;line-height: 30px;font-weight: bold;">互评指标：</h2>
-			<div style="font-size: 14px;color: #181E33;">前面两道大题如果做完了，并且照片清晰可辨，可以给满分，否则酌情扣分。
-下面的思考题每小题5分，根据内容正确与否酌情给分。未经自己语言组织从AI照抄的答案(看上去完全是AI的语言风格)要酌情扣分。
-1. 
-GetKey() 在按键持续按住期间每帧都可能返回 true，适合连续移动。GetKeyDown() 只在刚按下的那一帧返回 true，适合单次位移等操作。
-2. 
-ReadValue<Vector2>() 读取 Move Action 当前的二维方向值，相当于旧版程序根据 WASD 按键状态计算移动方向。
-WasPressedThisFrame() 判断 StepUp Action 是否在当前帧刚被按下，对应旧版的 GetKeyDown()。
-3. 
-Move 返回二维输入 (x, y)，而方块在三维场景的 XZ 平面移动。因此将输入的 x 对应世界 X 轴、输入的 y 对应世界 Z 轴，并将世界 Y 方向的位移设为 0。
-4. 
-两者都用于避免斜向移动速度过快。
-例如同时按 W 和 D，未归一化的方向为 (1, 0, 1)，长度约为 1.414。归一化后方向长度为 1，使斜向和单方向移动速度一致。
-5. 
-本帧位移为：4*0.02=0.08   即沿 W 对应方向移动 0.08 个单位。
-如果省略 Time.deltaTime，每帧都会移动 4 个单位，导致移动速度受到帧率影响。
-6. 
-不一定。前者沿世界 Z 轴正方向移动，后者默认沿物体自身的 Z 轴正方向移动。
-若希望 Translate() 沿世界 Z 轴移动，应写成：
-transform.Translate(Vector3.forward, Space.World);
-7. 
-因为 Input Action 实现了具体按键与游戏操作分离。例如WASD 和方向键都可以产生同一个 Move Action 的二维方向值。
+			<div style="font-size: 14px;color: #181E33;">前面两道大题如果做完了，并且照片清晰可辨，可以给满分，否则酌情扣分。
+下面的思考题每小题5分，根据内容正确与否酌情给分。未经自己语言组织从AI照抄的答案(看上去完全是AI的语言风格)要酌情扣分。
+1. 
+GetKey() 在按键持续按住期间每帧都可能返回 true，适合连续移动。GetKeyDown() 只在刚按下的那一帧返回 true，适合单次位移等操作。
+2. 
+ReadValue<Vector2>() 读取 Move Action 当前的二维方向值，相当于旧版程序根据 WASD 按键状态计算移动方向。
+WasPressedThisFrame() 判断 StepUp Action 是否在当前帧刚被按下，对应旧版的 GetKeyDown()。
+3. 
+Move 返回二维输入 (x, y)，而方块在三维场景的 XZ 平面移动。因此将输入的 x 对应世界 X 轴、输入的 y 对应世界 Z 轴，并将世界 Y 方向的位移设为 0。
+4. 
+两者都用于避免斜向移动速度过快。
+例如同时按 W 和 D，未归一化的方向为 (1, 0, 1)，长度约为 1.414。归一化后方向长度为 1，使斜向和单方向移动速度一致。
+5. 
+本帧位移为：4*0.02=0.08   即沿 W 对应方向移动 0.08 个单位。
+如果省略 Time.deltaTime，每帧都会移动 4 个单位，导致移动速度受到帧率影响。
+6. 
+不一定。前者沿世界 Z 轴正方向移动，后者默认沿物体自身的 Z 轴正方向移动。
+若希望 Translate() 沿世界 Z 轴移动，应写成：
+transform.Translate(Vector3.forward, Space.World);
+7. 
+因为 Input Action 实现了具体按键与游戏操作分离。例如WASD 和方向键都可以产生同一个 Move Action 的二维方向值。
 Update() 只需要读取 Move 的结果，不必关心这个方向值来自哪组按键。</div>
 		</div>
-		
 		<div class="mark_table">
-		
-				
-						
-			
-				
-				
 			<div class="mark_item">
 				                    <h2 class="type_tit">一. 其它（共3题）</h2>
-								
 					<input type="hidden" id="perScore146865122" value="30" />
-
 															<input type="hidden" id="perMinScore146865122" value="0" />
 					<input type="hidden" id="perMaxScore146865122" value="30" />
-
-															
 																				<div class="marBom30 questionLi TiMu" id="question406450636" data="406450636">
 						<h3 class="mark_name colorDeep">1. <span class="colorShallow">(其它)</span> <div class="editor-iframe">
  <iframe frameborder="0" scrolling="no" src="/ananas/common-modules/attachment/insertCloud.html" class="attach-iframe" module="insertAttach" objectid="b66f35a236813e998146fff8e068b53c" filename="实验9(1).pdf" filetype="pdf" name="JTdCJTIyb2JqZWN0aWQlMjIlM0ElMjJiNjZmMzVhMjM2ODEzZTk5ODE0NmZmZjhlMDY4YjUzYyUyMiUyQyUyMm5hbWUlMjIlM0ElMjIlRTUlQUUlOUUlRTklQUElOEM5KDEpLnBkZiUyMiUyQyUyMnR5cGUlMjIlM0ElMjJwZGYlMjIlMkMlMjJzaXplJTIyJTNBMzQ2Nzg5JTdE" style="display: block; max-width: 620px; width: 100%; height: 74px;"></iframe>
@@ -222,7 +87,6 @@ Update() 只需要读取 Move 的结果，不必关心这个方向值来自哪�
 																						value=""
 																						oninput="scoreCheck(this);" onblur="markScoreCheck(this, '146865122');" />分																			</div>
 								</div>
-
 								<div class="kark_comment kark_comment_box">
 									<span class="hp_tit_span fontBold">批语</span>
 									<div class="kark_comment_input fr">
@@ -230,25 +94,14 @@ Update() 只需要读取 Move 的结果，不必关心这个方向值来自哪�
 									</div>
 									<div class="kark_comment_edit fr" style="display:none;width: calc(100% - 82px);">
 										<textarea id="answer146865122" name="answer146865122"></textarea>
-										<script>
-											var width = $("#answer146865122").parent(".kark_comment_edit").css("width") || 740;
-											window.UEDITOR_CONFIG.initialFrameWidth = width;
-											window.UEDITOR_CONFIG.initialFrameHeight = 150;
-											var editor1 = UE.getEditor("answer146865122");
-										</script>
 									</div>
 									<div class="clear"></div>
 								</div>
-
 							</div>
 											</div>
-				
 					<input type="hidden" id="perScore146865123" value="35" />
-
 															<input type="hidden" id="perMinScore146865123" value="0" />
 					<input type="hidden" id="perMaxScore146865123" value="35" />
-
-															
 																				<div class="marBom30 questionLi TiMu" id="question406450638" data="406450638">
 						<h3 class="mark_name colorDeep">2. <span class="colorShallow">(其它)</span> <p><br></p>
 <div class="editor-iframe">
@@ -276,7 +129,6 @@ Update() 只需要读取 Move 的结果，不必关心这个方向值来自哪�
 																						value=""
 																						oninput="scoreCheck(this);" onblur="markScoreCheck(this, '146865123');" />分																			</div>
 								</div>
-
 								<div class="kark_comment kark_comment_box">
 									<span class="hp_tit_span fontBold">批语</span>
 									<div class="kark_comment_input fr">
@@ -284,25 +136,14 @@ Update() 只需要读取 Move 的结果，不必关心这个方向值来自哪�
 									</div>
 									<div class="kark_comment_edit fr" style="display:none;width: calc(100% - 82px);">
 										<textarea id="answer146865123" name="answer146865123"></textarea>
-										<script>
-											var width = $("#answer146865123").parent(".kark_comment_edit").css("width") || 740;
-											window.UEDITOR_CONFIG.initialFrameWidth = width;
-											window.UEDITOR_CONFIG.initialFrameHeight = 150;
-											var editor1 = UE.getEditor("answer146865123");
-										</script>
 									</div>
 									<div class="clear"></div>
 								</div>
-
 							</div>
 											</div>
-				
 					<input type="hidden" id="perScore146865124" value="35" />
-
 															<input type="hidden" id="perMinScore146865124" value="0" />
 					<input type="hidden" id="perMaxScore146865124" value="35" />
-
-															
 																				<div class="marBom30 questionLi TiMu" id="question406450641" data="406450641">
 						<h3 class="mark_name colorDeep">3. <span class="colorShallow">(其它)</span> <p>//本题提交的是[手写答案]的清晰照片,要求内容清晰可辨, 每小题5分。</p>
 <p>1. 旧系统中，`Input.GetKey()` 和 `Input.GetKeyDown()` 有什么区别？为什么连续移动和空格单次位移使用不同的方法？</p>
@@ -334,7 +175,6 @@ Update() 只需要读取 Move 的结果，不必关心这个方向值来自哪�
 																						value=""
 																						oninput="scoreCheck(this);" onblur="markScoreCheck(this, '146865124');" />分																			</div>
 								</div>
-
 								<div class="kark_comment kark_comment_box">
 									<span class="hp_tit_span fontBold">批语</span>
 									<div class="kark_comment_input fr">
@@ -342,26 +182,16 @@ Update() 只需要读取 Move 的结果，不必关心这个方向值来自哪�
 									</div>
 									<div class="kark_comment_edit fr" style="display:none;width: calc(100% - 82px);">
 										<textarea id="answer146865124" name="answer146865124"></textarea>
-										<script>
-											var width = $("#answer146865124").parent(".kark_comment_edit").css("width") || 740;
-											window.UEDITOR_CONFIG.initialFrameWidth = width;
-											window.UEDITOR_CONFIG.initialFrameHeight = 150;
-											var editor1 = UE.getEditor("answer146865124");
-										</script>
 									</div>
 									<div class="clear"></div>
 								</div>
-
 							</div>
 											</div>
 							</div>
 				</div>
 	</div>
-	
 		<div class="fanyaMarking_right" id="rightHeight">
-				
 		<div class="topicNumber" id="topicNumberScroll">
-										
 																					                    <div class="topicNumber_checkbox colorDeep fs14"><span class="numRight fr"></span>一. 其它</div>
                     <ul class="topicNumber_list clearfix">
 						                            <li id="answerSheet406450636" data="406450636">1</li>
@@ -371,7 +201,6 @@ Update() 只需要读取 Move 的结果，不必关心这个方向值来自哪�
 							        </div>
 	</div>
 	</div>
-
 <div class="fanyaMarkingBootm">
 	<div class="fanyaMarkingWrap">
 						<input type="hidden" id="sumScore" name="score" value="0" />
@@ -381,853 +210,5 @@ Update() 只需要读取 Move 的结果，不必关心这个方向值来自哪�
 	</div>
 </div>
 </form>
-<link rel="stylesheet" type="text/css" href="//mooc1.chaoxing.com/mooc-ans/mooc2/css/prompt.css?v=2023-0711-1500"/>
-<style>
-	.mask-no-bg{background:none!important;}
-	.mask-no-bg .popDiv{box-shadow: 0px 4px 36px rgba(0, 0, 0, 0.08);}
-	#workpop .popDiv{top:50% !important;transform: translate(-50%,-50%) !important;left:50% !important;bottom: auto !important;margin-top:0 !important;margin-left:0 !important}
-	#body-content .code-preview-div .popDiv{left:40%!important;top: 40%!important;}
-	#body-content .code-preview-div .wid840{width:840px!important;}
-</style>
-<div class="maskDiv" style="display:none;" id="workpop">
-	<div class="popDiv wid440 Marking">
-		<div class="popHead" id="workpopFocus" role="alertdialog" tabindex="0">
-			<a id="popCloseFocus"  href="javascript:;" class="popClose fr" onclick="popClickFunc()" tabindex="-1"><img src="//mooc1.chaoxing.com/mooc-ans/images/popClose.png" id="popCloseFocusImg" onkeydown="if(event.keyCode == 13){popCloseFocus();}" role="button" tabindex="-1" aria-label="关闭"/></a>
-			<p class="fl fs18 colorDeep" tabindex="0" role="option">提示</p>
-		</div>
-		<div class="het62"></div>
-		<p class="popWord fs16 colorIn" id="popcontent" tabindex="0"></p>
-
-		<div class="popBottom">
-			<a href="javascript:;" id="popok" class="jb_btn jb_btn_92 fr fs14" tabindex="0" role="button" aria-label="确定"></a>
-			<a href="javascript:;" id="popno" class="btnBlue btn_92_cancel fr fs14" onkeydown="popnoFocus();" tabindex="0" role="button" aria-label="取消"></a>
-		</div>
-		<div class="het72"></div>
-			</div>
-</div>
-
-<div class="mask-no-bg" style="display:none;" id="worktoast">
-	<div class="popDiv wid440 Marking" style="top: 30%;">
-		<div class="popHead">
-			<a href="javascript:;" class="popClose fr" onclick="toastClickFunc()"><img src="//mooc1.chaoxing.com/mooc-ans/images/popClose.png" /></a>
-			<p class="fl fs18 colorDeep">提示</p>
-		</div>
-		<div class="het62"></div>
-		<p class="popWord fs16 colorIn" id="toastcontent"></p>
-
-		<div class="popBottom">
-			<a href="javascript:;" id="toastok" class="jb_btn jb_btn_92 fr fs14"></a>
-			<a href="javascript:;" id="toastno" class="btnBlue btn_92_cancel fr fs14"></a>
-		</div>
-		<div class="het72"></div>
-	</div>
-</div>
-
-<div class="maskDiv" style="display:none;" id="hintPop">
-	<div class="popDiv wid440 Marking">
-		<div class="popHead">
-			<p class="fl fs18 colorDeep">提示</p>
-		</div>
-		<div class="het62"></div>
-		<p class="popWord fs16 colorIn" id="hintCon"></p>
-		<div class="popBottom">
-			<a href="javascript:;" id="hintOk" class="jb_btn jb_btn_92 fr fs14"></a>
-		</div>
-		<div class="het72"></div>
-	</div>
-</div>
-<script>
-function popClickFunc() {
-	$('#workpop').hide();
-	if($('.popSetupShowHide').length > 0){
-		$('.popSetupShowHide').fullFadeOut();
-	}
-}
-
-function toastClickFunc() {
-	$('#worktoast').hide();
-	if($('.popSetupShowHide').length > 0){
-		$('.popSetupShowHide').fullFadeOut();
-	}
-}
-
-
-function workPop(content, okTent, cancelTent, okcallback, cancelCallback) {
-	var ta = $("#workpop");
-
-	if($('.popSetupShowHide').length > 0){
-		$(".popSetupShowHide").fullFadeIn();
-	}
-
-	ta.show();
-	
-	$("#popcontent").html(content);
-	var popokHiddenRead = $("#popokHiddenRead");
-
-	var ok = $("#popok");
-	ok.html(okTent);
-	ok.unbind();
-	ok.on("click", function() {
-		// 无障碍单位走定制,延迟语音读取处理
-		if("" == "1") {
-			popokHiddenRead.attr("tabindex","0");
-			if (content && content != '很遗憾，未达到及格线，请重做') {
-				popokHiddenRead.focus();
-			}
-			setTimeout(function() {
-				okcallback && okcallback(ta);
-				popokHiddenRead.attr("tabindex","-1")
-				ta.hide();
-				if($('.popSetupShowHide').length > 0) {
-					$(".popSetupShowHide").fullFadeOut();
-				}
-			}, 1000)
-		} else {
-			okcallback && okcallback(ta);
-			ta.hide();
-
-			if($('.popSetupShowHide').length > 0) {
-				$(".popSetupShowHide").fullFadeOut();
-			}
-		}
-	});
-
-	var cancel = $("#popno");
-	cancel.html(cancelTent);
-	cancel.unbind();
-	cancel.on("click", function() {
-		cancelCallback && cancelCallback(ta);
-		ta.hide();
-		if($('.popSetupShowHide').length > 0) {
-			$(".popSetupShowHide").fullFadeOut();
-		}
-	});
-	if("" == "1") {
-		$("#workpopFocus").focus();
-	}
-}
-
-function workToast(content, okTent, cancelTent, okcallback, cancelCallback) {
-	var ta = $("#worktoast");
-
-	if($('.popSetupShowHide').length > 0) {
-		$(".popSetupShowHide").fullFadeIn();
-	}
-
-	ta.show();
-
-	$("#toastcontent").html(content);
-
-	var ok = $("#toastok");
-	ok.html(okTent);
-	ok.unbind();
-	ok.on("click", function() {
-		okcallback && okcallback(ta);
-		ta.hide();
-
-		if($('.popSetupShowHide').length > 0) {
-			$(".popSetupShowHide").fullFadeOut();
-		}
-	});
-
-	var cancel = $("#toastno");
-	cancel.html(cancelTent);
-	cancel.unbind();
-	cancel.on("click", function() {
-		cancelCallback && cancelCallback(ta);
-		ta.hide();
-		if($('.popSetupShowHide').length > 0) {
-			$(".popSetupShowHide").fullFadeOut();
-		}
-	});
-}
-
-function workHint(content, okTent, okcallback) {
-	var ta = $("#hintPop");
-
-	if($('.popSetupShowHide').length > 0) {
-		$(".popSetupShowHide").fullFadeIn();
-	}
-
-	ta.show();
-
-	$("#hintCon").html(content);
-
-	var ok = $("#hintOk");
-	ok.html(okTent);
-	ok.unbind();
-	ok.on("click", function() {
-		okcallback && okcallback(ta);
-		ta.hide();
-
-		if($('.popSetupShowHide').length > 0) {
-			$(".popSetupShowHide").fullFadeOut();
-		}
-	});
-}
-
-function popFocus() {
-	if("" != "1") {
-		return;
-	}
-	$("#popCloseFocusImg").attr("tabindex","0");
-	$("#popCloseFocus").focus();
-}
-function popCloseFocus() {
-	if("" != "1") {
-		return;
-	}
-	$('#workpop').hide();
-	if($('.popSetupShowHide').length > 0) {
-		$('.popSetupShowHide').fullFadeOut();
-	}
-	$("#popCloseFocusImg").attr("tabindex","-1");
-}
-function popnoFocus() {
-	if("" != "1") {
-		return;
-	}
-	if(event.keyCode == 9){
-		popFocus();
-	}
-	if(event.keyCode == 13){
-		$("#popCloseFocusImg").attr("tabindex","-1");
-	}
-}
-
-</script>
-
-<div class="maskDiv preview-dialog code-preview-div" style="display: none;z-index: 1001">
-    <div class="popDiv wid840 Marking" style="left: 30%;top: 20%">
-        <div class="popHead">
-            <a href="javascript:void(0)" onclick="closeHtmlPage()" class="popClose fr"
-               style="display: inline-block;width: 18px;height: 18px;margin-top: 19px;"><img src="../../images/popClose.png"></a>
-            <p class="fl fs18 colorDeep">预览网页</p>
-        </div>
-        <div class="het62"></div>
-        <div class="previewHtml  preview-render-div" style="height:470px; overflow: auto;"></div>
-        <div class="het72"></div>
-    </div>
-</div>
-
-<script>
-
-    function proceduralCodePreview(questionId) {
-        var editor = codeEditors[questionId];
-        var pureTxt = editor.getValue();
-        var code = pureTxt;
-        code = UE.utils.html(code);
-        if(top && top.previewHtmlPage){
-            top.previewHtmlPage(code);
-        }else if(parent && parent.parent && parent.parent.parent && parent.parent.parent.previewHtmlPage){
-            parent.parent.parent.previewHtmlPage(code);
-        }else {
-            previewHtmlPage(code);
-        }
-    }
-
-    function previewHtmlPage(code) {
-        var renderTarget = document.querySelector('.preview-render-div');
-        if (!renderTarget) {
-            return;
-        }
-        renderTarget.innerHTML = '';
-
-        var iframe = document.createElement('iframe');
-        iframe.setAttribute('sandbox', 'allow-scripts');
-        iframe.style.width = '100%';
-        iframe.style.height = '600px';
-        iframe.style.border = 'none';
-        iframe.style.borderRadius = '8px';
-        iframe.style.background = 'white';
-        iframe.style.display = 'block';
-
-        iframe.srcdoc =
-                '<meta ' +
-                'http-equiv="Content-Security-Policy" ' +
-                'content="' +
-                'default-src \'none\'; ' +
-                'script-src \'unsafe-inline\'; ' +
-                'style-src \'unsafe-inline\'; ' +
-                'img-src data:; ' +
-                'connect-src \'none\'; ' +
-                'frame-src \'none\'; ' +
-                'object-src \'none\'; ' +
-                'form-action \'none\';' +
-                '"/>' +
-                '<script>' +
-                'window.alert=function(){};' +
-                'window.confirm=function(){return false;};' +
-                'window.prompt=function(){return null;};' +
-                'window.open=function(){return null;};' +
-                '</scr' + 'ipt>' +
-                code;
-        renderTarget.appendChild(iframe);
-        var previewDialog = renderTarget.closest('.preview-dialog');
-        if (previewDialog) {
-            previewDialog.style.display = 'block';
-        }
-    }
-
-    function closeHtmlPage() {
-        $('.preview-dialog').hide();
-    }
-</script>
-<link rel="stylesheet" type="text/css" href="//mooc1.chaoxing.com/mooc-ans/mooc2/css/markStandard.css" />
-
-<div class="maskDiv" id="markStandardPop" style="display: none;">
-	<div class="popDiv scoreTablePop">
-		<div class="popHead">
-			<a href="javascript:;" onclick="hideMarkStandard();" class="popClose fr"><img src="//mooc1.chaoxing.com/mooc-ans/images/popClose.png" /></a>
-			<p class="fl fs18 colorDeep">评分量表模板详情</p>
-		</div>
-		<div class="het62"></div>
-		<div class="scoreTemplate" id="markStandardList"></div>
-		<div class="popBottom shadowBox">
-			<a href="javascript:;" id="selectMarkStandardBtn" class="jb_btn jb_btn_92 fr fs14">确定</a>
-			<a href="javascript:;" onclick="hideMarkStandard();" class="btnBlue btn_92_cancel fr fs14">取消</a>
-		</div>
-		<div class="het72"></div>
-	</div>
-</div>
-
-<script>
-function showMarkStandard(recordId, standardId) {
-	var courseId = $("#courseId").val();
-	var classId = $("#classId").val();
-	var fid = $("#fid").val();
-
-	$.ajax({
-		type: "post",
-		url: _HOST_CP2_ + "/mooc2/work/standard",
-		data: {
-			"courseId": courseId,
-			"classId": classId,
-			"fid": fid,
-			"standardId": standardId
-		},
-		dataType: "json",
-		success: function (data) {
-			if (!data.status) {
-				$.toast({
-					type: "notice",
-					content: data.msg
-				});
-				return;
-			}
-
-			var markStandardDom = $("#markStandardTpl").jqote(data);
-			$("#markStandardList").html(markStandardDom);
-			$("#markStandardPop").fullFadeIn();
-
-			$("#selectMarkStandardBtn").removeAttr("onclick");
-			$("#selectMarkStandardBtn").attr("onclick", "standardAction(" + recordId + ")");
-
-			$("#markStandardList").niceScroll({
-				cursorborder: "",
-				cursorwidth: "8px",
-				cursorcolor: "#CAD5E6",
-				boxzoom: false
-			});
-		}
-	});
-}
-
-function standardAction(recordId) {
-	if ($(".standardLi.standardChecked").length == 0) {
-		$("#markStandardPop").fullFadeOut();
-		return;
-	}
-
-	var fullScore = $("#perScore" + recordId).val();
-
-	var count = 0;
-	var common = "";
-	$(".standardLi.standardChecked").each(function () {
-		var range = $(this).find(".range").html();
-		var com = $(this).find(".kpicontent").html();
-		count += parseFloat(range);
-		common += com;
-	});
-
-	var score = parseFloat(fullScore) * count / 100;
-	score = score.toFixed(1).replace(".0", "");
-	if (parseFloat(score) > parseFloat(fullScore)) {
-		score = fullScore;
-	}
-	$("input[name=score" + recordId + "]").val(score);
-	$("input[name=score" + recordId + "]").keyup();
-	setTimeout(function(){
-		$("input[name=score" + recordId + "]").blur();
-	}, 100);
-
-	var kark_comment = $("#answer" + recordId).parents(".kark_comment");
-	kark_comment.find('.kark_comment_input').hide();
-	kark_comment.find('.kark_comment_edit').show();
-
-	var editor = UE.getEditor("answer" + recordId);
-	editor.setContent(common);
-
-	$("#markStandardPop").fullFadeOut();
-}
-
-function checkMarkStandard(obj) {
-	if ($(obj).hasClass("tempChecked")) {
-		$(obj).parents(".standardLi").removeClass("standardChecked");
-		$(obj).removeClass("tempChecked");
-	} else {
-		$(obj).parents(".standardLi").addClass("standardChecked");
-		$(obj).addClass("tempChecked");
-	}
-}
-
-function hideMarkStandard() {
-	$("#markStandardPop").fullFadeOut();
-}
-</script>
-
-<script type="text/x-jqote-template" id="markStandardTpl">
-	<%
-	var dataArr = this.data;
-	for (var n=0; n< dataArr.length; n++) {
-	var data = dataArr[n];
-	var gradename = data.gradename;
-	%>
-	<h2 class="color1 fs16 h2tit"><%=gradename%></h2>
-	<div class="het380">
-		<div class="pad30lr">
-			<%
-			var kpirootlist = data.kpirootlist;
-			for (var i=0; i< kpirootlist.length; i++) {
-			var item = kpirootlist[i];
-			var kpirootname = item.kpirootname;
-			%>
-			<div class="scoreBox_cont">
-				<h2 class="color1 fs14 h2tit2"><%=kpirootname%></h2>
-				<div class="scoreTemp_Table fs14">
-					<ul class="tempHead">
-						<li class="temp_wid24">指标</li><li class="temp_wid46">详情</li><li class="temp_wid30">占试题分值</li>
-					</ul>
-					<div class="tempBody">
-						<%
-						var kpilist = item.kpilist;
-						for (var j=0; j< kpilist.length; j++) {
-						var obj = kpilist[j];
-						var kpicontent = obj.kpicontent;
-						var range = obj.range;
-						var count = j + 1;
-						%>
-						<ul class="standardLi">
-							<li class="temp_wid24"><span class="tempCheck" onclick="checkMarkStandard(this);"></span>指标<%=count%></li>
-							<li class="temp_wid46 kpicontent"><%=kpicontent%></li>
-							<li class="temp_wid30 range"><%=range%>%</li>
-						</ul>
-						<%
-						}
-						%>
-					</div>
-				</div>
-			</div>
-			<%
-			}
-			%>
-		</div>
-	</div>
-	<%
-	}
-	%>
-</script><!-- 代码高亮开始 start -->
-<link type="text/css" href="//mooc1.chaoxing.com/mooc-ans/views/mooc2/ueditor/insertcode/css/default.min.css" rel="stylesheet" />
-<script type="text/javascript" src="//mooc-res2.chaoxing.com/mooc-ans/js/highlight.min.js" charset="utf-8"></script>
-<script type="text/javascript" src="//mooc-res2.chaoxing.com/mooc-ans/js/highlightjs-line-numbers.js" charset="utf-8"></script>
-<style>
-    pre,code {display: block;background: #F7F8FA;border: 1px solid #E1E3E5; font-size: 14px; border-radius: 4px; padding: 30px 20px; margin: 20px 0; font-family: CXHackSafariFont,CXEmojiFont,CXChineseQuote,-apple-system,BlinkMacSystemFont,Helvetica Neue,Helvetica,Tahoma, Arial,Segoe UI,PingFang SC, Hiragino Sans GB,Microsoft YaHei,sans-serif,Apple Color Emoji, Segoe UI Emoji, Segoe UI Symbol,Noto Color Emoji; }
-    pre{overflow-x: auto;margin:.5em 0;padding:.4em .6em;border-radius:8px;background:#f8f8f8;}
-    pre.autolinebreak{white-space: normal; }
-    code.hljs{background: #F7F8FA;}
-    pre code,pre pre{ margin: 0; background: none;border: none;}/*padding: 0;*/
-    .code-tool-wrap{padding-bottom: 1em;left: 20px; top: 2px; width: calc(100% - 40px); height: 24px; font-size: 14px; user-select: none;}
-    .code-lang{ display:inline-block; color: #ACB4BF; }
-    .ans-cc .ans-noborder th,.ans-cc .ans-noborder td{border-color:transparent;}
-    .ans-cc pre,.ans-cc code{ position: relative; padding: 0px 20px 30px; margin: 20px 0;border: 1px solid #E1E3E5; border-radius: 4px; color: #474C59; background: #F7F8FA; font-size:14px; font-family: CXHackSafariFont,CXEmojiFont,CXChineseQuote,-apple-system,BlinkMacSystemFont,Helvetica Neue,Helvetica,Tahoma, Arial,Segoe UI,PingFang SC, Hiragino Sans GB,Microsoft YaHei,sans-serif,Apple Color Emoji, Segoe UI Emoji, Segoe UI Symbol,Noto Color Emoji;  }
-    .ans-cc pre{overflow: auto}
-    .ans-cc pre code,.ans-cc pre pre{ padding: 0; border:none; margin: 0; background: none;border-radius: 0;}
-    .ans-cc pre.autolinebreak{white-space: pre-wrap;word-wrap: break-word;}
-    .hljs-ln-numbers {text-align: center;color: #ccc;border-right: 1px solid #CCC;vertical-align: top;padding-right: 5px !important;}
-    .hljs-ln-code {padding-left: 5px !important;}
-    /* 全局去掉表格样式 */
-    .ans-cc pre code table tr td {border: solid 0px #cfd4dc;text-align: left}
-    /* 作业表格适配，考试表格适配 */
-    .ans-cc pre table{table-layout: unset;}
-    .ans-cc pre code table{table-layout: unset;}
-    /* pre 标签未换行 */
-    .ans-cc pre.line-numbers{clear:both}
-    .ans-cc pre{clear:both}
-
-    /* app作业库 考试库 查看样式 */
-
-    .hljs-link, .hljs-operator, .hljs-regexp, .hljs-selector-attr, .hljs-selector-pseudo, .hljs-symbol, .hljs-template-variable, .hljs-variable {
-        color: #ab5656 !important;
-    }
-    .hljs-deletion, .hljs-number, .hljs-quote, .hljs-selector-class, .hljs-selector-id, .hljs-string, .hljs-template-tag, .hljs-type {
-        color: #800 !important;
-    }
-    /* 章节作业 */
-    .hljs-ln span{margin-right:0}
-
-    /* 学习通颜色覆盖 */
-    .hljs-type{color:#800 !important;}
-    .hljs-section,.hljs-title{color:#800 !important;font-weight:700}
-    /* 背景颜色 */
-    .ans-cc pre code td{background-color: unset;}
-</style>
-<link type="text/css" href="//mooc1.chaoxing.com/mooc-ans/css/newEditor.css?v=2023-0609-1900" rel="stylesheet" />
-<script>
-    /**
-     * 保证最后加载
-     */
-    $(function () {
-        var pre = $(".ans-cc").find('pre')
-        if(pre){
-            pre.each(function () {
-                // debugger
-                var me = this;
-                if ($(me).hasClass('CodeMirror-line')) { //代码编辑器
-                    return;
-                }
-                var lang = me.firstChild && me.firstChild.lang;
-                if (typeof (lang) == 'undefined' || lang == null || lang == "" ) {
-                    lang = me.firstChild && me.firstChild.className;
-                    if (typeof (lang) != 'undefined' && lang != null && lang != "" ) {
-                        var split = lang.split("-");
-                        lang = split[1];
-                        if (lang == 'plain') {
-                            lang = 'Plain Text';
-                        }
-                    } else {
-                        lang = 'Plain Text';
-                    }
-                }
-                me.innerHTML = '<div class="code-tool-wrap clearfix"><div class="code-lang fl">' + lang
-                        + '</div><div class="copy1 fr"><i></i><span></span></div></div>' + me.innerHTML;
-                me.innerHTML = me.innerHTML.replace(/<br\s*\/?>/g, "\n");
-            })
-        }
-
-        try {
-            hljs.initHighlightingOnLoad();
-            hljs.initLineNumbersOnLoad({ singleLine:true });
-        } catch (e) {
-
-        }
-    })
-</script>
-<!-- 代码高亮结束 end --><script>
-
-var grading = $("#grading").val();
-var fullScore = $("#fullScore").val();
-var evaluationId = $("#evaluationId").val();
-
-var setMarkScoreRange = $("#setMarkScoreRange").val();
-
-function scoreCheck(obj) {
-	if (isNaN(obj.value)) {
-		obj.value = obj.value.replace(/\D/g, "");
-	}
-
-	if (obj.value.toString().split(".").length > 1 && obj.value.toString().split(".")[1].length > 1) {
-		obj.value = "";
-		$.toast({
-			type: "notice",
-			content: "小数点后只能保留一位"
-		});
-	}
-}
-
-function markScoreCheck(obj, recordId) {
-	var itemScore = $(obj).val();
-	if (itemScore == "" || isNaN(itemScore)) {
-		itemScore = 0;
-	}
-
-	var perFullScore = $("#perScore" + recordId).val() || 0;
-	if (perFullScore == "" || isNaN(perFullScore)) {
-		perFullScore = 0;
-	}
-	if (parseFloat(itemScore) > parseFloat(perFullScore)) {
-		window.itemScoreCheck = true;
-		$(obj).val("");
-		$.toast({
-			type: "notice",
-			content: "不能超过该小题最高分 " + perFullScore + "分"
-		});
-	}
-
-	if (setMarkScoreRange == 1) {
-		var perMinScore = $("#perMinScore" + recordId).val();
-		var perMaxScore = $("#perMaxScore" + recordId).val();
-		if (parseFloat(itemScore) < parseFloat(perMinScore)) {
-			window.itemScoreCheck = true;
-			$(obj).val("");
-			$.toast({
-				type: "notice",
-				content: "教师已设置互评分数不能低于 " + perMinScore + "分，请重新打分"
-			});
-		}
-		if (parseFloat(itemScore) > parseFloat(perMaxScore)) {
-			window.itemScoreCheck = true;
-			$(obj).val("");
-			$.toast({
-				type: "notice",
-				content: "教师已设置互评分数不能高于 " + perMaxScore + "分，请重新打分"
-			});
-		}
-	}
-
-	var objectiveScore = $("#objScore").val();
-	if (objectiveScore == "" || isNaN(objectiveScore)) {
-		objectiveScore = 0;
-	}
-	var scoreSum = parseFloat(objectiveScore);
-	$(".makeScore").each(function () {
-		var data = $(this).val();
-		if (data == "" || isNaN(data)) {
-			data = 0;
-		}
-		scoreSum += parseFloat(data);
-	});
-	scoreSum = scoreSum.toFixed(1).replace(".0", "");
-	$("#sumScore").val(scoreSum);
-	$("#workScore").text(scoreSum);
-}
-
-function saveMark() {
-	if (window.itemScoreCheck) {
-		window.itemScoreCheck = false;
-		return;
-	}
-
-	if (setMarkScoreRange == 1) {
-		var rangelimit = 0;
-		$(".makeScore").each(function (idx, obj) {
-			var recordId = $(obj).parents(".mark_answer").attr("data");
-
-			var itemScore = $(obj).val();
-			if (itemScore == "" || isNaN(itemScore)) {
-				itemScore = 0;
-			}
-
-			var perFullScore = $("#perScore" + recordId).val() || 0;
-			if (perFullScore == "" || isNaN(perFullScore)) {
-				perFullScore = 0;
-			}
-			if (parseFloat(itemScore) > parseFloat(perFullScore)) {
-				rangelimit = 1;
-				$(obj).val("");
-				$.toast({
-					type: "notice",
-					content: "不能超过该小题最高分 " + perFullScore + "分"
-				});
-				return false;
-			}
-
-			var perMinScore = $("#perMinScore" + recordId).val();
-			var perMaxScore = $("#perMaxScore" + recordId).val();
-			if (parseFloat(itemScore) < parseFloat(perMinScore)) {
-				rangelimit = 1;
-				$(obj).val("");
-				$.toast({
-					type: "notice",
-					content: "教师已设置互评分数不能低于 " + perMinScore + "分，请重新打分"
-				});
-				return false;
-			}
-			if (parseFloat(itemScore) > parseFloat(perMaxScore)) {
-				rangelimit = 1;
-				$(obj).val("");
-				$.toast({
-					type: "notice",
-					content: "教师已设置互评分数不能高于 " + perMaxScore + "分，请重新打分"
-				});
-				return false;
-			}
-		});
-
-		if (rangelimit == 1) {
-			return false;
-		}
-	}
-
-	var recordIds = "146865122,146865123,146865124,";
-	$("#recordIds").val(recordIds);
-	var score = $("#sumScore").val();
-	score = $.trim(score);
-	if (score.length == 0) {
-		$.toast({
-			type : 'notice',
-			content : "请输入分数！"
-		});
-		return;
-	}
-	
-	if (Number(score) < 0) {
-		$.toast({
-			type : 'notice',
-			content : "分数不能小于0！"
-		});
-		return;
-	}
-	
-	if (Number(score) > Number(fullScore)) {
-		$.toast({
-			type : 'notice',
-			content : "分数不能超过满分" + fullScore
-		});
-		return;
-	}
-	
-	if (isNaN(score)) {
-		$.toast({
-			type : 'notice',
-			content : "分数只能是数字！"
-		});
-		return;
-	}
-	
-	var pattern = /^[0-9]+([.]\d{1})?$/;
-	if ( !pattern.test(score)) {
-		$.toast({
-			type : 'notice',
-			content : "最高保留一位小数！"
-		});
-		return false;
-	}
-
-	var stuMarkNum = $("#stuMarkNum").val() || 0;
-
-	var markNumFlag = true;
-	var markids = "146865122,146865123,146865124,";
-	var markIdArr = markids.split(",");
-	if (parseInt(stuMarkNum) > 0) {
-		for (var i = 0; i < markIdArr.length - 1; i++) {
-			var markid = markIdArr[i];
-			var markEditor = UE.getEditor("answer" + markid);
-			if (undefined == markEditor || markEditor == null) {
-				continue;
-			}
-			var num = markEditor.pureWordCount();
-			if (num < parseInt(stuMarkNum)) {
-				markNumFlag = false;
-				break;
-			}
-		}
-	}
-
-	if (!markNumFlag) {
-		$.toast({
-			type : 'notice',
-			content : "批语不能少于" + stuMarkNum + "字数"
-		});
-		return false;
-	}
-
-	
-	if (Number(score) == 0) {
-        var tips = "总分为0，确认要提交批阅结果吗？";
-        workPop(tips, "提交", "取消", function() {
-            submit(score);
-        });
-	}else{
-        submit(score);
-	}
-
-}
-function submit(score){
-    var url = $("#evalForm").attr("action") + "?evaluationId=" + evaluationId + "&score=" + score;
-    $("#evalForm").attr("action", url)
-    $.toast({
-        type : 'loading',
-        time : 0,
-        content : "正在提交..."
-    });
-
-    setCompoundQuesScore();
-    setCompoundQuesComment();
-
-    document.evalForm.submit();
-}
-function setCompoundQuesScore() {
-	$(".compoundQues").each(function(index, obj) {
-		var compoundQuesChildScore = {};
-		var recordId = $(this).attr("data");
-		var childQuesMarkList = $(this).find(".childQuesMark");
-		if (childQuesMarkList.length == 0) {
-			return true;
-		}
-		var item = {};
-		childQuesMarkList.each(function(index, obj) {
-			var itemId = $(this).attr("id");
-			var perQuesScore = $(this).val();
-
-			var itemValue = {};
-			if (isNaN(perQuesScore) || perQuesScore == "") {
-				perQuesScore = 0;
-			}
-			perQuesScore = parseFloat(perQuesScore);
-			itemValue.score = perQuesScore;
-			item[itemId] = itemValue;
-		});
-		var compoundQuesScore = JSON.stringify(item);
-		$("#score" + recordId).val(compoundQuesScore);
-	});
-}
-
-function setCompoundQuesComment() {
-	$(".compoundQues").each(function(index, obj) {
-		var recordId = $(this).attr("data");
-		var childQuesMarkList = $(this).find(".childQuesMark");
-		if (childQuesMarkList.length == 0) {
-			return true;
-		}
-		var item = {};
-		childQuesMarkList.each(function(index, obj) {
-			var itemId = $(this).attr("id");
-			var editor = UE.getEditor("answer" + itemId);
-			var comment = editor.getContent();
-			item[itemId] = comment;
-		});
-		var commentStr = JSON.stringify(item);
-		$("#answer" + recordId).val(commentStr);
-	});
-}
-
-//编辑
-$('.kark_comment_input').click(function(){
-	$(this).hide()
-	$(this).next().show()
-
-})
-
-$(document).ready(function () {
-	$("#textCon").niceScroll({cursorborder: "", cursorwidth: "8px", cursorcolor: "#E6ECF5", boxzoom: false}); // First scrollable DIV\
-	//默认打开  有内容的编辑框
-	var kark_comment = $('.kark_comment');
-	if (kark_comment != null) {
-		for (var i = 0; i < kark_comment.length; i++) {
-			var kark = kark_comment.eq(i);
-			if (kark.find('textarea').eq(0).val() != '') {
-				kark.find('.kark_comment_input').hide();
-				kark.find('.kark_comment_edit').show();
-			} else {
-				kark.find('.kark_comment_input').show();
-				kark.find('.kark_comment_edit').hide();
-			}
-		}
-	}
-
-	$(".wordCon").niceScroll({cursorborder: "", cursorwidth: "8px", cursorcolor: "#E6ECF5", boxzoom: false});
-});
-
-</script>
 </body>
 </html>

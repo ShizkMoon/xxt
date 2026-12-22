@@ -7,7 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 use xxt_core::contract::v2::{
-    question_set_digest, unsupported_summary, AssetRole, BlockedReason, Question, QuestionSet,
+    question_set_digest, unsupported_summary, ArtifactKind, AssetRole, BlockedReason, Question,
+    QuestionSet,
 };
 
 use crate::kernel::cas::Cas;
@@ -313,9 +314,30 @@ pub struct QuizAssetSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub option_key: Option<String>,
     pub role: AssetRole,
-    pub objectid: String,
+    /// 题目页给出的 32 位对象 id；直链素材在准备阶段下载入 CAS 后为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objectid: Option<String>,
+    /// 直链素材入 CAS 后的 sha256；objectid 素材为 `None`。checkpoint 绝不存直链 URL。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
+}
+
+/// 已上传附件的 checkpoint 记录：只存定位与摘要，不含本地路径、文件名或答案。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuizUploadedArtifact {
+    pub owner: String,
+    pub slot: u32,
+    pub kind: ArtifactKind,
+    pub sha256: String,
+    pub objectid: String,
+    pub embed_digest: String,
 }
 
 /// quiz 任务点的持久状态。
@@ -343,6 +365,9 @@ pub struct QuizState {
     pub unsupported_notified: bool,
     #[serde(default)]
     pub exhausted_notified: bool,
+    /// 上传成功后逐项写入的附件复用记录；旧 checkpoint 缺省为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uploaded_artifacts: Vec<QuizUploadedArtifact>,
 }
 
 impl QuizState {

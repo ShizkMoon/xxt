@@ -1,9 +1,3 @@
-//! `captchas`：统一 challenge 的建行、原子认领、完成、失败与释放。
-//!
-//! 竞争规则（设计 §5.2）：`pending` 或 `solving` 且租约已过期的行才能被认领，认领原子地
-//! 置 `solving`、写 `solver` 与 `lease_until`，并发提交只有一个成功；完成 / 失败 / 释放都
-//! 要求调用方仍持有未过期租约。`consumed` / `failed` / `expired` 之后清空 `context_enc`。
-
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 
 use super::{
@@ -11,7 +5,6 @@ use super::{
     StoreError,
 };
 
-/// 一次尝试租约的默认长度（秒）。
 pub const CAPTCHA_LEASE_SECS: i64 = 30;
 
 const COLUMNS: &str = "id, profile_id, run_id, purpose, kind, scope, state, payload, context_enc, \
@@ -48,12 +41,10 @@ fn load(conn: &Connection, id: &str) -> rusqlite::Result<Option<Captcha>> {
 }
 
 impl Store {
-    /// 新建一条 `pending` 的 challenge。`payload` 必须是 JSON（不含答案）。
     pub fn create_captcha(&mut self, new: NewCaptcha, now: i64) -> Result<Captcha, StoreError> {
         self.insert_captcha_in(self.conn(), new, now)
     }
 
-    /// 在给定连接（含已开启事务）里插入 challenge 行；校验口径与 `create_captcha` 相同。
     pub(crate) fn insert_captcha_in(
         &self,
         conn: &Connection,
@@ -92,8 +83,6 @@ impl Store {
         })
     }
 
-    /// 给定连接（含已开启事务）里查该 run 最早一条仍开放（pending/solving 且未过期）
-    /// 的 challenge；用于保证同一 run 至多一条开放 challenge。
     pub(crate) fn open_captcha_for_run_in(
         &self,
         conn: &Connection,
@@ -115,11 +104,6 @@ impl Store {
             .optional()?)
     }
 
-    /// 查 profile 下指定用途与 scope 最早一条开放、不绑 run 的读命令 challenge。
-    ///
-    /// `run_id IS NULL` 让读命令的 profile 级 challenge 与 run 级 challenge 互不干扰；
-    /// 只匹配 `kind='image'` 且带加密验证器 context 的行，避免复用旧格式或其它 verifier
-    /// 的 challenge；同一 profile+purpose+scope 由调用方在事务内二次查询去重。
     pub(crate) fn open_captcha_for_scope(
         &self,
         profile_id: i64,
@@ -130,7 +114,6 @@ impl Store {
         self.open_captcha_for_scope_in(self.conn(), profile_id, purpose, scope, now)
     }
 
-    /// 在给定连接（含已开启事务）里查无 run、按 purpose+scope 开放的 challenge。
     pub(crate) fn open_captcha_for_scope_in(
         &self,
         conn: &Connection,
@@ -155,15 +138,10 @@ impl Store {
             .optional()?)
     }
 
-    /// 按 id 读；没有返回 `None`。
     pub fn captcha(&self, id: &str) -> Result<Option<Captcha>, StoreError> {
         Ok(load(self.conn(), id)?)
     }
 
-    /// 原子认领：`pending` 或租约已过期的 `solving` 行才能被认领。
-    ///
-    /// 行已过期时先落库为 `expired`（并清空 `context_enc`）再返回
-    /// `CaptchaUnavailable { state: "expired" }`。
     pub fn claim_captcha(
         &mut self,
         id: &str,
@@ -236,8 +214,6 @@ impl Store {
         Ok(claimed)
     }
 
-    /// 完成认领：要求 `solver` 仍持有未过期租约且 challenge 未过期；置 `consumed` 并清空
-    /// `context_enc`。
     pub fn complete_captcha(
         &mut self,
         id: &str,
@@ -261,7 +237,6 @@ impl Store {
         })
     }
 
-    /// 终止为 `failed`：要求 `solver` 仍持有未过期租约且 challenge 未过期；清空 `context_enc`。
     pub fn fail_captcha(
         &mut self,
         id: &str,
@@ -285,10 +260,6 @@ impl Store {
         })
     }
 
-    /// 释放租约并记一次失败尝试（错答或放弃）。
-    ///
-    /// `attempts + 1`；未达 `max_attempts` 时回到 `pending` 并清空 `solver` / 租约，
-    /// 达到上限时置 `failed` 并清空 `context_enc`。要求调用方仍持有未过期租约。
     pub fn release_captcha(
         &mut self,
         id: &str,
@@ -364,8 +335,6 @@ impl Store {
         Ok(released)
     }
 
-    /// 尚未消费且未过期（`state NOT IN ('consumed','expired')` 且 `expires_at > now`）的
-    /// challenge；`temp.clean` 的保护集用它。
     pub fn open_captchas(&self, now: i64) -> Result<Vec<Captcha>, StoreError> {
         let mut stmt = self.conn().prepare(&format!(
             "SELECT {COLUMNS} FROM captchas
@@ -380,7 +349,6 @@ impl Store {
         Ok(captchas)
     }
 
-    /// 绑定到指定 run 的最新 challenge（按创建时间、id 倒序）；没有则 `None`。
     pub fn latest_captcha_for_run(
         &self,
         profile_id: i64,

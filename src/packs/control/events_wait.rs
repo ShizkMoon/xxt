@@ -17,16 +17,13 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 use xxt_core::contract::v2::manifest::{Effect, Scope};
-use xxt_core::contract::v2::{
-    EventRecord, EventType, EventVersion, EventsPage, EventsVersion, NextStep,
-};
+use xxt_core::contract::v2::{EventsPage, EventsVersion, NextStep};
 
 use crate::kernel::command::{BoxFuture, Command, CommandMeta, TypedCommand};
 use crate::kernel::dispatcher::Context;
 use crate::kernel::error::{ErrorCode, KernelError};
-use crate::kernel::events::validate_payload;
+use crate::kernel::events::event_record;
 use crate::kernel::registry::Registry;
-use crate::kernel::store::Event;
 use crate::kernel::waiter::Waiter;
 
 /// 事件保留天数。
@@ -146,6 +143,11 @@ pub async fn wait_events_with(
         (None, None) => latest_at_start,
     };
 
+    let record = |outcome: &'static str| {
+        if let Some(metrics) = &metrics {
+            metrics.record_events_wait(outcome, started.elapsed().as_secs_f64());
+        }
+    };
     let mut remaining = Duration::from_secs(u64::from(timeout_s));
     loop {
         if after_arg.is_some() {
@@ -163,17 +165,12 @@ pub async fn wait_events_with(
             )
             .map_err(KernelError::from)?;
         if !events.is_empty() {
-            let next_cursor = events
-                .last()
-                .map(|event| event.seq)
-                .unwrap_or(latest_at_start);
+            let next_cursor = events.last().map_or(latest_at_start, |event| event.seq);
             let records = events
                 .iter()
                 .map(event_record)
                 .collect::<Result<Vec<_>, _>>()?;
-            if let Some(metrics) = &metrics {
-                metrics.record_events_wait("event", started.elapsed().as_secs_f64());
-            }
+            record("event");
             return Ok(EventsPage {
                 schema_version: EventsVersion,
                 events: records,
@@ -185,9 +182,7 @@ pub async fn wait_events_with(
                 .store
                 .latest_event_seq(profile_id)
                 .map_err(KernelError::from)?;
-            if let Some(metrics) = &metrics {
-                metrics.record_events_wait("timeout", started.elapsed().as_secs_f64());
-            }
+            record("timeout");
             return Ok(EventsPage {
                 schema_version: EventsVersion,
                 events: Vec::new(),
@@ -220,44 +215,16 @@ fn check_truncated(
         .store
         .latest_event_seq(profile_id)
         .map_err(KernelError::from)?;
-    Err(
-        KernelError::new(
-            ErrorCode::EventsTruncated,
-            format!(
-                "事件游标 {after} 早于保留窗口（{EVENTS_RETENTION_DAYS} 天或 {EVENTS_RETENTION_ROWS} 行）；最新游标 {latest}"
-            ),
-        )
-        .with_next(NextStep::Fix {
-            hint: format!("用 --after {latest} 从最新游标重新开始"),
-        })
-        .with_details(json!({
-            "latest_cursor": latest,
-            "retention_secs": EVENTS_RETENTION_SECS,
-            "retention_rows": EVENTS_RETENTION_ROWS,
-        })),
+    Err(KernelError::new(
+        ErrorCode::EventsTruncated,
+        format!("事件游标 {after} 早于保留窗口（{EVENTS_RETENTION_DAYS} 天或 {EVENTS_RETENTION_ROWS} 行）；最新游标 {latest}"),
     )
-}
-
-/// 库里的 `events` 行 → 安全的事件记录。负载再校验一次 schema / 敏感键，畸形行不输出。
-fn event_record(event: &Event) -> Result<EventRecord, KernelError> {
-    let event_type = EventType::parse(&event.event_type).ok_or_else(|| {
-        KernelError::internal(format!(
-            "事件 {} 的类型未知：{}",
-            event.seq, event.event_type
-        ))
-    })?;
-    validate_payload(event_type, &event.payload)
-        .map_err(|err| KernelError::internal(format!("事件 {} 负载校验失败：{err}", event.seq)))?;
-    let data: serde_json::Value = serde_json::from_str(&event.payload).map_err(|err| {
-        KernelError::internal(format!("事件 {} 负载不是合法 JSON：{err}", event.seq))
-    })?;
-    Ok(EventRecord {
-        schema_version: EventVersion,
-        seq: event.seq,
-        profile_id: event.profile_id,
-        run_id: event.run_id.clone(),
-        event_type,
-        created_at: event.created_at,
-        data,
+    .with_next(NextStep::Fix {
+        hint: format!("用 --after {latest} 从最新游标重新开始"),
     })
+    .with_details(json!({
+        "latest_cursor": latest,
+        "retention_secs": EVENTS_RETENTION_SECS,
+        "retention_rows": EVENTS_RETENTION_ROWS,
+    })))
 }

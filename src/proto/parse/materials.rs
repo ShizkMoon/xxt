@@ -1,8 +1,4 @@
 //! 课程资料区（`mooc2-ans/coursedata/stu-datalist`）解析。
-//!
-//! 每一项是一个 `<dt onclick="toOpen('名字','类型',id,'…','enc')">`。参数按 `onclick`
-//! 字符串里的顺序取，不依赖 CSS 类：页面把列表项渲染成 `dt` 还是 `li` 会影响选择器，
-//! 但 `toOpen` 的签名没变过。
 
 use scraper::Html;
 
@@ -18,22 +14,16 @@ pub fn parse_materials(html: &str) -> Result<Vec<Material>, ProtoError> {
 
 fn materials_in(doc: &Html) -> Vec<Material> {
     let mut out: Vec<Material> = Vec::new();
-    for node in doc.select(&selector("[onclick*=\"toOpen(\"]")) {
-        let Some(onclick) = node.value().attr("onclick") else {
+    for node in doc.select(selector("[onclick*=\"toOpen(\"]")) {
+        let Some(args) = node.value().attr("onclick").and_then(to_open_args) else {
             continue;
         };
-        let Some(args) = to_open_args(onclick) else {
-            continue;
-        };
-        // 10 个参数：名字 / 类型 / dataId / 四个签名片段 / 两个数字 / 保留 / enc。
         if args.len() < 10 {
             continue;
         }
         let Some(data_id) = args[2].trim().parse::<i64>().ok() else {
             continue;
         };
-        // 真实页面每个资料同时挂在 `li.dataBody_file` 与内层 `dt` 上，两处 onclick
-        // 都带同一 dataId；按 dataId 去重（首次出现即列表顺序）。
         if out.iter().any(|item| item.data_id == data_id) {
             continue;
         }
@@ -48,8 +38,6 @@ fn materials_in(doc: &Html) -> Vec<Material> {
     out
 }
 
-/// `toOpen('a','b',1,'c','d','e',1,2,'f','g')` → 各参数（引号剥掉，逗号分隔）。
-/// 引号内的逗号不算分隔符：名字里有逗号是常事，页面编码后会原样留在引号里。
 fn to_open_args(onclick: &str) -> Option<Vec<String>> {
     let start = onclick.find("toOpen(")? + "toOpen(".len();
     let mut args: Vec<String> = Vec::new();

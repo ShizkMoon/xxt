@@ -1,46 +1,26 @@
-//! 进程内 Prometheus 指标服务：无外部依赖，标签基数固定。
-//!
-//! 指标实例按数据库路径注册（[`register_metrics_for_path`]），内核各写路径只需
-//! [`metrics_for_path`] 取回同一实例；HTTP 入口直接持有同一 `Arc`。这样不同数据目录 /
-//! 集成测试之间互不串数据，而未注册路径返回 `None`（记录端静默跳过）。
-//! 任何标签都不包含 profile id、run id、手机号、路径或密钥。
-
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-/// HTTP / outbox / events 等待的通用延迟桶（秒）。
-const LATENCY_BUCKETS: &[(&str, f64)] = &[
-    ("0.005", 0.005),
-    ("0.01", 0.01),
-    ("0.025", 0.025),
-    ("0.05", 0.05),
-    ("0.1", 0.1),
-    ("0.25", 0.25),
-    ("0.5", 0.5),
-    ("1", 1.0),
-    ("2.5", 2.5),
-    ("5", 5.0),
-    ("10", 10.0),
-    ("30", 30.0),
-];
-/// Gate 等待秒数桶：覆盖秒级到 30 分钟退避。
-const GATE_WAIT_BUCKETS: &[(&str, f64)] = &[
-    ("0.1", 0.1),
-    ("0.25", 0.25),
-    ("0.5", 0.5),
-    ("1", 1.0),
-    ("2", 2.0),
-    ("5", 5.0),
-    ("10", 10.0),
-    ("30", 30.0),
-    ("60", 60.0),
-    ("300", 300.0),
-    ("1800", 1800.0),
-];
+macro_rules! buckets {
+    ($($label:literal => $value:literal),* $(,)?) => {
+        &[$(($label, $value)),*]
+    };
+}
 
-/// 按数据库路径索引的进程内指标注册表（弱引用，实例释放后自动失效）。
+const LATENCY_BUCKETS: &[(&str, f64)] = buckets! {
+    "0.005" => 0.005, "0.01" => 0.01, "0.025" => 0.025, "0.05" => 0.05,
+    "0.1" => 0.1, "0.25" => 0.25, "0.5" => 0.5, "1" => 1.0,
+    "2.5" => 2.5, "5" => 5.0, "10" => 10.0, "30" => 30.0,
+};
+const GATE_WAIT_BUCKETS: &[(&str, f64)] = buckets! {
+    "0.1" => 0.1, "0.25" => 0.25, "0.5" => 0.5, "1" => 1.0, "2" => 2.0,
+    "5" => 5.0, "10" => 10.0, "30" => 30.0, "60" => 60.0, "300" => 300.0, "1800" => 1800.0,
+};
+
 fn registry() -> &'static Mutex<BTreeMap<PathBuf, Weak<Metrics>>> {
     static REGISTRY: OnceLock<Mutex<BTreeMap<PathBuf, Weak<Metrics>>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
@@ -50,22 +30,22 @@ fn path_key(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// 将一个指标实例登记到数据库路径（后登记的覆盖同名路径）。
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub fn register_metrics_for_path(path: &Path, metrics: &Arc<Metrics>) {
     let key = path_key(path);
-    let mut map = registry()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut map = lock(registry());
     map.retain(|_, weak| weak.strong_count() > 0);
     map.insert(key, Arc::downgrade(metrics));
 }
 
-/// 取该数据库路径对应的共享指标实例；未登记或已释放时返回 `None`。
 pub fn metrics_for_path(path: &Path) -> Option<Arc<Metrics>> {
     let key = path_key(path);
-    let mut map = registry()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut map = lock(registry());
     let weak = map.get(&key)?;
     let upgraded = weak.upgrade();
     if upgraded.is_none() {
@@ -125,16 +105,9 @@ impl HistogramMetric {
     }
 
     fn observe(&self, labels: &[(&str, &str)], value: f64) {
-        let key: Labels = labels
-            .iter()
-            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
-            .collect();
-        let mut series = self
-            .series
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut series = lock(&self.series);
         let data = series
-            .entry(key)
+            .entry(label_key(labels))
             .or_insert_with(|| HistogramData::new(self.bounds.len()));
         data.observe(self.bounds, value);
     }
@@ -142,31 +115,27 @@ impl HistogramMetric {
     fn render(&self, out: &mut String) {
         out.push_str(&format!("# HELP {} {}\n", self.name, self.help));
         out.push_str(&format!("# TYPE {} histogram\n", self.name));
-        let series = self
-            .series
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let series = lock(&self.series);
         for (labels, data) in series.iter() {
             let rendered = render_label_pairs(labels, None);
             for (index, (le, _)) in self.bounds.iter().enumerate() {
                 let labels_with_le = render_label_pairs(labels, Some(("le", le)));
-                out.push_str(&format!(
-                    "{}_bucket{} {}\n",
+                let _ = writeln!(
+                    out,
+                    "{}_bucket{} {}",
                     self.name, labels_with_le, data.buckets[index]
-                ));
+                );
             }
             let inf_labels = render_label_pairs(labels, Some(("le", "+Inf")));
-            out.push_str(&format!(
-                "{}_bucket{} {}\n",
-                self.name, inf_labels, data.count
-            ));
-            out.push_str(&format!(
-                "{}_sum{} {}\n",
+            let _ = writeln!(out, "{}_bucket{} {}", self.name, inf_labels, data.count);
+            let _ = writeln!(
+                out,
+                "{}_sum{} {}",
                 self.name,
                 rendered,
                 format_prom_float(data.sum)
-            ));
-            out.push_str(&format!("{}_count{} {}\n", self.name, rendered, data.count));
+            );
+            let _ = writeln!(out, "{}_count{} {}", self.name, rendered, data.count);
         }
     }
 }
@@ -187,25 +156,15 @@ impl CounterMetric {
     }
 
     fn inc(&self, labels: &[(&str, &str)]) {
-        let key: Labels = labels
-            .iter()
-            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
-            .collect();
-        let mut series = self
-            .series
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let count = series.entry(key).or_insert(0);
+        let mut series = lock(&self.series);
+        let count = series.entry(label_key(labels)).or_insert(0);
         *count = count.saturating_add(1);
     }
 
     fn render(&self, out: &mut String) {
         out.push_str(&format!("# HELP {} {}\n", self.name, self.help));
         out.push_str(&format!("# TYPE {} counter\n", self.name));
-        let series = self
-            .series
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let series = lock(&self.series);
         for (labels, count) in series.iter() {
             out.push_str(&format!(
                 "{}{} {}\n",
@@ -217,21 +176,25 @@ impl CounterMetric {
     }
 }
 
-fn render_label_pairs(labels: &Labels, extra: Option<(&str, &str)>) -> String {
-    let mut pairs: Vec<(&str, &str)> = labels
+fn label_key(labels: &[(&str, &str)]) -> Labels {
+    labels
         .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+        .collect()
+}
+
+fn render_label_pairs(labels: &Labels, extra: Option<(&str, &str)>) -> String {
+    let render = |name: &str, value: &str| format!("{name}=\"{}\"", escape_label_value(value));
+    let mut rendered: Vec<String> = labels
+        .iter()
+        .map(|(name, value)| render(name, value))
         .collect();
     if let Some((name, value)) = extra {
-        pairs.push((name, value));
+        rendered.push(render(name, value));
     }
-    if pairs.is_empty() {
+    if rendered.is_empty() {
         return String::new();
     }
-    let rendered: Vec<String> = pairs
-        .into_iter()
-        .map(|(name, value)| format!("{}=\"{}\"", name, escape_label_value(value)))
-        .collect();
     format!("{{{}}}", rendered.join(","))
 }
 
@@ -252,23 +215,15 @@ fn format_prom_float(value: f64) -> String {
     if value == 0.0 {
         return "0".to_string();
     }
-    let mut text = format!("{value:.6}");
-    if text.contains('.') {
-        while text.ends_with('0') {
-            text.pop();
-        }
-        if text.ends_with('.') {
-            text.pop();
-        }
-    }
-    if text.is_empty() || text == "-0" {
+    let text = format!("{value:.6}");
+    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
         "0".to_string()
     } else {
-        text
+        trimmed.to_string()
     }
 }
 
-/// 一次性 scrape 的 runs 状态计数。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RunStateCounts {
     pub waiting: u64,
@@ -305,16 +260,15 @@ impl RunStateCounts {
     }
 }
 
-/// 进程内共享指标：旧的固定计数器 + 新增直方图 / 低基数标签计数器。
 pub struct Metrics {
     start: Instant,
-    requests: std::sync::atomic::AtomicU64,
-    errors: std::sync::atomic::AtomicU64,
-    rate_limited: std::sync::atomic::AtomicU64,
-    commands: std::sync::atomic::AtomicU64,
-    active_connections: std::sync::atomic::AtomicU64,
-    outbox_retries: std::sync::atomic::AtomicU64,
-    run_lease_takeovers: std::sync::atomic::AtomicU64,
+    requests: AtomicU64,
+    errors: AtomicU64,
+    rate_limited: AtomicU64,
+    commands: AtomicU64,
+    active_connections: AtomicU64,
+    outbox_retries: AtomicU64,
+    run_lease_takeovers: AtomicU64,
     http_latency: HistogramMetric,
     http_requests: CounterMetric,
     gate_wait: HistogramMetric,
@@ -341,55 +295,52 @@ impl Default for Metrics {
     }
 }
 
+macro_rules! metric_line {
+    ($out:expr; $kind:literal; $name:literal; $help:literal; $value:expr) => {
+        let _ = writeln!(
+            $out,
+            "# HELP {} {}\n# TYPE {} {}\n{} {}",
+            $name, $help, $name, $kind, $name, $value
+        );
+    };
+}
+
+macro_rules! hist {
+    ($name:expr, $help:expr, $bounds:expr) => {
+        HistogramMetric::new($name, $help, $bounds)
+    };
+}
+
+macro_rules! counter {
+    ($name:expr, $help:expr) => {
+        CounterMetric::new($name, $help)
+    };
+}
+
 impl Metrics {
     pub fn new() -> Self {
         Self {
             start: Instant::now(),
-            requests: std::sync::atomic::AtomicU64::new(0),
-            errors: std::sync::atomic::AtomicU64::new(0),
-            rate_limited: std::sync::atomic::AtomicU64::new(0),
-            commands: std::sync::atomic::AtomicU64::new(0),
-            active_connections: std::sync::atomic::AtomicU64::new(0),
-            outbox_retries: std::sync::atomic::AtomicU64::new(0),
-            run_lease_takeovers: std::sync::atomic::AtomicU64::new(0),
-            http_latency: HistogramMetric::new(
-                "xxt_http_request_duration_seconds",
-                "HTTP request duration in seconds.",
-                LATENCY_BUCKETS,
-            ),
-            http_requests: CounterMetric::new(
-                "xxt_http_requests_total",
-                "HTTP requests by method, route class and status class.",
-            ),
-            gate_wait: HistogramMetric::new(
-                "xxt_gate_wait_seconds",
-                "Gate-required wait duration in seconds.",
-                GATE_WAIT_BUCKETS,
-            ),
-            gate_waits: CounterMetric::new("xxt_gate_waits_total", "Gate wait events by reason."),
-            outbox_delivery: HistogramMetric::new(
-                "xxt_outbox_delivery_seconds",
-                "Outbox delivery attempt duration in seconds.",
-                LATENCY_BUCKETS,
-            ),
-            outbox_deliveries: CounterMetric::new(
-                "xxt_outbox_deliveries_total",
-                "Outbox delivery attempts by outcome.",
-            ),
-            events_wait: HistogramMetric::new(
-                "xxt_events_wait_seconds",
-                "events.wait duration in seconds.",
-                LATENCY_BUCKETS,
-            ),
-            events_waits: CounterMetric::new(
-                "xxt_events_waits_total",
-                "events.wait completions by outcome.",
-            ),
+            requests: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            rate_limited: AtomicU64::new(0),
+            commands: AtomicU64::new(0),
+            active_connections: AtomicU64::new(0),
+            outbox_retries: AtomicU64::new(0),
+            run_lease_takeovers: AtomicU64::new(0),
+            http_latency: hist! { "xxt_http_request_duration_seconds", "HTTP request duration in seconds.", LATENCY_BUCKETS },
+            http_requests: counter! { "xxt_http_requests_total", "HTTP requests by method, route class and status class." },
+            gate_wait: hist! { "xxt_gate_wait_seconds", "Gate-required wait duration in seconds.", GATE_WAIT_BUCKETS },
+            gate_waits: counter! { "xxt_gate_waits_total", "Gate wait events by reason." },
+            outbox_delivery: hist! { "xxt_outbox_delivery_seconds", "Outbox delivery attempt duration in seconds.", LATENCY_BUCKETS },
+            outbox_deliveries: counter! { "xxt_outbox_deliveries_total", "Outbox delivery attempts by outcome." },
+            events_wait: hist! { "xxt_events_wait_seconds", "events.wait duration in seconds.", LATENCY_BUCKETS },
+            events_waits: counter! { "xxt_events_waits_total", "events.wait completions by outcome." },
         }
     }
 
-    fn bump(counter: &std::sync::atomic::AtomicU64) {
-        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    fn bump(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn inc_errors(&self) {
@@ -409,8 +360,7 @@ impl Metrics {
     }
 
     pub fn connection_closed(&self) {
-        self.active_connections
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        self.active_connections.fetch_sub(1, Ordering::Relaxed);
     }
 
     pub fn record_http_request(&self, method: &str, route: &str, status: u16, duration: Duration) {
@@ -466,70 +416,34 @@ impl Metrics {
         Self::bump(&self.run_lease_takeovers);
     }
 
-    /// 渲染 Prometheus 文本格式；`runs` 是 scrape 时读取的 runs 状态计数。
     pub fn render(&self, ready: bool, runs: &RunStateCounts) -> String {
         use std::sync::atomic::Ordering::Relaxed;
         let uptime = self.start.elapsed().as_secs();
         let ready_value = u8::from(ready);
         let mut out = String::new();
-        out.push_str(&format!(
-            "# HELP xxt_uptime_seconds Process uptime in seconds.\n\
-             # TYPE xxt_uptime_seconds gauge\n\
-             xxt_uptime_seconds {uptime}\n\
-             # HELP xxt_ready Whether serve startup self-check completed.\n\
-             # TYPE xxt_ready gauge\n\
-             xxt_ready {ready_value}\n\
-             # HELP xxt_requests_total HTTP requests handled.\n\
-             # TYPE xxt_requests_total counter\n\
-             xxt_requests_total {}\n\
-             # HELP xxt_errors_total HTTP responses with 4xx/5xx status.\n\
-             # TYPE xxt_errors_total counter\n\
-             xxt_errors_total {}\n\
-             # HELP xxt_rate_limited_total Requests rejected by per-key token bucket.\n\
-             # TYPE xxt_rate_limited_total counter\n\
-             xxt_rate_limited_total {}\n\
-             # HELP xxt_commands_total POST /v1/commands invocations.\n\
-             # TYPE xxt_commands_total counter\n\
-             xxt_commands_total {}\n\
-             # HELP xxt_active_connections Active HTTP connections.\n\
-             # TYPE xxt_active_connections gauge\n\
-             xxt_active_connections {}\n",
-            self.requests.load(Relaxed),
-            self.errors.load(Relaxed),
-            self.rate_limited.load(Relaxed),
-            self.commands.load(Relaxed),
-            self.active_connections.load(Relaxed),
-        ));
+        metric_line!(out; "gauge"; "xxt_uptime_seconds"; "Process uptime in seconds."; uptime);
+        metric_line!(out; "gauge"; "xxt_ready"; "Whether serve startup self-check completed."; ready_value);
+        metric_line!(out; "counter"; "xxt_requests_total"; "HTTP requests handled."; self.requests.load(Relaxed));
+        metric_line!(out; "counter"; "xxt_errors_total"; "HTTP responses with 4xx/5xx status."; self.errors.load(Relaxed));
+        metric_line!(out; "counter"; "xxt_rate_limited_total"; "Requests rejected by per-key token bucket."; self.rate_limited.load(Relaxed));
+        metric_line!(out; "counter"; "xxt_commands_total"; "POST /v1/commands invocations."; self.commands.load(Relaxed));
+        metric_line!(out; "gauge"; "xxt_active_connections"; "Active HTTP connections."; self.active_connections.load(Relaxed));
         self.http_latency.render(&mut out);
         self.http_requests.render(&mut out);
         self.gate_wait.render(&mut out);
         self.gate_waits.render(&mut out);
-        out.push_str(
-            "# HELP xxt_outbox_retries_total Outbox delivery failures scheduled for retry.\n\
-             # TYPE xxt_outbox_retries_total counter\n",
-        );
-        out.push_str(&format!(
-            "xxt_outbox_retries_total {}\n",
-            self.outbox_retries.load(Relaxed)
-        ));
+        metric_line!(out; "counter"; "xxt_outbox_retries_total"; "Outbox delivery failures scheduled for retry."; self.outbox_retries.load(Relaxed));
         self.outbox_delivery.render(&mut out);
         self.outbox_deliveries.render(&mut out);
         self.events_wait.render(&mut out);
         self.events_waits.render(&mut out);
-        out.push_str(
-            "# HELP xxt_run_lease_takeovers_total Expired run leases taken over.\n\
-             # TYPE xxt_run_lease_takeovers_total counter\n",
-        );
-        out.push_str(&format!(
-            "xxt_run_lease_takeovers_total {}\n",
-            self.run_lease_takeovers.load(Relaxed)
-        ));
-        out.push_str(
-            "# HELP xxt_runs Current number of runs by state.\n\
-             # TYPE xxt_runs gauge\n",
+        metric_line!(out; "counter"; "xxt_run_lease_takeovers_total"; "Expired run leases taken over."; self.run_lease_takeovers.load(Relaxed));
+        let _ = writeln!(
+            out,
+            "# HELP xxt_runs Current number of runs by state.\n# TYPE xxt_runs gauge"
         );
         for (state, count) in runs.entries() {
-            out.push_str(&format!("xxt_runs{{state=\"{state}\"}} {count}\n"));
+            let _ = writeln!(out, "xxt_runs{{state=\"{state}\"}} {count}");
         }
         out
     }
@@ -538,7 +452,6 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn histogram_renders_cumulative_buckets_sum_and_count() {
         let metrics = Metrics::new();
@@ -547,23 +460,18 @@ mod tests {
         let mut runs = RunStateCounts::default();
         runs.add("waiting", 2);
         let text = metrics.render(true, &runs);
-        assert!(text.contains("# TYPE xxt_http_request_duration_seconds histogram"));
-        assert!(text.contains(
-            "xxt_http_request_duration_seconds_bucket{method=\"GET\",route=\"healthz\",status_class=\"2xx\",le=\"0.025\"} 1"
-        ));
-        assert!(text.contains(
-            "xxt_http_request_duration_seconds_bucket{method=\"GET\",route=\"healthz\",status_class=\"2xx\",le=\"+Inf\"} 1"
-        ));
-        assert!(text.contains(
-            "xxt_http_request_duration_seconds_count{method=\"GET\",route=\"healthz\",status_class=\"2xx\"} 1"
-        ));
-        assert!(text.contains(
-            "xxt_http_requests_total{method=\"GET\",route=\"healthz\",status_class=\"5xx\"} 1"
-        ));
-        assert!(text.contains("xxt_runs{state=\"waiting\"} 2"));
-        assert!(text.contains("xxt_runs{state=\"running\"} 0"));
+        for expected in [
+            "# TYPE xxt_http_request_duration_seconds histogram",
+            "xxt_http_request_duration_seconds_bucket{method=\"GET\",route=\"healthz\",status_class=\"2xx\",le=\"0.025\"} 1",
+            "xxt_http_request_duration_seconds_bucket{method=\"GET\",route=\"healthz\",status_class=\"2xx\",le=\"+Inf\"} 1",
+            "xxt_http_request_duration_seconds_count{method=\"GET\",route=\"healthz\",status_class=\"2xx\"} 1",
+            "xxt_http_requests_total{method=\"GET\",route=\"healthz\",status_class=\"5xx\"} 1",
+            "xxt_runs{state=\"waiting\"} 2",
+            "xxt_runs{state=\"running\"} 0",
+        ] {
+            assert!(text.contains(expected), "缺少 {expected}");
+        }
     }
-
     #[test]
     fn registry_returns_same_instance_and_prunes_dead_weak() {
         let dir = std::env::temp_dir().join(format!(

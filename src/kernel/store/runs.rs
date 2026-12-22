@@ -1,16 +1,41 @@
-//! `runs` 读写：新建、按 id 读取、按 profile 与状态列表、状态更新。
-//!
-//! 活跃唯一性由部分索引 `runs_active(profile_id, kind, input_digest) WHERE state IN
-//! ('running','waiting')` 在库里兜底：同一 profile 同一类 durable 执行的同一份输入最多一个
-//! 在跑；终态或取消后同摘要可以重新建 run。
-
 use rusqlite::{params, OptionalExtension, Row};
 
-use super::{map_write_error, NewRun, Run, RunKind, RunState, Store, StoreError, WaitingReason};
+use super::{
+    map_write_error, Captcha, NewRun, Run, RunKind, RunState, Store, StoreError, WaitingReason,
+};
 
 const COLUMNS: &str =
     "id, profile_id, kind, state, waiting_reason, not_before, checkpoint, result, \
                        input_digest, attempts, lease_owner, lease_until, created_at, updated_at";
+
+fn invalid(message: impl Into<String>) -> StoreError {
+    StoreError::InvalidInput(message.into())
+}
+
+fn not_found(id: &str) -> StoreError {
+    StoreError::NotFound {
+        entity: "runs",
+        id: id.to_string(),
+    }
+}
+
+macro_rules! state_update_params {
+    ($id:expr, $values:expr, $now:expr $(, $extra:expr)*) => {
+        params![
+            $id,
+            $values.state,
+            $values.waiting_reason,
+            $values.not_before,
+            $values.checkpoint,
+            $values.result,
+            $values.attempts,
+            $values.lease_owner,
+            $values.lease_until,
+            $now
+            $(, $extra)*
+        ]
+    };
+}
 
 fn run_row(row: &Row<'_>) -> rusqlite::Result<Run> {
     Ok(Run {
@@ -32,42 +57,18 @@ fn run_row(row: &Row<'_>) -> rusqlite::Result<Run> {
 }
 
 impl Store {
-    /// 新建一个 `running` 的 run。活跃唯一索引冲突时返回 `Conflict`；
-    /// `profile_id` 不存在时外键约束同样归为 `Conflict`。
     pub fn create_run(&mut self, new: NewRun, now: i64) -> Result<Run, StoreError> {
-        self.conn()
-            .execute(
-                "INSERT INTO runs (id, profile_id, kind, state, waiting_reason, not_before,
-                                   checkpoint, result, input_digest, attempts, lease_owner,
-                                   lease_until, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, 'running', NULL, NULL, ?4, NULL, ?5, 0, NULL, NULL, ?6, ?6)",
-                params![
-                    new.id,
-                    new.profile_id,
-                    new.kind,
-                    new.checkpoint,
-                    new.input_digest,
-                    now
-                ],
-            )
-            .map_err(|err| map_write_error("runs", err))?;
-        self.run(&new.id)?.ok_or_else(|| StoreError::NotFound {
-            entity: "runs",
-            id: new.id,
-        })
+        insert_run_in(self.conn(), &new, now)
     }
 
-    /// 按 id 读；没有返回 `None`。
     pub fn run(&self, id: &str) -> Result<Option<Run>, StoreError> {
         run_in(self.conn(), id)
     }
 
-    /// 按 id 读且要求属于 `profile_id`；不存在或不属于该 profile 都由调用方映射为 `NotFound`。
     pub fn run_for_profile(&self, profile_id: i64, id: &str) -> Result<Option<Run>, StoreError> {
         run_for_profile_in(self.conn(), profile_id, id)
     }
 
-    /// 找同 `(profile_id, kind, input_digest)` 的活跃 run（`running` / `waiting`）。
     pub fn active_run(
         &self,
         profile_id: i64,
@@ -77,7 +78,6 @@ impl Store {
         find_active_run_in(self.conn(), profile_id, kind, input_digest)
     }
 
-    /// profile 的活跃 run（`running` / `waiting`），按 `created_at ASC, id ASC`。
     pub fn active_runs(&self, profile_id: i64) -> Result<Vec<Run>, StoreError> {
         let mut stmt = self.conn().prepare(&format!(
             "SELECT {COLUMNS} FROM runs
@@ -85,14 +85,9 @@ impl Store {
              ORDER BY created_at ASC, id ASC"
         ))?;
         let rows = stmt.query_map(params![profile_id], run_row)?;
-        let mut runs = Vec::new();
-        for row in rows {
-            runs.push(row?);
-        }
-        Ok(runs)
+        collect_runs(rows)
     }
 
-    /// 所有 profile 的活跃（`running` / `waiting`）run；`temp.clean` 保护集用。
     pub fn active_runs_all(&self) -> Result<Vec<Run>, StoreError> {
         let mut stmt = self.conn().prepare(&format!(
             "SELECT {COLUMNS} FROM runs
@@ -100,25 +95,25 @@ impl Store {
              ORDER BY profile_id ASC, created_at ASC, id ASC"
         ))?;
         let rows = stmt.query_map([], run_row)?;
-        let mut runs = Vec::new();
-        for row in rows {
-            runs.push(row?);
-        }
-        Ok(runs)
+        collect_runs(rows)
     }
 
-    /// profile 最近更新的 run，按 `updated_at DESC, created_at DESC, id DESC`。
     pub fn recent_runs(&self, profile_id: i64, limit: u32) -> Result<Vec<Run>, StoreError> {
         if limit == 0 {
-            return Err(StoreError::InvalidInput(
-                "recent_runs 的 limit 必须大于 0".to_string(),
-            ));
+            return Err(invalid("recent_runs 的 limit 必须大于 0"));
         }
         list_recent_runs_in(self.conn(), profile_id, limit)
     }
 
-    /// 到期的 `waiting` run：`not_before IS NULL OR not_before <= now`；`profile_id` 为
-    /// `None` 时覆盖所有 profile。按 `not_before`、`created_at`、`id` 升序。
+    pub fn open_challenge_for_run(
+        &self,
+        profile_id: i64,
+        run_id: &str,
+        now: i64,
+    ) -> Result<Option<Captcha>, StoreError> {
+        self.open_captcha_for_run_in(self.conn(), profile_id, run_id, now)
+    }
+
     pub fn due_waiting_runs(
         &self,
         profile_id: Option<i64>,
@@ -127,7 +122,6 @@ impl Store {
         list_due_waiting_in(self.conn(), profile_id, now)
     }
 
-    /// 可回收的 `running` run：租约为空或 `lease_until <= now`。
     pub fn stale_running_runs(
         &self,
         profile_id: Option<i64>,
@@ -136,7 +130,6 @@ impl Store {
         list_stale_running_in(self.conn(), profile_id, now)
     }
 
-    /// 按 profile 列出 run；`state` 为 `Some` 时只列该状态。按创建时间、id 升序。
     pub fn list_runs(
         &self,
         profile_id: i64,
@@ -148,17 +141,9 @@ impl Store {
              ORDER BY created_at ASC, id ASC"
         ))?;
         let rows = stmt.query_map(params![profile_id, state], run_row)?;
-        let mut runs = Vec::new();
-        for row in rows {
-            runs.push(row?);
-        }
-        Ok(runs)
+        collect_runs(rows)
     }
 
-    /// 更新 run 的状态、等待原因与 `not_before`。
-    ///
-    /// `waiting` 必须带原因，非 `waiting` 不得带原因；其余字段（checkpoint、租约）由各自的
-    /// 写方法负责，这里不碰。
     pub fn update_run_state(
         &mut self,
         id: &str,
@@ -167,19 +152,14 @@ impl Store {
         not_before: Option<i64>,
         now: i64,
     ) -> Result<Run, StoreError> {
-        match (state, waiting_reason) {
-            (RunState::Waiting, None) => {
-                return Err(StoreError::InvalidInput(
-                    "waiting 状态必须给出 waiting_reason".to_string(),
-                ));
-            }
-            (other, Some(_)) if other != RunState::Waiting => {
-                return Err(StoreError::InvalidInput(format!(
-                    "{} 状态不能带 waiting_reason",
-                    other.as_str()
-                )));
-            }
-            _ => {}
+        if state == RunState::Waiting && waiting_reason.is_none() {
+            return Err(invalid("waiting 状态必须给出 waiting_reason"));
+        }
+        if state != RunState::Waiting && waiting_reason.is_some() {
+            return Err(invalid(format!(
+                "{} 状态不能带 waiting_reason",
+                state.as_str()
+            )));
         }
         let changed = self
             .conn()
@@ -190,45 +170,28 @@ impl Store {
             )
             .map_err(|err| map_write_error("runs", err))?;
         if changed == 0 {
-            return Err(StoreError::NotFound {
-                entity: "runs",
-                id: id.to_string(),
-            });
+            return Err(not_found(id));
         }
-        self.run(id)?.ok_or_else(|| StoreError::NotFound {
-            entity: "runs",
-            id: id.to_string(),
-        })
+        self.run(id)?.ok_or_else(|| not_found(id))
     }
 }
 
-/// 按 id 读 run（事务内可用）。
 pub(crate) fn run_in(conn: &rusqlite::Connection, id: &str) -> Result<Option<Run>, StoreError> {
-    Ok(conn
-        .query_row(
-            &format!("SELECT {COLUMNS} FROM runs WHERE id = ?1"),
-            params![id],
-            run_row,
-        )
-        .optional()?)
+    let sql = format!("SELECT {COLUMNS} FROM runs WHERE id = ?1");
+    Ok(conn.query_row(&sql, params![id], run_row).optional()?)
 }
 
-/// 按 id 读 run 并校验 profile 归属。
 pub(crate) fn run_for_profile_in(
     conn: &rusqlite::Connection,
     profile_id: i64,
     id: &str,
 ) -> Result<Option<Run>, StoreError> {
+    let sql = format!("SELECT {COLUMNS} FROM runs WHERE id = ?1 AND profile_id = ?2");
     Ok(conn
-        .query_row(
-            &format!("SELECT {COLUMNS} FROM runs WHERE id = ?1 AND profile_id = ?2"),
-            params![id, profile_id],
-            run_row,
-        )
+        .query_row(&sql, params![id, profile_id], run_row)
         .optional()?)
 }
 
-/// 找活跃 run（事务内可用）。
 pub(crate) fn find_active_run_in(
     conn: &rusqlite::Connection,
     profile_id: i64,
@@ -249,7 +212,6 @@ pub(crate) fn find_active_run_in(
         .optional()?)
 }
 
-/// 插入新的 `running` run（事务内可用）。活跃唯一冲突与 profile 外键失败归为 `Conflict`。
 pub(crate) fn insert_run_in(
     conn: &rusqlite::Connection,
     new: &NewRun,
@@ -270,13 +232,9 @@ pub(crate) fn insert_run_in(
         ],
     )
     .map_err(|err| map_write_error("runs", err))?;
-    run_in(conn, &new.id)?.ok_or_else(|| StoreError::NotFound {
-        entity: "runs",
-        id: new.id.clone(),
-    })
+    run_in(conn, &new.id)?.ok_or_else(|| not_found(&new.id))
 }
 
-/// 一次状态迁移要写入的整行值；未变化的列按当前 run 原值带入。
 pub(crate) struct RunUpdate<'a> {
     pub state: RunState,
     pub waiting_reason: Option<WaitingReason>,
@@ -306,7 +264,6 @@ impl<'a> RunUpdate<'a> {
 const UPDATE_COLUMNS: &str = "state = ?2, waiting_reason = ?3, not_before = ?4, checkpoint = ?5, \
      result = ?6, attempts = ?7, lease_owner = ?8, lease_until = ?9, updated_at = ?10";
 
-/// 条件更新：仅当当前 `state` 等于 `expected` 时写入整行值。返回是否命中。
 pub(crate) fn update_run_if_state_in(
     conn: &rusqlite::Connection,
     id: &str,
@@ -317,25 +274,12 @@ pub(crate) fn update_run_if_state_in(
     let changed = conn
         .execute(
             &format!("UPDATE runs SET {UPDATE_COLUMNS} WHERE id = ?1 AND state = ?11"),
-            params![
-                id,
-                values.state,
-                values.waiting_reason,
-                values.not_before,
-                values.checkpoint,
-                values.result,
-                values.attempts,
-                values.lease_owner,
-                values.lease_until,
-                now,
-                expected
-            ],
+            state_update_params!(id, values, now, expected),
         )
         .map_err(|err| map_write_error("runs", err))?;
     Ok(changed == 1)
 }
 
-/// 条件更新：仅当当前 `state = expected` 且 `owner` 持有未过期租约时写入整行值。
 pub(crate) fn update_run_if_leased_in(
     conn: &rusqlite::Connection,
     id: &str,
@@ -351,27 +295,12 @@ pub(crate) fn update_run_if_leased_in(
                  WHERE id = ?1 AND state = ?11 AND lease_owner = ?12
                    AND lease_until IS NOT NULL AND lease_until > ?10"
             ),
-            params![
-                id,
-                values.state,
-                values.waiting_reason,
-                values.not_before,
-                values.checkpoint,
-                values.result,
-                values.attempts,
-                values.lease_owner,
-                values.lease_until,
-                now,
-                expected,
-                owner
-            ],
+            state_update_params!(id, values, now, expected, owner),
         )
         .map_err(|err| map_write_error("runs", err))?;
     Ok(changed == 1)
 }
 
-/// 条件更新：`waiting -> running` 只允许已到期（`not_before IS NULL OR <= now`）且无有效
-/// 租约时发生；同一 SQL 条件挡住并发接管。
 pub(crate) fn update_waiting_resume_in(
     conn: &rusqlite::Connection,
     id: &str,
@@ -386,24 +315,12 @@ pub(crate) fn update_waiting_resume_in(
                    AND (not_before IS NULL OR not_before <= ?10)
                    AND (lease_owner IS NULL OR lease_until IS NULL OR lease_until <= ?10)"
             ),
-            params![
-                id,
-                values.state,
-                values.waiting_reason,
-                values.not_before,
-                values.checkpoint,
-                values.result,
-                values.attempts,
-                values.lease_owner,
-                values.lease_until,
-                now
-            ],
+            state_update_params!(id, values, now),
         )
         .map_err(|err| map_write_error("runs", err))?;
     Ok(changed == 1)
 }
 
-/// 条件认领租约：active 状态且原租约为空或已过期（`lease_until <= now`）。
 pub(crate) fn acquire_lease_in(
     conn: &rusqlite::Connection,
     id: &str,
@@ -422,7 +339,6 @@ pub(crate) fn acquire_lease_in(
     Ok(changed == 1)
 }
 
-/// 条件续租：必须匹配当前 owner 且租约尚未过期（`lease_until > now`）。
 pub(crate) fn renew_lease_in(
     conn: &rusqlite::Connection,
     id: &str,
@@ -440,7 +356,6 @@ pub(crate) fn renew_lease_in(
     Ok(changed == 1)
 }
 
-/// 条件释放租约：必须匹配当前 owner 且租约尚未过期。
 pub(crate) fn release_lease_in(
     conn: &rusqlite::Connection,
     id: &str,
@@ -457,7 +372,6 @@ pub(crate) fn release_lease_in(
     Ok(changed == 1)
 }
 
-/// 到期的 waiting run（事务/只读连接可用）。
 pub(crate) fn list_due_waiting_in(
     conn: &rusqlite::Connection,
     profile_id: Option<i64>,
@@ -472,14 +386,9 @@ pub(crate) fn list_due_waiting_in(
          ORDER BY not_before IS NOT NULL ASC, not_before ASC, created_at ASC, id ASC"
     ))?;
     let rows = stmt.query_map(params![now, profile_id], run_row)?;
-    let mut runs = Vec::new();
-    for row in rows {
-        runs.push(row?);
-    }
-    Ok(runs)
+    collect_runs(rows)
 }
 
-/// 租约为空或过期的 running run（事务/只读连接可用）。
 pub(crate) fn list_stale_running_in(
     conn: &rusqlite::Connection,
     profile_id: Option<i64>,
@@ -493,14 +402,9 @@ pub(crate) fn list_stale_running_in(
          ORDER BY updated_at ASC, created_at ASC, id ASC"
     ))?;
     let rows = stmt.query_map(params![now, profile_id], run_row)?;
-    let mut runs = Vec::new();
-    for row in rows {
-        runs.push(row?);
-    }
-    Ok(runs)
+    collect_runs(rows)
 }
 
-/// profile 最近更新的 run。
 pub(crate) fn list_recent_runs_in(
     conn: &rusqlite::Connection,
     profile_id: i64,
@@ -513,9 +417,9 @@ pub(crate) fn list_recent_runs_in(
          LIMIT ?2"
     ))?;
     let rows = stmt.query_map(params![profile_id, i64::from(limit)], run_row)?;
-    let mut runs = Vec::new();
-    for row in rows {
-        runs.push(row?);
-    }
-    Ok(runs)
+    collect_runs(rows)
+}
+
+fn collect_runs(rows: impl Iterator<Item = rusqlite::Result<Run>>) -> Result<Vec<Run>, StoreError> {
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }

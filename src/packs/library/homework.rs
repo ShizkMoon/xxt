@@ -1,9 +1,23 @@
 //! `homework.*` 五条命令：作业列表、详情、批阅结果、题目契约、题目资产物化。
 
-use std::collections::HashMap;
-
+use super::assets::{create_materialize_run, materialize_sync, MaterializeTask};
+use super::common::{
+    course_keyword, format_deadline, is_pending, optional_clazzid, resolve_course, resolve_index,
+    resolve_work_item,
+};
+use super::course::{command, read_handler};
+use super::pagination::paginate;
+use super::question::build_question_set;
+use crate::chaoxing::Platform;
+use crate::kernel::command::{BoxFuture, Command, CommandMeta, TypedCommand};
+use crate::kernel::dispatcher::Context;
+use crate::kernel::error::{ErrorCode, KernelError, NextStep};
+use crate::kernel::registry::Registry;
+use crate::kernel::store::Store;
+use crate::proto::model::Date;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use std::collections::HashMap;
 use xxt_core::contract::v2::manifest::{Effect, PauseKind, Scope};
 use xxt_core::contract::v2::{
     CourseTally, HomeworkDetail, HomeworkDetailVersion, HomeworkList, HomeworkListRow,
@@ -11,23 +25,6 @@ use xxt_core::contract::v2::{
     HomeworkResultSection, HomeworkResultVersion, ListView, MaterializeOutput, ProgressView,
     QuestionSet, ReadOutput,
 };
-
-use crate::chaoxing::Platform;
-use crate::kernel::command::{BoxFuture, Command, CommandMeta, TypedCommand};
-use crate::kernel::dispatcher::Context;
-use crate::kernel::error::{ErrorCode, KernelError, NextStep};
-use crate::kernel::registry::Registry;
-use crate::kernel::store::Store;
-use crate::proto::model::{Date, DateTime};
-
-use super::assets::{create_materialize_run, materialize_sync, MaterializeTask};
-use super::common::{
-    course_keyword, format_deadline, is_pending, optional_clazzid, parse_deadline, resolve_course,
-    resolve_index, resolve_work_item,
-};
-use super::pagination::paginate;
-use super::question::build_question_set;
-
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HomeworkListArgs {
@@ -43,7 +40,6 @@ pub struct HomeworkListArgs {
     #[serde(default)]
     pub limit: Option<u32>,
 }
-
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HomeworkShowArgs {
@@ -55,7 +51,6 @@ pub struct HomeworkShowArgs {
     #[serde(default)]
     pub n: Option<u32>,
 }
-
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HomeworkResultArgs {
@@ -67,7 +62,6 @@ pub struct HomeworkResultArgs {
     #[serde(default)]
     pub n: Option<u32>,
 }
-
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HomeworkQuestionsArgs {
@@ -79,7 +73,6 @@ pub struct HomeworkQuestionsArgs {
     #[serde(default)]
     pub n: Option<u32>,
 }
-
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HomeworkFilesArgs {
@@ -93,111 +86,16 @@ pub struct HomeworkFilesArgs {
     #[serde(default)]
     pub detach: bool,
 }
-
 pub fn commands() -> Vec<Box<dyn Command>> {
     vec![
-        Box::new(TypedCommand::new(
-            CommandMeta {
-                id: "homework.list",
-                cli: &["homework", "list"],
-                summary: "列出课程作业（xxt.homework-list/v1，默认 brief 分页）",
-                scope: Scope::Read,
-                requires_profile: true,
-                effect: Effect::Read,
-                idempotent: true,
-                durable: false,
-                pauses: &[],
-            },
-            list_handler,
-        )),
-        Box::new(TypedCommand::new(
-            CommandMeta {
-                id: "homework.show",
-                cli: &["homework", "show"],
-                summary: "作业详情标量（xxt.homework-detail/v1）",
-                scope: Scope::Read,
-                requires_profile: true,
-                effect: Effect::Read,
-                idempotent: true,
-                durable: false,
-                pauses: &[],
-            },
-            show_handler,
-        )),
-        Box::new(TypedCommand::new(
-            CommandMeta {
-                id: "homework.result",
-                cli: &["homework", "result"],
-                summary: "已批阅作业结果与逐题得分（xxt.homework-result/v1）",
-                scope: Scope::Read,
-                requires_profile: true,
-                effect: Effect::Read,
-                idempotent: true,
-                durable: false,
-                pauses: &[],
-            },
-            result_handler,
-        )),
-        Box::new(TypedCommand::new(
-            CommandMeta {
-                id: "homework.questions",
-                cli: &["homework", "questions"],
-                summary: "作答页题目契约，不下载字节（xxt.question-set/v1）",
-                scope: Scope::Read,
-                requires_profile: true,
-                effect: Effect::Read,
-                idempotent: true,
-                durable: false,
-                pauses: &[],
-            },
-            questions_handler,
-        )),
-        Box::new(TypedCommand::new(
-            CommandMeta {
-                id: "homework.files",
-                cli: &["homework", "files"],
-                summary: "物化题目引用资产到 CAS（xxt.asset-manifest/v1 或 xxt.job-status/v1）",
-                scope: Scope::Read,
-                requires_profile: true,
-                effect: Effect::Materialize,
-                idempotent: true,
-                durable: true,
-                pauses: &[
-                    PauseKind::Rate,
-                    PauseKind::Captcha,
-                    PauseKind::Window,
-                    PauseKind::Auth,
-                ],
-            },
-            files_handler,
-        )),
+        command! { "homework.list", &["homework", "list"], "列出课程作业（xxt.homework-list/v1，默认 brief 分页）", Effect::Read, false, &[], list_handler },
+        command! { "homework.show", &["homework", "show"], "作业详情标量（xxt.homework-detail/v1）", Effect::Read, false, &[], show_handler },
+        command! { "homework.result", &["homework", "result"], "已批阅作业结果与逐题得分（xxt.homework-result/v1）", Effect::Read, false, &[], result_handler },
+        command! { "homework.questions", &["homework", "questions"], "作答页题目契约，不下载字节（xxt.question-set/v1）", Effect::Read, false, &[], questions_handler },
+        command! { "homework.files", &["homework", "files"], "物化题目引用资产到 CAS（xxt.asset-manifest/v1 或 xxt.job-status/v1）", Effect::Materialize, true, &[PauseKind::Rate, PauseKind::Captcha, PauseKind::Window, PauseKind::Auth, ], files_handler },
     ]
 }
-
-fn list_handler<'a>(
-    ctx: &'a mut Context,
-    registry: &'a Registry,
-    args: HomeworkListArgs,
-) -> BoxFuture<'a, Result<ReadOutput<HomeworkList>, KernelError>> {
-    Box::pin(async move {
-        let mut retry_allowed = true;
-        loop {
-            let result = list_async(ctx, registry, args.clone()).await;
-            match crate::kernel::read_challenge::finish_read(
-                ctx,
-                "homework.list",
-                result,
-                retry_allowed,
-            )
-            .await?
-            {
-                crate::kernel::read_challenge::ReadFinish::Output(output) => return Ok(output),
-                crate::kernel::read_challenge::ReadFinish::Retry => retry_allowed = false,
-            }
-        }
-    })
-}
-
+read_handler! { list_handler, list_async, HomeworkListArgs, HomeworkList, "homework.list" }
 async fn list_async(
     ctx: &mut Context,
     _registry: &Registry,
@@ -238,66 +136,59 @@ async fn list_async(
             total: progress.total,
         }),
     };
-    let mut rows: Vec<(HomeworkListRow, Option<DateTime>)> = Vec::new();
-    // 同一次列表里重复出现同一作业 URL 时只拉一次详情页（含失败后的 None）。
+    let mut items: Vec<_> = list
+        .items
+        .into_iter()
+        .filter(|item| is_pending(&item.status) || args.include_finished)
+        .collect();
+    items.sort_by_key(|item| item.index);
+    let rows: Vec<(HomeworkListRow, Option<String>)> = items
+        .into_iter()
+        .map(|item| {
+            let pending = is_pending(&item.status);
+            let class_id = if item.class_id.is_empty() {
+                course.clazzid.clone()
+            } else {
+                item.class_id
+            };
+            let course_id = if item.course_id.is_empty() {
+                course.courseid.clone()
+            } else {
+                item.course_id
+            };
+            (
+                HomeworkListRow {
+                    class_id: full.then_some(class_id),
+                    course: course.name.clone(),
+                    course_id: full.then_some(course_id),
+                    deadline: None,
+                    index: item.index,
+                    status: item.status,
+                    title: item.title,
+                    work_id: full.then_some(item.work_id),
+                },
+                pending.then_some(item.url),
+            )
+        })
+        .collect();
+    let (page, next_cursor) = paginate(rows, args.limit, args.cursor.as_deref())?;
     let mut deadlines: HashMap<String, Option<String>> = HashMap::new();
-    for item in list.items {
-        let pending = is_pending(&item.status);
-        if !pending && !args.include_finished {
-            continue;
-        }
-        let deadline = if pending {
-            if let Some(cached) = deadlines.get(&item.url) {
+    let mut rows: Vec<HomeworkListRow> = Vec::with_capacity(page.len());
+    for (mut row, pending_url) in page {
+        if let Some(url) = pending_url {
+            let deadline = if let Some(cached) = deadlines.get(&url) {
                 cached.clone()
             } else {
-                let value = pending_deadline(
-                    &services.platform,
-                    &mut ctx.store,
-                    profile_id,
-                    &item.url,
-                    today,
-                )
-                .await?;
-                deadlines.insert(item.url.clone(), value.clone());
+                let value =
+                    pending_deadline(&services.platform, &mut ctx.store, profile_id, &url, today)
+                        .await?;
+                deadlines.insert(url, value.clone());
                 value
-            }
-        } else {
-            None
-        };
-        let sort_at = deadline
-            .as_deref()
-            .and_then(|text| parse_deadline(text, today));
-        let class_id = if item.class_id.is_empty() {
-            course.clazzid.clone()
-        } else {
-            item.class_id
-        };
-        let course_id = if item.course_id.is_empty() {
-            course.courseid.clone()
-        } else {
-            item.course_id
-        };
-        rows.push((
-            HomeworkListRow {
-                class_id: full.then_some(class_id),
-                course: course.name.clone(),
-                course_id: full.then_some(course_id),
-                deadline,
-                index: item.index,
-                status: item.status,
-                title: item.title,
-                work_id: full.then_some(item.work_id),
-            },
-            sort_at,
-        ));
+            };
+            row.deadline = deadline;
+        }
+        rows.push(row);
     }
-    rows.sort_by_key(|(_, when)| match when {
-        Some(at) if at.date >= today => (0u8, at.total_minutes()),
-        Some(at) => (1u8, at.total_minutes()),
-        None => (2u8, 0),
-    });
-    let rows: Vec<HomeworkListRow> = rows.into_iter().map(|(row, _)| row).collect();
-    let (rows, next_cursor) = paginate(rows, args.limit, args.cursor.as_deref())?;
     Ok(HomeworkList {
         schema_version: HomeworkListVersion,
         view: args.view,
@@ -307,7 +198,6 @@ async fn list_async(
         next_cursor,
     })
 }
-
 async fn pending_deadline(
     platform: &Platform,
     store: &mut Store,
@@ -342,44 +232,29 @@ async fn pending_deadline(
     }
     Ok(Some(format_deadline(text, today)))
 }
-
-fn show_handler<'a>(
-    ctx: &'a mut Context,
-    registry: &'a Registry,
-    args: HomeworkShowArgs,
-) -> BoxFuture<'a, Result<ReadOutput<HomeworkDetail>, KernelError>> {
-    Box::pin(async move {
-        let mut retry_allowed = true;
-        loop {
-            let result = show_async(ctx, registry, args.clone()).await;
-            match crate::kernel::read_challenge::finish_read(
-                ctx,
-                "homework.show",
-                result,
-                retry_allowed,
-            )
-            .await?
-            {
-                crate::kernel::read_challenge::ReadFinish::Output(output) => return Ok(output),
-                crate::kernel::read_challenge::ReadFinish::Retry => retry_allowed = false,
-            }
-        }
-    })
-}
-
-async fn show_async(
+read_handler! { show_handler, show_async, HomeworkShowArgs, HomeworkDetail, "homework.show" }
+type HomeworkTarget = (
+    i64,
+    crate::proto::model::Course,
+    crate::proto::model::HomeworkItem,
+    u32,
+);
+async fn resolve_target(
     ctx: &mut Context,
-    _registry: &Registry,
-    args: HomeworkShowArgs,
-) -> Result<HomeworkDetail, KernelError> {
+    action: &'static str,
+    course: &str,
+    clazzid: Option<String>,
+    index: Option<u32>,
+    n: Option<u32>,
+) -> Result<HomeworkTarget, KernelError> {
     let profile_id = ctx
         .profile_id()
-        .ok_or_else(|| KernelError::profile_required("homework.show"))?;
-    let keyword = course_keyword(&args.course)?;
-    let clazzid = optional_clazzid(args.clazzid);
-    let index = resolve_index(args.index, args.n)?;
+        .ok_or_else(|| KernelError::profile_required(action))?;
+    let keyword = course_keyword(course)?;
+    let clazzid = optional_clazzid(clazzid);
+    let index = resolve_index(index, n)?;
     let services = ctx.require_services()?;
-    let course = resolve_course(
+    let resolved = resolve_course(
         &services.platform,
         &mut ctx.store,
         profile_id,
@@ -391,10 +266,32 @@ async fn show_async(
         &services.platform,
         &mut ctx.store,
         profile_id,
-        &course,
+        &resolved,
         index,
     )
     .await?;
+    Ok((profile_id, resolved, item, index))
+}
+macro_rules! target {
+    ($ctx:expr, $action:literal, $args:ident) => {
+        resolve_target(
+            $ctx,
+            $action,
+            &$args.course,
+            $args.clazzid.clone(),
+            $args.index,
+            $args.n,
+        )
+        .await?
+    };
+}
+async fn show_async(
+    ctx: &mut Context,
+    _registry: &Registry,
+    args: HomeworkShowArgs,
+) -> Result<HomeworkDetail, KernelError> {
+    let (profile_id, course, item, index) = target!(ctx, "homework.show", args);
+    let services = ctx.require_services()?;
     ensure_http_url(&item.url)?;
     let meta = services
         .platform
@@ -422,67 +319,16 @@ async fn show_async(
         score: meta.score,
     })
 }
-
-fn result_handler<'a>(
-    ctx: &'a mut Context,
-    registry: &'a Registry,
-    args: HomeworkResultArgs,
-) -> BoxFuture<'a, Result<ReadOutput<HomeworkResult>, KernelError>> {
-    Box::pin(async move {
-        let mut retry_allowed = true;
-        loop {
-            let result = result_async(ctx, registry, args.clone()).await;
-            match crate::kernel::read_challenge::finish_read(
-                ctx,
-                "homework.result",
-                result,
-                retry_allowed,
-            )
-            .await?
-            {
-                crate::kernel::read_challenge::ReadFinish::Output(output) => return Ok(output),
-                crate::kernel::read_challenge::ReadFinish::Retry => retry_allowed = false,
-            }
-        }
-    })
-}
-
+read_handler! { result_handler, result_async, HomeworkResultArgs, HomeworkResult, "homework.result" }
 async fn result_async(
     ctx: &mut Context,
     _registry: &Registry,
     args: HomeworkResultArgs,
 ) -> Result<HomeworkResult, KernelError> {
-    let profile_id = ctx
-        .profile_id()
-        .ok_or_else(|| KernelError::profile_required("homework.result"))?;
-    let keyword = course_keyword(&args.course)?;
-    let clazzid = optional_clazzid(args.clazzid);
-    let index = resolve_index(args.index, args.n)?;
+    let (profile_id, course, item, index) = target!(ctx, "homework.result", args);
     let services = ctx.require_services()?;
-    let course = resolve_course(
-        &services.platform,
-        &mut ctx.store,
-        profile_id,
-        &keyword,
-        clazzid.as_deref(),
-    )
-    .await?;
-    let item = resolve_work_item(
-        &services.platform,
-        &mut ctx.store,
-        profile_id,
-        &course,
-        index,
-    )
-    .await?;
     if is_pending(&item.status) {
-        return Err(KernelError::new(
-            ErrorCode::Conflict,
-            format!("作业 {index} 尚未提交，不能查看批阅结果"),
-        )
-        .with_next(NextStep::Fix {
-            hint: "先用 xxt homework show 查看作业状态".to_string(),
-        }));
+        fail! { KernelError::new(ErrorCode::Conflict, format!("作业 {index} 尚未提交，不能查看批阅结果"),) .with_next(NextStep::Fix {hint: "先用 xxt homework show 查看作业状态".to_string(),}) };
     }
     ensure_http_url(&item.url)?;
     let page = services
@@ -546,59 +392,14 @@ async fn result_async(
             .collect(),
     })
 }
-
-fn questions_handler<'a>(
-    ctx: &'a mut Context,
-    registry: &'a Registry,
-    args: HomeworkQuestionsArgs,
-) -> BoxFuture<'a, Result<ReadOutput<QuestionSet>, KernelError>> {
-    Box::pin(async move {
-        let mut retry_allowed = true;
-        loop {
-            let result = questions_async(ctx, registry, args.clone()).await;
-            match crate::kernel::read_challenge::finish_read(
-                ctx,
-                "homework.questions",
-                result,
-                retry_allowed,
-            )
-            .await?
-            {
-                crate::kernel::read_challenge::ReadFinish::Output(output) => return Ok(output),
-                crate::kernel::read_challenge::ReadFinish::Retry => retry_allowed = false,
-            }
-        }
-    })
-}
-
+read_handler! { questions_handler, questions_async, HomeworkQuestionsArgs, QuestionSet, "homework.questions" }
 async fn questions_async(
     ctx: &mut Context,
     _registry: &Registry,
     args: HomeworkQuestionsArgs,
 ) -> Result<QuestionSet, KernelError> {
-    let profile_id = ctx
-        .profile_id()
-        .ok_or_else(|| KernelError::profile_required("homework.questions"))?;
-    let keyword = course_keyword(&args.course)?;
-    let clazzid = optional_clazzid(args.clazzid);
-    let index = resolve_index(args.index, args.n)?;
+    let (profile_id, _, item, _) = target!(ctx, "homework.questions", args);
     let services = ctx.require_services()?;
-    let course = resolve_course(
-        &services.platform,
-        &mut ctx.store,
-        profile_id,
-        &keyword,
-        clazzid.as_deref(),
-    )
-    .await?;
-    let item = resolve_work_item(
-        &services.platform,
-        &mut ctx.store,
-        profile_id,
-        &course,
-        index,
-    )
-    .await?;
     ensure_http_url(&item.url)?;
     let page = services
         .platform
@@ -606,7 +407,6 @@ async fn questions_async(
         .await?;
     build_question_set(page.as_ref())
 }
-
 fn files_handler<'a>(
     ctx: &'a mut Context,
     registry: &'a Registry,
@@ -614,7 +414,6 @@ fn files_handler<'a>(
 ) -> BoxFuture<'a, Result<MaterializeOutput, KernelError>> {
     Box::pin(async move { files_async(ctx, registry, args).await })
 }
-
 async fn files_async(
     ctx: &mut Context,
     _registry: &Registry,
@@ -638,15 +437,12 @@ async fn files_async(
     let manifest = materialize_sync(ctx, profile_id, task).await?;
     Ok(MaterializeOutput::Manifest(manifest))
 }
-
 fn clean_text(value: Option<String>) -> Option<String> {
     value.and_then(|text| {
         let trimmed = text.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     })
 }
-
-/// 多空答案用换行分隔、空位占一行；保留首尾空位，不按普通文本 trim。
 fn clean_answer(value: Option<String>) -> Option<String> {
     value.and_then(|text| {
         if text.contains('\n') {
@@ -656,7 +452,6 @@ fn clean_answer(value: Option<String>) -> Option<String> {
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     })
 }
-
 fn ensure_http_url(url: &str) -> Result<(), KernelError> {
     if url.starts_with("http") {
         return Ok(());

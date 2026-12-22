@@ -1,12 +1,4 @@
 //! 考试安排表（`examcode/examlist`）解析。
-//!
-//! 整页一张表，每行是一个 `<tr class="dataTr">`，列序固定（旧读侧 `parse_exam_rows`）：
-//! `[0] 序号 [1] 名称 [2] 时间 [3] 时长 [4] 考试状态 [5] 作答状态 [6] 分数 [7] 方式`。
-//! 少于 8 个单元格的行不认（旧读侧 `client.py:282` 的 `len(tds) < 8`）：那是
-//! 「暂无考试」这类跨列表头行，不是数据行。
-//!
-//! 时间列两形态：`2026-01-05 09:00 至 2026-01-05 11:00`，或只有开始时间。
-//! 只有开始时间时 `end = start`，让「已考完」的判断不至于因为缺结束时间而永远为假。
 
 use super::{parse_html, selector, text};
 use crate::proto::endpoints;
@@ -17,16 +9,15 @@ const MIN_CELLS: usize = 8;
 
 pub fn parse_exam_list(html: &str) -> Result<Vec<ExamRow>, ProtoError> {
     let doc = parse_html(html, endpoints::EXAM_LIST.id)?;
-    if doc.select(&selector("table")).next().is_none() {
+    if super::find(&doc, "table").is_none() {
         return Err(ProtoError::drift(endpoints::EXAM_LIST.id, "页面没有表格"));
     }
     let mut rows = Vec::new();
-    for tr in doc.select(&selector("tr.dataTr")) {
-        let cells: Vec<String> = tr.select(&selector("td")).map(text).collect();
+    for tr in doc.select(selector("tr.dataTr")) {
+        let cells: Vec<String> = tr.select(selector("td")).map(text).collect();
         if cells.len() < MIN_CELLS {
             continue;
         }
-        // 时间解析不出来就整行跳过：考试列表里少一行好过给出一行错时间。
         let Some((start, end)) = time_span(&cells[2]) else {
             continue;
         };
@@ -53,12 +44,9 @@ fn time_span(text: &str) -> Option<(DateTime, DateTime)> {
     Some((start, end))
 }
 
-/// 取前两个空白分隔的词拼成 `YYYY-MM-DD H:MM`。
 fn first_datetime(text: &str) -> Option<DateTime> {
     let mut words = text.split_whitespace();
-    let date = words.next()?;
-    let clock = words.next()?;
-    DateTime::parse(&format!("{date} {clock}"))
+    DateTime::parse(&format!("{} {}", words.next()?, words.next()?))
 }
 
 #[cfg(test)]
@@ -88,7 +76,6 @@ mod tests {
 
     #[test]
     fn eight_cells_are_enough() {
-        // 旧读侧的门槛是 8（`len(tds) < 8` 才跳过）：页面少了末尾的「方式」列也不该整页清空。
         let page = r#"<html><body><table>
             <tr class="dataTr"><td>1</td><td>补考</td><td>2026-02-01 09:00</td><td>60</td>
                 <td>已发布</td><td>未作答</td><td>0</td><td>在线</td></tr>

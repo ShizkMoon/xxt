@@ -1,18 +1,11 @@
-//! MCP 工具清单：由内核注册表 / 远程 manifest 派生，不另写命令清单。
-//!
-//! 工具名把命令 id 的点替换为下划线并加 `xxt_` 前缀（如 `xxt_account_login`），
-//! 描述保留原命令 id，输入 schema 复用命令的 args JSON Schema。
-
 use serde_json::{json, Map, Value};
 use xxt_core::contract::v2::manifest::Effect;
 
 use crate::kernel::error::KernelError;
 use crate::kernel::registry::Registry;
 
-/// 工具名前缀：避免与客户端内置工具冲突，并保持名称稳定唯一。
 pub(crate) const TOOL_PREFIX: &str = "xxt_";
 
-/// 一条 MCP 工具的只读描述。
 #[derive(Debug, Clone)]
 pub(crate) struct Tool {
     pub(crate) command_id: String,
@@ -23,7 +16,6 @@ pub(crate) struct Tool {
 }
 
 impl Tool {
-    /// 从 manifest 行与 args schema 构造工具；不伪造未提供的字段。
     pub(crate) fn new(
         id: &str,
         summary: &str,
@@ -54,12 +46,10 @@ impl Tool {
     }
 }
 
-/// 命令 id → 工具名：点转下划线，加 `xxt_` 前缀。
 pub(crate) fn tool_name(id: &str) -> String {
     format!("{TOOL_PREFIX}{}", id.replace('.', "_"))
 }
 
-/// 工具集合：名称唯一，按 manifest 顺序输出。
 pub(crate) struct Catalog {
     tools: Vec<Tool>,
 }
@@ -78,7 +68,6 @@ impl Catalog {
         Ok(Self { tools })
     }
 
-    /// 本机清单：直接来自注册表（与 `xxt manifest` 的 30 条一致）。
     pub(crate) fn from_registry(registry: &Registry) -> Result<Self, KernelError> {
         let manifest = registry.manifest();
         let mut tools = Vec::with_capacity(manifest.commands.len());
@@ -97,7 +86,6 @@ impl Catalog {
         Self::new(tools)
     }
 
-    /// 工具名 → 命令 id；从已加载的清单解析，不再按本地注册表过滤。
     pub(crate) fn command_id(&self, tool_name: &str) -> Option<&str> {
         self.tools
             .iter()
@@ -110,7 +98,6 @@ impl Catalog {
     }
 }
 
-/// 把命令参数 schema 规整成合法的 `type: object` 工具输入 schema，禁止未知字段。
 fn normalize_input_schema(raw: &Value) -> Value {
     let mut object = match raw.as_object() {
         Some(object) => object.clone(),
