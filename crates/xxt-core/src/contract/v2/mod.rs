@@ -62,11 +62,11 @@ pub use library::{
 pub use manifest::{Effect, Manifest, ManifestCommand, PauseKind, SchemaPart, SchemaRef, Scope};
 pub use question_set::{
     candidate_for_raw_answer_type, canonical_json, composite_children_supported,
-    is_enabled_raw_answer_type, normalize_response, question_set_digest,
-    response_kind_for_raw_answer_type, unsupported_summary, AssetRole, BlankSlot, ContentFormat,
-    Question, QuestionAsset, QuestionOption, QuestionResponse, QuestionSet, TextMode,
-    UnsupportedCandidate, UnsupportedSummary, ENABLED_RAW_ANSWER_TYPES, MAX_UNSUPPORTED_QIDS,
-    RAW_ANSWER_TYPE_MISSING,
+    is_enabled_raw_answer_type, max_blank_marker, normalize_response, question_set_digest,
+    response_kind_for_raw_answer_type, unsupported_summary, valid_blank_slots, AssetRole,
+    BlankSlot, ContentFormat, Question, QuestionAsset, QuestionOption, QuestionResponse,
+    QuestionSet, TextMode, UnsupportedCandidate, UnsupportedSummary, ENABLED_RAW_ANSWER_TYPES,
+    MAX_BLANK_SLOTS, MAX_UNSUPPORTED_QIDS, RAW_ANSWER_TYPE_MISSING,
 };
 pub use result::{
     AccountLoginOutput, CommandResult, ProfileSummary, SessionSummary, TempCleanData,

@@ -20,6 +20,9 @@ use crate::proto::error::ProtoError;
 use crate::proto::model::{
     kind_name, AssetRef, AssetRole, AssetSource, Attachment, OptionItem, Question, Response,
 };
+use crate::proto::parse::dowork::{
+    blank_controls, has_nested_child_block, is_composite_answer_type, BlankControls,
+};
 use crate::proto::parse::{
     clean_stem, collapse, first_text, number_after, parse_html, selector, split_option_letter, text,
 };
@@ -67,6 +70,7 @@ pub fn parse_dowork(html: &str) -> Result<DoworkPage, ProtoError> {
         .ok_or_else(|| ProtoError::drift(endpoints::DOWORK.id, "没有 h2.mark_title 标题"))?;
 
     let answer_types = answer_type_hidden_inputs(&doc);
+    let blank_controls = blank_controls(&doc);
     let mut media = Media::default();
     let blocks: Vec<ElementRef<'_>> = doc.select(&selector("div.questionLi")).collect();
     if blocks.is_empty() {
@@ -80,7 +84,7 @@ pub fn parse_dowork(html: &str) -> Result<DoworkPage, ProtoError> {
     for (index, node) in blocks.iter().enumerate() {
         let number = index as u32 + 1;
         let mark = media.mark();
-        match question(*node, number, &answer_types, &mut media) {
+        match question(*node, number, &answer_types, &blank_controls, &mut media) {
             Ok(parsed) => questions.push(parsed),
             Err(error) => {
                 let qid = node
@@ -217,6 +221,7 @@ fn question(
     node: ElementRef<'_>,
     number: u32,
     answer_types: &HashMap<String, String>,
+    controls: &BlankControls,
     media: &mut Media,
 ) -> Result<Question, ProtoError> {
     let qid = node
@@ -232,7 +237,7 @@ fn question(
     // 属性名在 HTML 解析后统一小写，所以查 `typename`。
     let answer_type = answer_type_for(node, &qid, answer_types)?;
     let kind = kind_label(node, &answer_type);
-    let composite = answer_type == "19";
+    let composite = is_composite_answer_type(&answer_type);
     let owner = Owner {
         qid: &qid,
         child_id: None,
@@ -251,8 +256,7 @@ fn question(
     let rows = option_rows(node, composite);
     let plan = plan_media(node, &rows, composite, owner, media);
 
-    let (mut stem, blanks) = normalized(h3, &plan, owner, Scope::Stem, media);
-    let blanks = blanks.max(editor_blank_count(node, &qid));
+    let (mut stem, stem_blanks) = normalized(h3, &plan, owner, Scope::Stem, media);
     let options: Vec<OptionItem> = rows
         .iter()
         .map(|row| row_option(row, &plan, owner, media))
@@ -268,14 +272,38 @@ fn question(
     }
     let stem = clean_stem(&stem);
 
+    let nested_children = composite
+        && child_nodes
+            .iter()
+            .any(|child| has_nested_child_block(*child));
     let mut children = Vec::new();
     for (index, child) in child_nodes.iter().enumerate() {
-        children.push(child_question(*child, index as u32 + 1, &qid, media)?);
+        children.push(child_question(
+            *child,
+            index as u32 + 1,
+            &qid,
+            controls,
+            media,
+        )?);
     }
 
     let mut response = Response::from_answer_type(&answer_type);
-    if let Response::FillBlank { blanks: slots } = &mut response {
-        *slots = (blanks > 0).then_some(blanks);
+    let mut malformed = nested_children;
+    if matches!(answer_type.as_str(), "2" | "9" | "10") {
+        let count = if answer_type == "2" {
+            controls.fill_blank_count(&qid, stem_blanks, &stem)
+        } else {
+            controls.top_level_count(&qid)
+        };
+        match (count, &mut response) {
+            (Some(count), Response::FillBlank { blanks: slots }) => *slots = Some(count),
+            _ => malformed = true,
+        }
+    }
+    if malformed {
+        response = Response::Unsupported {
+            raw_type: answer_type.clone(),
+        };
     }
     require_options(&response, &options, &qid)?;
 
@@ -297,6 +325,7 @@ fn child_question(
     node: ElementRef<'_>,
     number: u32,
     parent_qid: &str,
+    controls: &BlankControls,
     media: &mut Media,
 ) -> Result<Question, ProtoError> {
     let item_id = node
@@ -349,13 +378,29 @@ fn child_question(
     }
     let stem = clean_stem(&stem);
 
+    let field_id = node
+        .value()
+        .attr("data")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(item_id.as_str());
     let mut response = Response::from_answer_type(&answer_type);
+    let mut malformed = false;
     if let Response::FillBlank { blanks: slots } = &mut response {
-        *slots = (blanks > 0).then_some(blanks);
+        match controls.composite_fill_count(field_id, blanks, &stem) {
+            Some(count) => *slots = Some(count),
+            None => malformed = true,
+        }
+    }
+    if malformed {
+        response = Response::Unsupported {
+            raw_type: answer_type.clone(),
+        };
     }
     require_options(&response, &options, &item_id)?;
 
-    // 子题的 children 不展开：页面上没出现过嵌套组合题，遇到时宁可空数组也不猜。
+    // 子题的 children 不展开：页面上没有出现过嵌套组合题，遇到时宁可空数组也不猜。
+    // 嵌套由父题解析时的 `has_nested_child_block` 检出并让父题 fail closed。
     Ok(Question {
         number,
         qid: item_id,
@@ -595,26 +640,6 @@ fn kind_label(node: ElementRef<'_>, answer_type: &str) -> String {
         })
         .or_else(|| kind_name(answer_type).map(str::to_owned))
         .unwrap_or_default()
-}
-
-/// 填空题的空位也可能只由题干外的 `input` / `textarea`（`name="answerEditor{qid}{n}"`）承载；
-/// 取最大编号补齐空位数，题干内已计数的空位保持不变。
-fn editor_blank_count(node: ElementRef<'_>, qid: &str) -> u32 {
-    let prefix = format!("answerEditor{qid}");
-    node.select(&selector("input[name], textarea[name]"))
-        .filter(|control| !inside_child(*control, node))
-        .filter(|control| {
-            control
-                .value()
-                .attr("type")
-                .is_none_or(|kind| !kind.eq_ignore_ascii_case("hidden"))
-        })
-        .filter_map(|control| control.value().attr("name"))
-        .filter_map(|name| name.strip_prefix(prefix.as_str()))
-        .filter_map(|tail| tail.parse::<u32>().ok())
-        .filter(|index| *index > 0)
-        .max()
-        .unwrap_or(0)
 }
 
 /// 选择题一个选项都没解析到，说明模板变了。宁可报 drift，也不给调用方

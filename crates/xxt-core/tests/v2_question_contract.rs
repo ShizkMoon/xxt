@@ -2,12 +2,13 @@
 
 use serde_json::{json, Value};
 use xxt_core::contract::v2::{
-    answer_schema, canonical_json, is_enabled_raw_answer_type, normalize_response,
-    question_set_digest, unsupported_summary, validate_answers, validate_plain_text, Answer,
-    AnswerError, AnswerSet, AnswerSetVersion, AssetRole, ContentFormat, ErrorCode, PlainTextError,
-    Question, QuestionAsset, QuestionOption, QuestionResponse, QuestionSet, QuestionSetVersion,
-    TextMode, UnsupportedCandidate, UnsupportedSummary, ValidatedAnswer, ENABLED_RAW_ANSWER_TYPES,
-    MAX_ANSWER_TEXT_CHARS, MAX_UNSUPPORTED_QIDS,
+    answer_schema, canonical_json, composite_children_supported, is_enabled_raw_answer_type,
+    normalize_response, question_set_digest, unsupported_summary, validate_answers,
+    validate_plain_text, Answer, AnswerError, AnswerSet, AnswerSetVersion, AssetRole,
+    ContentFormat, ErrorCode, PlainTextError, Question, QuestionAsset, QuestionOption,
+    QuestionResponse, QuestionSet, QuestionSetVersion, TextMode, UnsupportedCandidate,
+    UnsupportedSummary, ValidatedAnswer, ENABLED_RAW_ANSWER_TYPES, MAX_ANSWER_TEXT_CHARS,
+    MAX_BLANK_SLOTS, MAX_UNSUPPORTED_QIDS,
 };
 
 const QSET_SCHEMA: &str = "xxt.question-set/v1";
@@ -61,7 +62,7 @@ fn all_types_set() -> QuestionSet {
     qset(vec![
         make_question("q-choice", 1, 0, "单选题", &choice_opts, &[]),
         make_question("q-multi", 2, 1, "多选题", &multi_opts, &[]),
-        make_question("q-fill", 3, 2, "填空题", &[], &[1, 3]),
+        make_question("q-fill", 3, 2, "填空题", &[], &[1, 2]),
         make_question("q-judge", 4, 3, "判断题", &[], &[]),
         make_question("q-text", 5, 4, "简答题", &[], &[]),
     ])
@@ -118,11 +119,14 @@ fn schema_validator(schema: &Value) -> jsonschema::Validator {
 
 #[test]
 fn raw_answer_type_normalization_locks_v1_whitelist() {
-    assert_eq!(ENABLED_RAW_ANSWER_TYPES, [0, 1, 2, 3, 4, 6, 19]);
+    assert_eq!(
+        ENABLED_RAW_ANSWER_TYPES,
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 15, 16, 18, 19]
+    );
     for raw in -5_i64..=40 {
         assert_eq!(
             is_enabled_raw_answer_type(raw),
-            matches!(raw, 0..=4 | 6 | 19),
+            matches!(raw, 0..=10 | 14 | 15 | 16 | 18 | 19),
             "raw={raw}"
         );
     }
@@ -134,7 +138,16 @@ fn raw_answer_type_normalization_locks_v1_whitelist() {
         (2, "fill_blank"),
         (3, "judge"),
         (4, "text"),
+        (5, "text"),
         (6, "text"),
+        (7, "text"),
+        (8, "text"),
+        (9, "fill_blank"),
+        (10, "fill_blank"),
+        (14, "composite"),
+        (15, "composite"),
+        (16, "composite"),
+        (18, "text"),
         (19, "composite"),
     ];
     for (raw, expected_kind) in enabled {
@@ -144,11 +157,14 @@ fn raw_answer_type_normalization_locks_v1_whitelist() {
         let value = serde_json::to_value(&response).unwrap();
         assert_eq!(value["kind"], expected_kind);
     }
-    let short = normalize_response(4, "简答题", &[], &[]);
-    assert_eq!(
-        serde_json::to_value(short).unwrap()["mode"],
-        Value::String("short".to_owned())
-    );
+    for raw in [4, 5, 7, 8, 18] {
+        let short = normalize_response(raw, "简答题", &[], &[]);
+        assert_eq!(
+            serde_json::to_value(short).unwrap()["mode"],
+            Value::String("short".to_owned()),
+            "raw={raw}"
+        );
+    }
     let long = normalize_response(6, "论述题", &[], &[]);
     assert_eq!(
         serde_json::to_value(long).unwrap()["mode"],
@@ -156,19 +172,10 @@ fn raw_answer_type_normalization_locks_v1_whitelist() {
     );
 
     let expected_candidates: &[(i64, Option<UnsupportedCandidate>)] = &[
-        (5, None),
-        (7, None),
-        (8, None),
-        (9, None),
-        (10, Some(UnsupportedCandidate::FillBlank)),
         (11, Some(UnsupportedCandidate::NativeJson)),
         (12, None),
         (13, Some(UnsupportedCandidate::Sorting)),
-        (14, Some(UnsupportedCandidate::Composite)),
-        (15, Some(UnsupportedCandidate::Composite)),
-        (16, Some(UnsupportedCandidate::Composite)),
         (17, Some(UnsupportedCandidate::Program)),
-        (18, None),
         (20, Some(UnsupportedCandidate::NativeJson)),
         (21, Some(UnsupportedCandidate::MultiChoice)),
         (22, Some(UnsupportedCandidate::Attachment)),
@@ -203,14 +210,29 @@ fn raw_answer_type_normalization_locks_v1_whitelist() {
 
 #[test]
 fn text_mode_must_pair_with_raw_answer_type() {
-    let short_question = make_question("q-4", 1, 4, "简答题", &[], &[]);
-    let long_question = make_question("q-6", 2, 6, "论述题", &[], &[]);
-    assert!(!short_question.is_unsupported(), "raw 4 必须配 short");
+    let short_questions: Vec<Question> = [4, 5, 7, 8, 18]
+        .into_iter()
+        .map(|raw| make_question(&format!("q-{raw}"), raw as u32, raw, "简答题", &[], &[]))
+        .collect();
+    for question in &short_questions {
+        assert!(
+            !question.is_unsupported(),
+            "raw {} 必须配 short",
+            question.raw_answer_type
+        );
+    }
+    let long_question = make_question("q-6", 6, 6, "论述题", &[], &[]);
     assert!(!long_question.is_unsupported(), "raw 6 必须配 long");
 
-    let valid_set = qset(vec![short_question.clone(), long_question.clone()]);
+    let mut questions = short_questions.clone();
+    questions.push(long_question.clone());
+    let valid_set = qset(questions);
     assert!(unsupported_summary(&valid_set).is_none());
-    let valid_answers = vec![text_answer("q-4", "简答"), text_answer("q-6", "论述")];
+    let mut valid_answers: Vec<Value> = short_questions
+        .iter()
+        .map(|question| text_answer(&question.qid, "简答"))
+        .collect();
+    valid_answers.push(text_answer("q-6", "论述"));
     validate_value(&valid_set, &answer_value(valid_answers)).expect("合法配对应通过");
     assert!(
         answer_schema(&valid_set).get("not").is_none(),
@@ -218,15 +240,21 @@ fn text_mode_must_pair_with_raw_answer_type() {
     );
     assert!(!question_set_digest(&valid_set).is_empty());
 
-    for (mut question, mode) in [
-        (short_question, TextMode::Long),
-        (long_question, TextMode::Short),
-    ] {
-        question.response = QuestionResponse::Text { mode };
+    for mut question in short_questions
+        .into_iter()
+        .chain(std::iter::once(long_question))
+    {
+        let qid = question.qid.clone();
+        let wrong_mode = if question.raw_answer_type == 6 {
+            TextMode::Short
+        } else {
+            TextMode::Long
+        };
+        question.response = QuestionResponse::Text { mode: wrong_mode };
         assert!(question.is_unsupported(), "raw/mode 错配必须判 unsupported");
         let set = qset(vec![question]);
         assert!(unsupported_summary(&set).is_some());
-        let err = validate_value(&set, &answer_value(vec![text_answer("q-4", "内容")]))
+        let err = validate_value(&set, &answer_value(vec![text_answer(&qid, "内容")]))
             .expect_err("错配题集必须被拒");
         assert_eq!(err.code(), ErrorCode::Unsupported);
         assert_eq!(answer_schema(&set)["not"], json!({}));
@@ -234,14 +262,19 @@ fn text_mode_must_pair_with_raw_answer_type() {
 }
 
 #[test]
-fn type_19_without_children_is_unsupported() {
-    let q = make_question("q-19", 1, 19, "组合题", &[], &[]);
-    assert!(matches!(q.response, QuestionResponse::Composite {}));
-    assert!(q.is_unsupported(), "空子题必须 fail closed");
-    let set = qset(vec![q]);
-    let summary = unsupported_summary(&set).expect("type 19 必须阻断");
-    assert_eq!(summary.unsupported_count, 1);
-    assert_eq!(summary.raw_types.get("19"), Some(&1));
+fn composite_types_without_children_are_unsupported() {
+    for raw in [14, 15, 16, 19] {
+        let q = make_question(&format!("q-{raw}"), 1, raw, "组合题", &[], &[]);
+        assert!(
+            matches!(q.response, QuestionResponse::Composite {}),
+            "raw={raw}"
+        );
+        assert!(q.is_unsupported(), "raw={raw}: 空子题必须 fail closed");
+        let set = qset(vec![q]);
+        let summary = unsupported_summary(&set).expect("空组合题必须阻断");
+        assert_eq!(summary.unsupported_count, 1);
+        assert_eq!(summary.raw_types.get(&raw.to_string()), Some(&1));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -425,13 +458,13 @@ fn fill_blank_requires_exact_slots_in_order_and_plain_text() {
         answer_value(answers)
     };
 
-    let ok = validate_value(&set, &with_fill(vec![(1, "第一空"), (3, "第二空")]))
+    let ok = validate_value(&set, &with_fill(vec![(1, "第一空"), (2, "第二空")]))
         .expect("matching slots in order are valid");
     match &ok[2] {
         ValidatedAnswer::FillBlank { blanks, .. } => {
             assert_eq!(blanks.len(), 2);
             assert_eq!(blanks[0].index, 1);
-            assert_eq!(blanks[1].index, 3);
+            assert_eq!(blanks[1].index, 2);
         }
         other => panic!("unexpected validated answer: {other:?}"),
     }
@@ -439,13 +472,13 @@ fn fill_blank_requires_exact_slots_in_order_and_plain_text() {
     let invalid_sets: Vec<Vec<(u32, &str)>> = vec![
         vec![],
         vec![(1, "只有一空")],
-        vec![(1, "一"), (3, "二"), (4, "三")],
-        vec![(3, "二"), (1, "一")],
-        vec![(1, "一"), (2, "二")],
-        vec![(1, "一"), (3, "")],
-        vec![(1, "一"), (3, "  \n\t")],
-        vec![(1, "一"), (3, "<b>脚本</b>")],
-        vec![(1, "一"), (3, "含\0空")],
+        vec![(1, "一"), (2, "二"), (3, "三")],
+        vec![(2, "二"), (1, "一")],
+        vec![(1, "一"), (3, "二")],
+        vec![(1, "一"), (2, "")],
+        vec![(1, "一"), (2, "  \n\t")],
+        vec![(1, "一"), (2, "<b>脚本</b>")],
+        vec![(1, "一"), (2, "含\0空")],
     ];
     for blanks in invalid_sets {
         let err = validate_value(&set, &with_fill(blanks.clone()))
@@ -458,6 +491,53 @@ fn fill_blank_requires_exact_slots_in_order_and_plain_text() {
             "blanks={blanks:?} err={err:?}"
         );
     }
+}
+
+#[test]
+fn fill_blank_slots_must_be_contiguous_from_one_within_limit() {
+    for slots in [
+        vec![],
+        vec![0],
+        vec![2],
+        vec![2, 3],
+        vec![1, 3],
+        vec![1, 2, 2],
+    ] {
+        let question = make_question("q-bad", 1, 2, "填空题", &[], &slots);
+        assert!(
+            matches!(question.response, QuestionResponse::FillBlank { .. }),
+            "slots={slots:?}"
+        );
+        assert!(
+            question.is_unsupported(),
+            "slots={slots:?} 必须 fail closed"
+        );
+    }
+
+    let at_limit: Vec<u32> = (1..=MAX_BLANK_SLOTS).collect();
+    let question = make_question("q-max", 1, 2, "填空题", &[], &at_limit);
+    assert!(!question.is_unsupported());
+
+    let over_limit: Vec<u32> = (1..=MAX_BLANK_SLOTS + 1).collect();
+    let question = make_question("q-over", 1, 2, "填空题", &[], &over_limit);
+    assert!(question.is_unsupported(), "超过上限必须 fail closed");
+}
+
+#[test]
+fn composite_child_fill_blank_slots_must_be_contiguous() {
+    for slots in [vec![], vec![2], vec![2, 3], vec![1, 3]] {
+        let mut parent = make_question("q-comp", 1, 19, "听力题", &[], &[]);
+        parent.children = vec![make_question("c1", 1, 2, "填空题", &[], &slots)];
+        assert!(
+            !composite_children_supported(&parent.children),
+            "slots={slots:?}"
+        );
+        assert!(parent.is_unsupported(), "slots={slots:?}");
+    }
+    let mut parent = make_question("q-comp", 1, 19, "听力题", &[], &[]);
+    parent.children = vec![make_question("c1", 1, 2, "填空题", &[], &[1, 2])];
+    assert!(composite_children_supported(&parent.children));
+    assert!(!parent.is_unsupported());
 }
 
 #[test]
@@ -630,14 +710,14 @@ fn qid_completeness_and_duplicates_are_explicit() {
 fn unsupported_question_blocks_validation_with_summary() {
     let supported = make_question("q-ok", 1, 4, "简答题", &[], &[]);
     let unsupported_19 = make_question("q-19", 2, 19, "组合题", &[], &[]);
-    let unsupported_10 = make_question("q-10", 3, 10, "其它题", &[], &[]);
-    let set = qset(vec![supported, unsupported_19, unsupported_10]);
+    let unsupported_17 = make_question("q-17", 3, 17, "其它题", &[], &[]);
+    let set = qset(vec![supported, unsupported_19, unsupported_17]);
 
     let summary = unsupported_summary(&set).expect("unsupported summary expected");
     assert_eq!(summary.unsupported_count, 2);
     assert_eq!(summary.raw_types.get("19"), Some(&1));
-    assert_eq!(summary.raw_types.get("10"), Some(&1));
-    assert_eq!(summary.qids, vec!["q-19".to_owned(), "q-10".to_owned()]);
+    assert_eq!(summary.raw_types.get("17"), Some(&1));
+    assert_eq!(summary.qids, vec!["q-19".to_owned(), "q-17".to_owned()]);
     assert!(!summary.truncated);
 
     // 即使答案只答了支持题，也必须被 unsupported 拦下。
@@ -652,7 +732,7 @@ fn unsupported_question_blocks_validation_with_summary() {
         UnsupportedSummary {
             unsupported_count: 2,
             raw_types: summary.raw_types.clone(),
-            qids: vec!["q-19".to_owned(), "q-10".to_owned()],
+            qids: vec!["q-19".to_owned(), "q-17".to_owned()],
             truncated: false,
         }
     );
@@ -664,7 +744,7 @@ fn unsupported_question_blocks_validation_with_summary() {
 fn unsupported_summary_truncates_qids_at_20_and_dedupes_raw_types() {
     let questions: Vec<Question> = (1..=25)
         .map(|index| {
-            let raw = if index % 2 == 0 { 10 } else { 19 };
+            let raw = if index % 2 == 0 { 17 } else { 19 };
             make_question(&format!("q-{index}"), index, raw, "合成题型", &[], &[])
         })
         .collect();
@@ -672,7 +752,7 @@ fn unsupported_summary_truncates_qids_at_20_and_dedupes_raw_types() {
     let summary = unsupported_summary(&set).unwrap();
     assert_eq!(summary.unsupported_count, 25);
     assert_eq!(summary.raw_types.get("19"), Some(&13));
-    assert_eq!(summary.raw_types.get("10"), Some(&12));
+    assert_eq!(summary.raw_types.get("17"), Some(&12));
     assert_eq!(summary.qids.len(), MAX_UNSUPPORTED_QIDS);
     assert_eq!(summary.qids[0], "q-1");
     assert_eq!(summary.qids[19], "q-20");
@@ -688,7 +768,7 @@ fn errors_and_debug_redact_answer_values() {
     let answers = vec![
         choice_answer("q-choice", &["SECRET_OPTION_KEY"]),
         multi_answer("q-multi", &["m1", "SECRET_OPTION_KEY"]),
-        fill_answer("q-fill", &[(1, SECRET), (3, SECRET)]),
+        fill_answer("q-fill", &[(1, SECRET), (2, SECRET)]),
         judge_answer("q-judge", true),
         text_answer("q-text", SECRET),
     ];
@@ -731,7 +811,7 @@ fn errors_and_debug_redact_answer_values() {
     let secret_answers = answer_value(vec![
         choice_answer("q-choice", &["1"]),
         multi_answer("q-multi", &["m1"]),
-        fill_answer("q-fill", &[(1, SECRET), (3, SECRET)]),
+        fill_answer("q-fill", &[(1, SECRET), (2, SECRET)]),
         judge_answer("q-judge", false),
         text_answer("q-text", SECRET),
     ]);
@@ -944,7 +1024,7 @@ fn answer_schema_accepts_all_valid_shapes_and_matches_validation() {
     let valid = answer_value(vec![
         text_answer("q-text", "x < y"),
         judge_answer("q-judge", false),
-        fill_answer("q-fill", &[(1, "甲"), (3, "乙")]),
+        fill_answer("q-fill", &[(1, "甲"), (2, "乙")]),
         multi_answer("q-multi", &["m2", "m1"]),
         choice_answer("q-choice", &["1"]),
     ]);
@@ -996,9 +1076,9 @@ fn answer_schema_accepts_all_valid_shapes_and_matches_validation() {
     for blanks in [
         vec![],
         vec![(1, "甲")],
-        vec![(3, "乙"), (1, "甲")],
-        vec![(1, "甲"), (2, "乙")],
-        vec![(1, "甲"), (3, "<b>乙</b>")],
+        vec![(2, "乙"), (1, "甲")],
+        vec![(1, "甲"), (2, "乙"), (3, "丙")],
+        vec![(1, "甲"), (2, "<b>乙</b>")],
     ] {
         let value = valid_with_nth(&set, "q-fill", fill_answer("q-fill", &blanks));
         assert!(!validator.is_valid(&value), "fill blanks {blanks:?}");
@@ -1010,7 +1090,7 @@ fn answer_schema_accepts_all_valid_shapes_and_matches_validation() {
         let value = answer_value(vec![
             choice_answer("q-choice", &["1"]),
             multi_answer("q-multi", &["m1"]),
-            fill_answer("q-fill", &[(1, "甲"), (3, "乙")]),
+            fill_answer("q-fill", &[(1, "甲"), (2, "乙")]),
             json!({"qid": "q-judge", "judge": {"value": bad}}),
             text_answer("q-text", "文本"),
         ]);
@@ -1218,12 +1298,12 @@ fn type_19_invalid_children_fail_closed_without_partial_enablement() {
     let cases: Vec<(&str, Vec<Question>)> = vec![
         ("无子题", vec![]),
         (
-            "子题 2",
-            vec![make_question("c1", 1, 2, "填空题", &[], &[1])],
+            "子题 2 无空位",
+            vec![make_question("c1", 1, 2, "填空题", &[], &[])],
         ),
         (
-            "子题 4",
-            vec![make_question("c1", 1, 4, "简答题", &[], &[])],
+            "子题 5 不属于组合子题",
+            vec![make_question("c1", 1, 5, "简答题", &[], &[])],
         ),
         (
             "未知子题 99",
@@ -1404,6 +1484,197 @@ fn type_19_canonical_json_and_digest_are_order_independent() {
     );
     let validated = validate_answers(&set, &a).unwrap();
     assert!(matches!(validated[0], ValidatedAnswer::Composite { .. }));
+}
+
+fn composite_all_types_set(raw: i64) -> QuestionSet {
+    let child_choice = make_question(
+        "c1",
+        1,
+        0,
+        "单选题",
+        &[option("X", "A", "甲"), option("Y", "B", "乙")],
+        &[],
+    );
+    let child_multi = make_question(
+        "c2",
+        2,
+        1,
+        "多选题",
+        &[
+            option("1", "A", "甲"),
+            option("2", "B", "乙"),
+            option("3", "C", "丙"),
+        ],
+        &[],
+    );
+    let child_fill = make_question("c3", 3, 2, "填空题", &[], &[1, 2]);
+    let child_judge = make_question("c4", 4, 3, "判断题", &[], &[]);
+    let child_text = make_question("c5", 5, 4, "简答题", &[], &[]);
+    let mut parent = make_question("q-comp", 1, raw, "组合题", &[], &[]);
+    parent.children = vec![
+        child_choice,
+        child_multi,
+        child_fill,
+        child_judge,
+        child_text,
+    ];
+    qset(vec![parent])
+}
+
+fn composite_all_types_answer() -> Value {
+    answer_value(vec![composite_answer(
+        "q-comp",
+        json!({
+            "c1": "Y",
+            "c2": ["3", "1"],
+            "c3": {"blanks": [
+                {"index": 1, "text": "甲 & 乙"},
+                {"index": 2, "text": "丙"}
+            ]},
+            "c4": true,
+            "c5": {"text": "说明文字 <安全>"}
+        }),
+    )])
+}
+
+#[test]
+fn composite_14_15_16_19_support_children_0_to_4_and_schema_matches_validation() {
+    for raw in [14, 15, 16, 19] {
+        let set = composite_all_types_set(raw);
+        let question = &set.questions[0];
+        assert_eq!(question.raw_answer_type, raw);
+        assert!(matches!(question.response, QuestionResponse::Composite {}));
+        assert!(!question.is_unsupported(), "raw={raw}");
+        assert!(unsupported_summary(&set).is_none(), "raw={raw}");
+
+        let valid = composite_all_types_answer();
+        let schema = answer_schema(&set);
+        assert_ne!(schema["not"], json!({}), "raw={raw}");
+        assert!(
+            schema_validator(&schema).is_valid(&valid),
+            "raw={raw}: schema 必须接受全子题答案"
+        );
+        let validated = validate_value(&set, &valid).unwrap();
+        match &validated[0] {
+            ValidatedAnswer::Composite { answers, .. } => {
+                assert_eq!(answers.len(), 5);
+                assert!(matches!(
+                    answers.get("c3"),
+                    Some(xxt_core::contract::v2::CompositeChildAnswer::FillBlank(_))
+                ));
+                assert!(matches!(
+                    answers.get("c5"),
+                    Some(xxt_core::contract::v2::CompositeChildAnswer::Text(_))
+                ));
+            }
+            other => panic!("raw={raw}: unexpected validated answer: {other:?}"),
+        }
+        let debug = format!("{:?}", validated[0]);
+        for secret in ["甲 & 乙", "说明文字", "Y", "3"] {
+            assert!(!debug.contains(secret), "raw={raw}: Debug 泄露 {secret}");
+        }
+    }
+}
+
+#[test]
+fn composite_child_fill_and_text_answers_reject_malformed_values() {
+    let set = composite_all_types_set(19);
+    let schema = answer_schema(&set);
+    let validator = schema_validator(&schema);
+    let base = json!({
+        "c1": "Y",
+        "c2": ["1"],
+        "c3": {"blanks": [{"index": 1, "text": "甲"}, {"index": 2, "text": "乙"}]},
+        "c4": true,
+        "c5": {"text": "文本"}
+    });
+    let invalid_cases: Vec<(&str, Value)> = vec![
+        (
+            "填空缺少一空",
+            json!({
+                "c1": "Y", "c2": ["1"],
+                "c3": {"blanks": [{"index": 1, "text": "甲"}]},
+                "c4": true, "c5": {"text": "文本"}
+            }),
+        ),
+        (
+            "填空索引错序",
+            json!({
+                "c1": "Y", "c2": ["1"],
+                "c3": {"blanks": [{"index": 2, "text": "乙"}, {"index": 1, "text": "甲"}]},
+                "c4": true, "c5": {"text": "文本"}
+            }),
+        ),
+        (
+            "填空文本为 HTML",
+            json!({
+                "c1": "Y", "c2": ["1"],
+                "c3": {"blanks": [{"index": 1, "text": "<b>甲</b>"}, {"index": 2, "text": "乙"}]},
+                "c4": true, "c5": {"text": "文本"}
+            }),
+        ),
+        (
+            "文本给字符串",
+            json!({
+                "c1": "Y", "c2": ["1"],
+                "c3": {"blanks": [{"index": 1, "text": "甲"}, {"index": 2, "text": "乙"}]},
+                "c4": true, "c5": "文本"
+            }),
+        ),
+        (
+            "文本为 HTML",
+            json!({
+                "c1": "Y", "c2": ["1"],
+                "c3": {"blanks": [{"index": 1, "text": "甲"}, {"index": 2, "text": "乙"}]},
+                "c4": true, "c5": {"text": "<i>文本</i>"}
+            }),
+        ),
+        (
+            "多一个未知字段",
+            json!({
+                "c1": "Y", "c2": ["1"],
+                "c3": {"blanks": [{"index": 1, "text": "甲"}, {"index": 2, "text": "乙"}]},
+                "c4": true, "c5": {"text": "文本", "extra": 1}
+            }),
+        ),
+    ];
+    for (name, child_answers) in invalid_cases {
+        let value = answer_value(vec![composite_answer("q-comp", child_answers.clone())]);
+        assert!(!validator.is_valid(&value), "{name}: schema 必须拒绝");
+        match serde_json::from_value::<AnswerSet>(value.clone()) {
+            Ok(answers) => {
+                assert!(
+                    validate_answers(&set, &answers).is_err(),
+                    "{name}: 校验必须拒绝"
+                );
+            }
+            Err(_) => assert!(
+                name == "文本给字符串" || name == "多一个未知字段",
+                "{name}: 不应因反序列化失败"
+            ),
+        }
+    }
+
+    let valid = answer_value(vec![composite_answer("q-comp", base.clone())]);
+    assert!(validator.is_valid(&valid));
+    assert!(validate_value(&set, &valid).is_ok());
+
+    let reversed = answer_value(vec![composite_answer(
+        "q-comp",
+        json!({
+            "c5": {"text": "文本"},
+            "c4": true,
+            "c3": {"blanks": [{"index": 2, "text": "乙"}, {"index": 1, "text": "甲"}]},
+            "c2": ["1"],
+            "c1": "Y"
+        }),
+    )]);
+    let a: AnswerSet = serde_json::from_value(valid).unwrap();
+    let b: AnswerSet = serde_json::from_value(reversed).unwrap();
+    assert_eq!(
+        xxt_core::contract::v2::answer_set_digest(&a),
+        xxt_core::contract::v2::answer_set_digest(&b)
+    );
 }
 
 // 防止未使用告警：确保 AnswerSetVersion 的常量值被测试覆盖。

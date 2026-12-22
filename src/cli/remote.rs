@@ -381,3 +381,57 @@ fn restrict_file(path: &Path) {
         let _ = path;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::validate_server_url;
+    use crate::kernel::error::ErrorCode;
+
+    #[test]
+    fn validate_server_url_requires_allow_insecure_for_non_loopback_http() {
+        let rejected = validate_server_url("http://example.com:7777", false)
+            .expect_err("非回环 HTTP 未带 --allow-insecure 应拒绝");
+        assert_eq!(rejected.code(), ErrorCode::ConfigInvalid);
+        assert!(rejected.message().contains("allow-insecure"));
+
+        assert_eq!(
+            validate_server_url("http://example.com:7777/", true).unwrap(),
+            "http://example.com:7777"
+        );
+        assert_eq!(
+            validate_server_url("https://example.com:7777", false).unwrap(),
+            "https://example.com:7777"
+        );
+    }
+
+    #[test]
+    fn validate_server_url_accepts_loopback_and_rejects_bad_shapes() {
+        for url in [
+            "http://127.0.0.1:7777",
+            "http://localhost:7777/",
+            "http://[::1]:7777",
+        ] {
+            assert!(
+                validate_server_url(url, false).is_ok(),
+                "应接受回环地址 {url}"
+            );
+        }
+        assert_eq!(
+            validate_server_url("http://localhost:7777/", false).unwrap(),
+            "http://localhost:7777"
+        );
+        for url in [
+            "",
+            "ftp://127.0.0.1:7777",
+            "http://user:pass@127.0.0.1:7777",
+            "http://127.0.0.1:7777?x=1",
+            "http://127.0.0.1:7777#frag",
+        ] {
+            let err = match validate_server_url(url, true) {
+                Ok(value) => panic!("应拒绝非法 --server {url}：{value}"),
+                Err(err) => err,
+            };
+            assert_eq!(err.code(), ErrorCode::InvalidArgs, "url={url}");
+        }
+    }
+}

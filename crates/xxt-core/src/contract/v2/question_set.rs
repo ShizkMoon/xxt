@@ -18,11 +18,13 @@ use super::QuestionSetVersion;
 /// 键完全缺失时：有 `reading_answer` 子题结构推断为 19，否则按 ParseDrift 失败关闭。
 pub const RAW_ANSWER_TYPE_MISSING: i64 = -1;
 
-/// 启用的原码集合：0 单选、1 多选、2 填空、3 判断、4 简答、6 论述、19 组合（听力）。
+/// 启用的原码集合：0 单选、1 多选、2/9/10 填空、3 判断、4/5/7/8/18 简答类文本、
+/// 6 论述、14/15/16/19 组合（听力）。
 ///
-/// 19 仅在父题结构满足 [`composite_children_supported`] 时可用；启用判据在
+/// 组合题仅在父题结构满足 [`composite_children_supported`] 时可用；启用判据在
 /// [`Question::is_unsupported`] 里按整道题判断。
-pub const ENABLED_RAW_ANSWER_TYPES: [i64; 7] = [0, 1, 2, 3, 4, 6, 19];
+pub const ENABLED_RAW_ANSWER_TYPES: [i64; 16] =
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 15, 16, 18, 19];
 
 /// 规范正文格式；v1 只认 `plain_text_asset_refs_v1`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -64,13 +66,19 @@ pub struct Question {
 impl Question {
     /// 含未启用原码、`unsupported` 响应，或结构不合法的组合题即视为不支持；整份题集因此被拦下。
     ///
-    /// 19 必须同时满足：响应为 `composite`、至少一个子题、子题 qid 唯一非空、每个子题
-    /// 只带 0 单选 / 1 多选 / 3 判断且无嵌套；任一子题不合格都让父题整体 fail closed。
+    /// 组合题（14/15/16/19）必须同时满足：响应为 `composite`、至少一个子题、子题 qid
+    /// 唯一非空、每个子题只带 0 单选 / 1 多选 / 2 填空 / 3 判断 / 4 文本且无嵌套；
+    /// 任一子题不合格都让父题整体 fail closed。既有 19 已禁止嵌套，14/15/16 沿用该边界。
     pub fn is_unsupported(&self) -> bool {
         if matches!(self.response, QuestionResponse::Unsupported { .. }) {
             return true;
         }
-        if self.raw_answer_type == 19 {
+        if let QuestionResponse::FillBlank { blanks } = &self.response {
+            if !valid_blank_slots(blanks) {
+                return true;
+            }
+        }
+        if matches!(self.raw_answer_type, 14 | 15 | 16 | 19) {
             return !matches!(self.response, QuestionResponse::Composite {})
                 || !composite_children_supported(&self.children);
         }
@@ -81,7 +89,8 @@ impl Question {
     }
 }
 
-/// 组合题 19 的子题结构判据：非空、qid 唯一非空、子题只允许 0/1/3 且无嵌套。
+/// 组合题的子题结构判据：非空、qid 唯一非空、子题只允许 0/1/2/3/4 且无嵌套。
+/// raw 2 的空位槽必须非空、从 1 连续编号且不超过 [`MAX_BLANK_SLOTS`]；raw 4 必须是 `short` 文本。
 pub fn composite_children_supported(children: &[Question]) -> bool {
     if children.is_empty() {
         return false;
@@ -91,15 +100,15 @@ pub fn composite_children_supported(children: &[Question]) -> bool {
         if child.qid.trim().is_empty()
             || !seen.insert(child.qid.as_str())
             || !child.children.is_empty()
+            || !(0..=4).contains(&child.raw_answer_type)
+            || !response_matches_raw_answer_type(child.raw_answer_type, &child.response)
         {
             return false;
         }
-        matches!(
-            (child.raw_answer_type, &child.response),
-            (0, QuestionResponse::Choice { .. })
-                | (1, QuestionResponse::MultiChoice { .. })
-                | (3, QuestionResponse::Judge {})
-        )
+        match &child.response {
+            QuestionResponse::FillBlank { blanks } => valid_blank_slots(blanks),
+            _ => true,
+        }
     })
 }
 
@@ -119,9 +128,45 @@ pub struct BlankSlot {
     pub index: u32,
 }
 
+/// 单题空位槽上限：解析器、题目集归一与答案契约共用同一上限，避免页面声明
+/// 超大空位数导致按范围分配。
+pub const MAX_BLANK_SLOTS: u32 = 128;
+
+/// 空位槽合法性：非空、从 1 连续编号且数量不超过 [`MAX_BLANK_SLOTS`]。
+pub fn valid_blank_slots(slots: &[BlankSlot]) -> bool {
+    !slots.is_empty()
+        && slots.len() <= MAX_BLANK_SLOTS as usize
+        && slots
+            .iter()
+            .enumerate()
+            .all(|(position, slot)| slot.index == position as u32 + 1)
+}
+
+/// 题干可见占位 `【n】` 的最大编号；没有占位返回 `Some(0)`，数字超限或溢出返回 `None`。
+pub fn max_blank_marker(stem: &str) -> Option<u32> {
+    let mut max = 0u32;
+    let mut rest = stem;
+    while let Some(start) = rest.find('【') {
+        rest = &rest[start + '【'.len_utf8()..];
+        let Some(end) = rest.find('】') else {
+            break;
+        };
+        let token = rest[..end].trim();
+        if !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit()) {
+            let index = token.parse::<u32>().ok()?;
+            if index > MAX_BLANK_SLOTS {
+                return None;
+            }
+            max = max.max(index);
+        }
+        rest = &rest[end + '】'.len_utf8()..];
+    }
+    Some(max)
+}
+
 /// 可作答形态。v1 启用 `choice` / `multi_choice` / `fill_blank` / `judge` /
-/// `text`（4 为 `short`、6 为 `long`）/ `composite`（19 条件启用）；其它原码一律
-/// `unsupported`，保留原码、题型名与候选形态，不降级成文本。
+/// `text`（4/5/7/8/18 为 `short`、6 为 `long`）/ `composite`（14/15/16/19 条件启用）；
+/// 其它原码一律 `unsupported`，保留原码、题型名与候选形态，不降级成文本。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum QuestionResponse {
@@ -138,7 +183,7 @@ pub enum QuestionResponse {
     Text {
         mode: TextMode,
     },
-    /// 组合题 19：父题为材料 / 音频，子题在 `Question.children`。
+    /// 组合题 14/15/16/19：父题为材料 / 音频，子题在 `Question.children`。
     Composite {},
     Unsupported {
         raw_answer_type: i64,
@@ -162,7 +207,7 @@ impl QuestionResponse {
     }
 }
 
-/// 文本作答模式：4 简答为 `short`，6 论述为 `long`。
+/// 文本作答模式：4/5/7/8/18 为 `short`，6 论述为 `long`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TextMode {
@@ -228,18 +273,19 @@ pub struct UnsupportedSummary {
 /// `question.unsupported` 事件的 qids 上限（设计 §5.8）。
 pub const MAX_UNSUPPORTED_QIDS: usize = 20;
 
-/// 原码启用判据：认 `{0,1,2,3,4,6}` 与条件启用的 `19`；其余已知 / 未知码都不启用。
+/// 原码启用判据：认 0..=10、14/15/16、18/19；其余已知 / 未知码都不启用。
 ///
-/// 19 的结构条件见 [`Question::is_unsupported`] 与 [`composite_children_supported`]。
+/// 组合题（14/15/16/19）的结构条件见 [`Question::is_unsupported`] 与
+/// [`composite_children_supported`]。
 pub const fn is_enabled_raw_answer_type(raw_answer_type: i64) -> bool {
-    matches!(raw_answer_type, 0..=4 | 6 | 19)
+    matches!(raw_answer_type, 0..=10 | 14 | 15 | 16 | 18 | 19)
 }
 
-/// 响应形态是否与 raw 原码配对：4 必须 `text(short)`，6 必须 `text(long)`，
+/// 响应形态是否与 raw 原码配对：4/5/7/8/18 必须 `text(short)`，6 必须 `text(long)`，
 /// 其余启用码按 [`response_kind_for_raw_answer_type`] 比对。
 pub fn response_matches_raw_answer_type(raw_answer_type: i64, response: &QuestionResponse) -> bool {
     match raw_answer_type {
-        4 => matches!(
+        4 | 5 | 7 | 8 | 18 => matches!(
             response,
             QuestionResponse::Text {
                 mode: TextMode::Short
@@ -260,10 +306,10 @@ pub const fn response_kind_for_raw_answer_type(raw_answer_type: i64) -> Option<&
     match raw_answer_type {
         0 => Some("choice"),
         1 => Some("multi_choice"),
-        2 => Some("fill_blank"),
+        2 | 9 | 10 => Some("fill_blank"),
         3 => Some("judge"),
-        4 | 6 => Some("text"),
-        19 => Some("composite"),
+        4 | 5 | 6 | 7 | 8 | 18 => Some("text"),
+        14 | 15 | 16 | 19 => Some("composite"),
         _ => None,
     }
 }
@@ -285,8 +331,8 @@ pub const fn candidate_for_raw_answer_type(raw_answer_type: i64) -> Option<Unsup
 
 /// 纯题型归一：输入原码、题型名、选项与空位，输出严格 response。
 ///
-/// 启用码只产出对应的强类型变体；19 产出 `composite`，子题结构是否合法由题目集的
-/// `is_unsupported` 判据决定。其它已知码与未知码一律 `unsupported`，不降级。
+/// 启用码只产出对应的强类型变体；14/15/16/19 产出 `composite`，子题结构是否合法由
+/// 题目集的 `is_unsupported` 判据决定。其它已知码与未知码一律 `unsupported`，不降级。
 pub fn normalize_response(
     raw_answer_type: i64,
     type_name: &str,
@@ -300,7 +346,7 @@ pub fn normalize_response(
         1 => QuestionResponse::MultiChoice {
             options: options.to_vec(),
         },
-        2 => QuestionResponse::FillBlank {
+        2 | 9 | 10 => QuestionResponse::FillBlank {
             blanks: blank_indices
                 .iter()
                 .copied()
@@ -308,13 +354,13 @@ pub fn normalize_response(
                 .collect(),
         },
         3 => QuestionResponse::Judge {},
-        4 => QuestionResponse::Text {
+        4 | 5 | 7 | 8 | 18 => QuestionResponse::Text {
             mode: TextMode::Short,
         },
         6 => QuestionResponse::Text {
             mode: TextMode::Long,
         },
-        19 => QuestionResponse::Composite {},
+        14 | 15 | 16 | 19 => QuestionResponse::Composite {},
         raw => QuestionResponse::Unsupported {
             raw_answer_type: raw,
             type_name: type_name.to_owned(),

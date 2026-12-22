@@ -418,11 +418,24 @@ fn answer_type_maps_to_response_shapes() {
         Response::FillBlank { blanks: None }
     );
     assert_eq!(Response::from_answer_type("3"), Response::Judge);
-    for raw in ["4", "5", "6", "7", "8", "9", "18"] {
+    for raw in ["2", "9", "10"] {
+        assert_eq!(
+            Response::from_answer_type(raw),
+            Response::FillBlank { blanks: None },
+            "码 {raw}"
+        );
+    }
+    for raw in ["4", "5", "6", "7", "8", "18"] {
         assert_eq!(Response::from_answer_type(raw), Response::Text, "码 {raw}");
     }
-    assert_eq!(Response::from_answer_type("19"), Response::Composite);
-    for raw in ["17", "22", "24"] {
+    for raw in ["14", "15", "16", "19"] {
+        assert_eq!(
+            Response::from_answer_type(raw),
+            Response::Composite,
+            "码 {raw}"
+        );
+    }
+    for raw in ["11", "12", "13", "17", "20", "21", "22", "24", "26"] {
         assert_eq!(
             Response::from_answer_type(raw),
             Response::Unsupported {

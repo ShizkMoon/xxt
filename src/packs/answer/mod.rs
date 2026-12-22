@@ -381,6 +381,17 @@ pub(crate) fn fill_form(
                 let mut blanks = blanks.clone();
                 blanks.sort_by_key(|blank| blank.index);
                 if slot.editor_fields.is_empty() {
+                    let raw = question_set
+                        .questions
+                        .iter()
+                        .find(|question| question.qid == qid)
+                        .map(|question| question.raw_answer_type);
+                    if matches!(raw, Some(9 | 10)) {
+                        return Err(KernelError::new(
+                            ErrorCode::ParseDrift,
+                            format!("作答页缺少题 {qid} 的多空编辑器字段"),
+                        ));
+                    }
                     let joined = blanks
                         .iter()
                         .map(|blank| blank.text.as_str())
@@ -438,12 +449,14 @@ pub(crate) fn fill_form(
     Ok((form, summaries))
 }
 
-/// 组合题 19：生成 `answer{父qid}` 的原生 JSON 字符串。
+/// 组合题 14/15/16/19：生成 `answer{父qid}` 的原生 JSON 字符串。
 ///
-/// 形状与参考 `encode_combined_answer` 一致：单个数组、单个对象，对象按页面子题顺序
-/// 插入子题 qid，每项为 `{"type":<子题原码>,"answer":<编码>}`；0 为提交值字符串、
-/// 1 为按字母序拼接的字符串、3 为 JSON bool。JSON 由本函数按插入顺序拼装，不依赖
-/// `serde_json::Map` 的键顺序；qid 与字符串值用 JSON 转义，表单 URL 编码交给提交层。
+/// 形状与页面 `setReadComprehensionAnswer`（`biz-final-quiz.html:1873-1935`）一致：
+/// 单个数组、单个对象，对象按页面子题顺序插入子题 qid，每项为
+/// `{"type":<子题原码>,"answer":<编码>}`；0 为提交值字符串、1 为按字母序拼接的字符串、
+/// 2 为 `[{"content":"<p>…</p>","name":"1"},…]`、3 为 JSON bool、4 为富文本 HTML
+/// 字符串。JSON 由本函数按插入顺序拼装，不依赖 `serde_json::Map` 的键顺序；qid 与
+/// 字符串值用 JSON 转义，表单 URL 编码交给提交层。
 fn encode_composite_answer(
     question: &Question,
     answers: &std::collections::BTreeMap<String, CompositeChildAnswer>,
@@ -481,8 +494,31 @@ fn encode_composite_answer(
                 })?;
                 out.push_str(&encoded);
             }
+            (2, CompositeChildAnswer::FillBlank(answer)) => {
+                let blanks: Vec<serde_json::Value> = answer
+                    .blanks
+                    .iter()
+                    .map(|blank| {
+                        serde_json::json!({
+                            "content": render_text_html(&blank.text),
+                            "name": blank.index.to_string(),
+                        })
+                    })
+                    .collect();
+                let encoded = serde_json::to_string(&blanks).map_err(|err| {
+                    KernelError::internal(format!("组合题填空 JSON 编码失败：{err}"))
+                })?;
+                out.push_str(&encoded);
+            }
             (3, CompositeChildAnswer::Judge(value)) => {
                 out.push_str(if *value { "true" } else { "false" });
+            }
+            (4, CompositeChildAnswer::Text(answer)) => {
+                let html = render_text_html(&answer.text);
+                let encoded = serde_json::to_string(&html).map_err(|err| {
+                    KernelError::internal(format!("组合题文本 JSON 编码失败：{err}"))
+                })?;
+                out.push_str(&encoded);
             }
             _ => {
                 return Err(KernelError::new(

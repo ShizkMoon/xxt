@@ -497,7 +497,7 @@ async fn preview_rejects_unsupported_question_before_writing() {
 <input type="hidden" id="enc" value="e" />
 <input type="hidden" id="workTimesEnc" name="workTimesEnc" value="" />
 <input type="hidden" id="answerwqbid" name="answerwqbid" value="" />
-<input type="hidden" id="answertype777" name="answertype777" value="10" />
+<input type="hidden" id="answertype777" name="answertype777" value="17" />
 <div class="questionLi" id="question777" typeName="编程题">
 <h3 class="mark_name"><p>不支持题型</p></h3>
 </div>
@@ -1301,4 +1301,274 @@ async fn form_encodes_essay_html_blanks_judge_and_option_keys() {
     assert_eq!(value_of("answer604"), "false");
     assert_eq!(value_of("answer605"), "K2");
     assert_eq!(value_of("answer606"), "M1M2");
+}
+
+const EXPANDED_TYPES: &str = r#"<!doctype html><html><body>
+<form id="submitForm" action="/mooc-ans/work/addStudentWorkNewWeb" method="post">
+<input type="hidden" id="courseId" name="courseId" value="23456789" />
+<input type="hidden" id="classId" name="classId" value="1122334" />
+<input type="hidden" id="cpi" name="cpi" value="99" />
+<input type="hidden" id="workId" name="workRelationId" value="301" />
+<input type="hidden" id="answerId" name="workAnswerId" value="0" />
+<input type="hidden" id="userId" value="1" />
+<input type="hidden" id="uploadEnc" value="u" />
+<input type="hidden" id="uploadTimeStamp" value="1" />
+<input type="hidden" id="uploadtype" value="work" />
+<input type="hidden" id="enc" value="e" />
+<input type="hidden" id="workTimesEnc" name="workTimesEnc" value="" />
+<input type="hidden" id="answerwqbid" name="answerwqbid" value="" />
+<input type="hidden" id="answertype701" name="answertype701" value="5" />
+<input type="hidden" id="answer701" name="answer701" value="" />
+<input type="hidden" id="answertype702" name="answertype702" value="7" />
+<input type="hidden" id="answer702" name="answer702" value="" />
+<input type="hidden" id="answertype703" name="answertype703" value="8" />
+<input type="hidden" id="answer703" name="answer703" value="" />
+<input type="hidden" id="answertype704" name="answertype704" value="18" />
+<input type="hidden" id="answer704" name="answer704" value="" />
+<input type="hidden" id="answertype705" name="answertype705" value="9" />
+<input type="hidden" id="answer705" name="answer705" value="" />
+<input type="hidden" id="tiankongsize705" name="tiankongsize705" value="2" />
+<input type="hidden" id="answertype706" name="answertype706" value="10" />
+<input type="hidden" id="answer706" name="answer706" value="" />
+<input type="hidden" id="tiankongsize706" name="tiankongsize706" value="2" />
+<input type="hidden" id="answertype707" name="answertype707" value="14" />
+<input type="hidden" id="answer707" name="answer707" value="" />
+<h2 class="mark_title">扩展题型合成页</h2>
+<div class="questionLi" id="question701" typeName="简答题">
+<h3 class="mark_name"><p>五题</p></h3>
+</div>
+<div class="questionLi" id="question702" typeName="简答题">
+<h3 class="mark_name"><p>七题</p></h3>
+</div>
+<div class="questionLi" id="question703" typeName="简答题">
+<h3 class="mark_name"><p>八题</p></h3>
+</div>
+<div class="questionLi" id="question704" typeName="简答题">
+<h3 class="mark_name"><p>十八题</p></h3>
+</div>
+<div class="questionLi" id="question705" typeName="编程题">
+<h3 class="mark_name"><p>多空九：甲<input type="text" name="answerEditor7051" value="" />乙<input type="text" name="answerEditor7052" value="" />丙</p></h3>
+</div>
+<div class="questionLi" id="question706" typeName="其它题">
+<h3 class="mark_name"><p>多空十</p></h3>
+<textarea name="answerEditor7061"></textarea>
+<textarea name="answerEditor7062"></textarea>
+</div>
+<div class="questionLi" id="question707" typeName="听力题">
+<h3 class="mark_name"><p>组合十四</p></h3>
+<div class="reading_answer" itemId="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" qtype="0">
+<div class="reader_answer_tit"><p>单选子题</p></div>
+<div class="answer"><span class="num_option" data="A">A</span><div class="answer_p"><p>甲</p></div></div>
+<div class="answer"><span class="num_option" data="B">B</span><div class="answer_p"><p>乙</p></div></div>
+</div>
+<div class="reading_answer" itemId="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" qtype="1">
+<div class="reader_answer_tit"><p>多选子题</p></div>
+<ul class="mark_letter"><li>A. <p>甲</p></li><li>B. <p>乙</p></li></ul>
+</div>
+<div class="reading_answer" itemId="cccccccc-cccc-4ccc-8ccc-cccccccccccc" qtype="2">
+<div class="reader_answer_tit"><p>填空子题</p></div>
+<input type="hidden" id="blankNumcccccccc-cccc-4ccc-8ccc-cccccccccccc" value="2" />
+<input type="text" name="answerEditorcccccccc-cccc-4ccc-8ccc-cccccccccccc1" value="" />
+<input type="text" name="answerEditorcccccccc-cccc-4ccc-8ccc-cccccccccccc2" value="" />
+</div>
+<div class="reading_answer" itemId="dddddddd-dddd-4ddd-8ddd-dddddddddddd" qtype="3">
+<div class="reader_answer_tit"><p>判断子题</p></div>
+</div>
+<div class="reading_answer" itemId="eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee" qtype="4">
+<div class="reader_answer_tit"><p>文本子题</p></div>
+</div>
+</div>
+</form></body></html>"#;
+
+#[tokio::test]
+async fn form_encodes_enabled_text_multi_blank_and_composite_children() {
+    let env = Env::new("expanded-types-form");
+    let profile = env.create_profile("13800000012", 1_760_000_000);
+    let c0 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let c1 = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let c2 = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    let c3 = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    let c4 = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+    let mut children = BTreeMap::new();
+    children.insert(
+        c0.to_string(),
+        CompositeChildAnswer::Choice("B".to_string()),
+    );
+    children.insert(
+        c1.to_string(),
+        CompositeChildAnswer::MultiChoice(vec!["B".to_string(), "A".to_string()]),
+    );
+    children.insert(
+        c2.to_string(),
+        CompositeChildAnswer::FillBlank(FillBlankAnswer {
+            blanks: vec![
+                BlankAnswer {
+                    index: 1,
+                    text: "子甲 & <".to_string(),
+                },
+                BlankAnswer {
+                    index: 2,
+                    text: "子乙".to_string(),
+                },
+            ],
+        }),
+    );
+    children.insert(c3.to_string(), CompositeChildAnswer::Judge(false));
+    children.insert(
+        c4.to_string(),
+        CompositeChildAnswer::Text(TextAnswer {
+            text: "说明 & <文>".to_string(),
+        }),
+    );
+    let answers = AnswerSet {
+        schema_version: AnswerSetVersion,
+        answers: vec![
+            Answer {
+                qid: "701".to_string(),
+                response: AnswerResponse::Text(TextAnswer {
+                    text: "五 & <文>".to_string(),
+                }),
+            },
+            Answer {
+                qid: "702".to_string(),
+                response: AnswerResponse::Text(TextAnswer {
+                    text: "七".to_string(),
+                }),
+            },
+            Answer {
+                qid: "703".to_string(),
+                response: AnswerResponse::Text(TextAnswer {
+                    text: "八".to_string(),
+                }),
+            },
+            Answer {
+                qid: "704".to_string(),
+                response: AnswerResponse::Text(TextAnswer {
+                    text: "十八".to_string(),
+                }),
+            },
+            Answer {
+                qid: "705".to_string(),
+                response: AnswerResponse::FillBlank(FillBlankAnswer {
+                    blanks: vec![
+                        BlankAnswer {
+                            index: 1,
+                            text: "甲 & <1>".to_string(),
+                        },
+                        BlankAnswer {
+                            index: 2,
+                            text: "乙".to_string(),
+                        },
+                    ],
+                }),
+            },
+            Answer {
+                qid: "706".to_string(),
+                response: AnswerResponse::FillBlank(FillBlankAnswer {
+                    blanks: vec![
+                        BlankAnswer {
+                            index: 1,
+                            text: "丙".to_string(),
+                        },
+                        BlankAnswer {
+                            index: 2,
+                            text: "丁".to_string(),
+                        },
+                    ],
+                }),
+            },
+            Answer {
+                qid: "707".to_string(),
+                response: AnswerResponse::Composite(CompositeAnswer { answers: children }),
+            },
+        ],
+    };
+
+    env.push_ok(&course_list_html());
+    env.push_ok(COURSE_PAGE);
+    env.push_ok(WORK_LIST);
+    env.push_ok(EXPANDED_TYPES);
+    let preview = invoke(
+        &env,
+        profile.id,
+        "homework.submit",
+        submit_args(&answers, true, false),
+    )
+    .await
+    .unwrap();
+    let preview_questions = preview["questions"].as_array().expect("预览应含 questions");
+    let preview_by_qid = |qid: &str| {
+        preview_questions
+            .iter()
+            .find(|question| question["qid"] == qid)
+            .unwrap_or_else(|| panic!("预览缺少 {qid}"))
+    };
+    for qid in ["701", "702", "703", "704"] {
+        assert_eq!(preview_by_qid(qid)["kind"], "text");
+        assert_eq!(
+            preview_by_qid(qid)["fields"],
+            json!([format!("answer{qid}")])
+        );
+    }
+    for qid in ["705", "706"] {
+        assert_eq!(preview_by_qid(qid)["kind"], "fill_blank");
+        assert_eq!(
+            preview_by_qid(qid)["fields"],
+            json!([format!("answerEditor{qid}1"), format!("answerEditor{qid}2")])
+        );
+    }
+    assert_eq!(preview_by_qid("707")["kind"], "composite");
+    assert_eq!(preview_by_qid("707")["fields"], json!(["answer707"]));
+    let preview_text = serde_json::to_string(&preview).unwrap();
+    for secret in ["五 &", "子甲", "说明"] {
+        assert!(!preview_text.contains(secret), "预览不得回显答案 {secret}");
+    }
+    assert_eq!(env.post_count(), 0);
+
+    env.push_ok(&course_list_html());
+    env.push_ok(WORK_LIST);
+    env.push_ok(EXPANDED_TYPES);
+    env.push_ok(r#"{"status":3}"#);
+    env.push(ok(r#"{"status":true}"#));
+    let result = invoke(
+        &env,
+        profile.id,
+        "homework.submit",
+        submit_args(&answers, false, true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["status"], "submitted");
+    let form = post_form(&env);
+    let value_of = |name: &str| {
+        form.iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_else(|| panic!("表单缺少字段 {name}"))
+    };
+    assert_eq!(value_of("answer701"), "<p>五 &amp; &lt;文&gt;</p>");
+    assert_eq!(value_of("answer702"), "<p>七</p>");
+    assert_eq!(value_of("answer703"), "<p>八</p>");
+    assert_eq!(value_of("answer704"), "<p>十八</p>");
+    assert_eq!(value_of("answerEditor7051"), "甲 & <1>");
+    assert_eq!(value_of("answerEditor7052"), "乙");
+    assert_eq!(value_of("answer705"), "");
+    assert_eq!(value_of("answerEditor7061"), "丙");
+    assert_eq!(value_of("answerEditor7062"), "丁");
+    assert_eq!(value_of("answer706"), "");
+
+    let expected_composite = format!(
+        concat!(
+            r#"[{{"{}":{{"type":0,"answer":"B"}},"#,
+            r#""{}":{{"type":1,"answer":"AB"}},"#,
+            r#""{}":{{"type":2,"answer":[{{"content":"<p>子甲 &amp; &lt;</p>","name":"1"}},{{"content":"<p>子乙</p>","name":"2"}}]}},"#,
+            r#""{}":{{"type":3,"answer":false}},"#,
+            r#""{}":{{"type":4,"answer":"<p>说明 &amp; &lt;文&gt;</p>"}}}}]"#
+        ),
+        c0, c1, c2, c3, c4
+    );
+    assert_eq!(value_of("answer707"), expected_composite);
+    let parsed: Value = serde_json::from_str(value_of("answer707")).expect("组合答案应是合法 JSON");
+    assert_eq!(parsed[0][c2]["answer"][0]["name"], "1");
+    assert_eq!(parsed[0][c4]["answer"], "<p>说明 &amp; &lt;文&gt;</p>");
 }

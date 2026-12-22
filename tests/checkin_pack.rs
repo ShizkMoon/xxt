@@ -3,30 +3,35 @@
 //! 全部使用合成 fixture 与 `ReplayTransport`，不访问真实网络，也不含真实账号、位置或活动数据。
 
 use std::collections::BTreeMap;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process;
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 use serde_json::{json, Value};
-use xxt::chaoxing::{encode_cookies, Platform, ReplayReply, ReplayTransport};
+use xxt::chaoxing::{encode_cookies, AuthorizedTransport, Platform, ReplayReply, ReplayTransport};
 use xxt::kernel::cas::Cas;
-use xxt::kernel::config::Config;
+use xxt::kernel::command::BoxFuture;
+use xxt::kernel::config::{Config, HttpSolverConfig, SolverConfig};
 use xxt::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
 use xxt::kernel::error::{ErrorCode, KernelError};
-use xxt::kernel::gate::{Budget, Gate};
+use xxt::kernel::gate::{AuthorizedRequest, Budget, Gate};
 use xxt::kernel::registry::Registry;
 use xxt::kernel::secrets::Secrets;
 use xxt::kernel::services::RuntimeServices;
 use xxt::kernel::solver::SolverChain;
-use xxt::kernel::store::{CaptchaPurpose, NewProfile, Profile, Store};
+use xxt::kernel::store::{CaptchaPurpose, CaptchaState, NewProfile, Profile, Store};
 use xxt::kernel::temp::TempRoot;
 use xxt::kernel::FixedClock;
 use xxt::packs;
 use xxt::proto::endpoints;
 use xxt::proto::session::CookieJar;
-use xxt::proto::transport::{BinaryResponse, Method, Response};
+use xxt::proto::transport::{
+    BinaryRequest, BinaryResponse, Method, Request as ProtoRequest, Response,
+};
 use xxt::proto::ProtoError;
 
 const ACTIVELIST: &str = include_str!("fixtures/checkin/activelist.json");
@@ -90,24 +95,68 @@ impl Drop for TestDir {
     }
 }
 
+struct TimeControlTransport {
+    inner: Arc<ReplayTransport>,
+    resumed: Arc<AtomicBool>,
+}
+
+impl AuthorizedTransport for TimeControlTransport {
+    fn send<'a>(
+        &'a self,
+        request: AuthorizedRequest<ProtoRequest>,
+    ) -> BoxFuture<'a, Result<Response, ProtoError>> {
+        self.inner.send(request)
+    }
+
+    fn fetch_binary<'a>(
+        &'a self,
+        request: AuthorizedRequest<BinaryRequest>,
+    ) -> BoxFuture<'a, Result<BinaryResponse, ProtoError>> {
+        Box::pin(async move {
+            if !self.resumed.swap(true, Ordering::SeqCst) {
+                tokio::time::resume();
+            }
+            self.inner.fetch_binary(request).await
+        })
+    }
+}
+
 struct Env {
     _dir: TestDir,
     db_path: PathBuf,
     secrets: Arc<Secrets>,
     replay: Arc<ReplayTransport>,
     services: Arc<RuntimeServices>,
+    config: Config,
 }
 
 impl Env {
     fn new(tag: &str) -> Self {
+        Self::with_config(tag, Config::default())
+    }
+
+    fn with_config(tag: &str, config: Config) -> Self {
         let dir = TestDir::new(tag);
         let db_path = dir.dir.join("xxt.db");
         let _ = Store::open(&db_path).unwrap();
         let gate = Arc::new(Gate::new(Store::open(&db_path).unwrap()).with_budgets(zero_budgets()));
         let secrets = Arc::new(Secrets::load_or_create(dir.dir.join("master.key")).unwrap());
         let replay = Arc::new(ReplayTransport::new(Vec::new()));
-        let solvers = Arc::new(SolverChain::from_global_config(&Config::default()).unwrap());
-        let platform = Arc::new(Platform::new(gate.clone(), secrets.clone(), replay.clone()));
+        let solvers = Arc::new(SolverChain::from_global_config(&config).unwrap());
+        let auto_solver = config
+            .solver
+            .chain
+            .first()
+            .is_some_and(|name| name != "agent");
+        let transport: Arc<dyn AuthorizedTransport> = if auto_solver {
+            Arc::new(TimeControlTransport {
+                inner: replay.clone(),
+                resumed: Arc::new(AtomicBool::new(false)),
+            })
+        } else {
+            replay.clone()
+        };
+        let platform = Arc::new(Platform::new(gate.clone(), secrets.clone(), transport));
         let services = Arc::new(RuntimeServices::new(
             gate.clone(),
             secrets.clone(),
@@ -120,6 +169,7 @@ impl Env {
             secrets,
             replay,
             services,
+            config,
         }
     }
 
@@ -132,7 +182,7 @@ impl Env {
             self.open_store(),
             TempRoot::new(),
             Arc::new(FixedClock::new(now)),
-            Config::default(),
+            self.config.clone(),
         )
         .with_services(self.services.clone())
     }
@@ -1173,4 +1223,157 @@ async fn list_9010_returns_runless_challenge_and_reruns_after_answer() {
         .unwrap();
     assert_eq!(rerun["schema_version"], "xxt.checkin-list/v1");
     assert_eq!(rerun["items"].as_array().unwrap().len(), 6);
+}
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let read = match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        data.extend_from_slice(&buffer[..read]);
+        if let Some(pos) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+            let header_end = pos + 4;
+            let headers = String::from_utf8_lossy(&data[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while data.len() < header_end + content_length {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => data.extend_from_slice(&buffer[..read]),
+                }
+            }
+            break;
+        }
+    }
+    data
+}
+
+struct SolverMock {
+    url: String,
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+impl SolverMock {
+    fn spawn(status: u16, answer: Option<&'static str>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let raw = read_http_request(&mut stream);
+                let body_start = raw
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .map_or(raw.len(), |pos| pos + 4);
+                let parsed: Value =
+                    serde_json::from_slice(&raw[body_start..]).unwrap_or(Value::Null);
+                captured.lock().unwrap().push(parsed.clone());
+                let response_body = match answer {
+                    Some(answer) => json!({
+                        "schema_version": "xxt.solver-answer/v1",
+                        "challenge_id": parsed["challenge_id"],
+                        "answer": answer,
+                    })
+                    .to_string(),
+                    None => "{\"error\":\"solver failed\"}".to_string(),
+                };
+                let reason = if status == 200 {
+                    "OK"
+                } else {
+                    "Internal Server Error"
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                    response_body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        Self {
+            url: format!("http://{addr}/solve"),
+            requests,
+        }
+    }
+}
+
+fn http_solver_chain(name: &str, url: String, timeout_ms: u64) -> SolverConfig {
+    SolverConfig {
+        chain: vec![format!("http:{name}"), "agent".to_string()],
+        http: BTreeMap::from([(
+            name.to_string(),
+            HttpSolverConfig {
+                url,
+                timeout_ms,
+                secret_file: None,
+                secret_env: None,
+            },
+        )]),
+        command: BTreeMap::new(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn list_auto_http_solver_consumes_challenge_and_returns_data() {
+    let solver = SolverMock::spawn(200, Some("A7B2"));
+    let config = Config {
+        solver: http_solver_chain("vision", solver.url.clone(), 2_000),
+        ..Config::default()
+    };
+    let env = Env::with_config("checkin-auto-http-ok", config);
+    let profile = env.create_profile("13800009102", true, 1_760_000_000);
+    for _ in 0..4 {
+        env.push_ok("<html><body>错误码 9010：请完成验证码校验</body></html>");
+    }
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png.extend_from_slice(b"\x00\x00\x00\rIHDRread-challenge-test");
+    env.push(ReplayReply::BinaryBody {
+        response: BinaryResponse {
+            status: 200,
+            location: None,
+            content_disposition: None,
+            bytes: 0,
+        },
+        body: png,
+    });
+    env.push_status(302, "");
+    env.push_ok(ACTIVELIST);
+
+    let value = invoke(&env, Some(profile.id), "checkin.list", list_args())
+        .await
+        .unwrap();
+
+    assert_eq!(value["schema_version"], "xxt.checkin-list/v1");
+    assert_eq!(value["items"].as_array().unwrap().len(), 6);
+    let requests = solver.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let id = requests[0]["challenge_id"].as_str().unwrap().to_string();
+    assert_eq!(requests[0]["scope"], "read.antispider:checkin.list");
+    drop(requests);
+    let row = env.open_store().captcha(&id).unwrap().unwrap();
+    assert_eq!(row.state, CaptchaState::Consumed);
+    assert_eq!(row.solver, "read.auto");
+    assert!(row.context_enc.is_none());
+    assert!(!row.payload.contains("A7B2"));
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 1);
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM events WHERE payload LIKE '%A7B2%'"),
+        0
+    );
+    assert_eq!(env.replay.call_count(), 7);
+    assert_eq!(
+        env.replay.calls().iter().filter(|call| call.binary).count(),
+        1
+    );
 }

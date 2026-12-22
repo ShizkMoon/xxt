@@ -6,7 +6,7 @@
 
 ## 1 构建与安装
 
-前置：Rust 1.88+、C 编译器（`rusqlite` 的 bundled SQLite 与 `rustls` 的 ring 需要 cc）与 `pkg-config`。仓库的 `rust-toolchain.toml` 固定的是 Windows 开发宿主工具链；Linux 主机用 rustup 时加 `RUSTUP_TOOLCHAIN=stable` 覆盖，或直接用 `deploy/Dockerfile` 构建。
+前置：Rust 1.89+（`Cargo.toml` 声明 1.88，但 `Cargo.lock` 中的 `rusqlite` 0.43 要求 rustc 1.89+）、C 编译器（`rusqlite` 的 bundled SQLite 与 `rustls` 的 ring 需要 cc）与 `pkg-config`。仓库的 `rust-toolchain.toml` 固定的是 Windows 开发宿主工具链；Linux 主机用 rustup 时加 `RUSTUP_TOOLCHAIN=stable` 覆盖，或直接用 `deploy/Dockerfile` 构建。
 
 ```bash
 RUSTUP_TOOLCHAIN=stable cargo build --release --locked --bin xxt
@@ -168,12 +168,14 @@ curl -fsS http://127.0.0.1:7777/metrics | head
 
 ## 5 Docker 运行
 
-镜像多阶段构建：`rust:1.88-bookworm` 编译，`debian:bookworm-slim` 运行，仅含 CA 证书与二进制，非 root 用户 `xxt`（uid 10001），`XXT_HOME=/data`，卷 `/data`。
+镜像多阶段构建：`rust:1.89-bookworm` 编译（`rusqlite` 0.43 要求 rustc 1.89+），`debian:bookworm-slim` 运行，仅含 CA 证书与二进制，非 root 用户 `xxt`（uid 10001），`XXT_HOME=/data`，卷 `/data`。
 
 ```bash
 docker build -f deploy/Dockerfile -t xxt:local .
 docker volume create xxt-data
 ```
+
+构建上下文是仓库根目录；BuildKit 读取与 Dockerfile 同名的 `deploy/Dockerfile.dockerignore`，排除 `.git`、`target`、`out`、测试/文档、凭据、会话与本地数据。
 
 宿主反代访问容器有两种方式：
 
@@ -199,6 +201,8 @@ docker volume create xxt-data
    ```
 
 `--allow-insecure` 只允许非回环明文监听；xxt 自身不终止 TLS，必须保证 7777 只暴露给本机反代。若配置放在 `/data/config.toml` 以外路径，追加 `--config <path>`。`secret_file` 挂载进容器时属主必须是 uid 10001 且权限 `0600`。
+
+桥接模式下请求来源是容器网桥网关而不是回环，`/metrics` 需要带 `admin` scope 的 key：`curl -H "Authorization: Bearer <key>" http://127.0.0.1:7777/metrics`（或在反代层屏蔽 `/metrics`）。
 
 容器内登录与建 key（需要 TTY）：
 

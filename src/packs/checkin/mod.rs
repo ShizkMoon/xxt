@@ -184,8 +184,21 @@ fn list_handler<'a>(
     args: CheckinListArgs,
 ) -> BoxFuture<'a, Result<ReadOutput<CheckinList>, KernelError>> {
     Box::pin(async move {
-        let result = list_async(ctx, args).await;
-        crate::kernel::read_challenge::finish_read(ctx, "checkin.list", result).await
+        let mut retry_allowed = true;
+        loop {
+            let result = list_async(ctx, args.clone()).await;
+            match crate::kernel::read_challenge::finish_read(
+                ctx,
+                "checkin.list",
+                result,
+                retry_allowed,
+            )
+            .await?
+            {
+                crate::kernel::read_challenge::ReadFinish::Output(output) => return Ok(output),
+                crate::kernel::read_challenge::ReadFinish::Retry => retry_allowed = false,
+            }
+        }
     })
 }
 

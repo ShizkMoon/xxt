@@ -16,8 +16,8 @@ use sha2::{Digest as _, Sha256};
 
 use super::question_set::{
     composite_children_supported, is_enabled_raw_answer_type, response_kind_for_raw_answer_type,
-    response_matches_raw_answer_type, unsupported_summary, BlankSlot, Question, QuestionOption,
-    QuestionResponse, QuestionSet, UnsupportedSummary,
+    response_matches_raw_answer_type, unsupported_summary, valid_blank_slots, BlankSlot, Question,
+    QuestionOption, QuestionResponse, QuestionSet, UnsupportedSummary, MAX_BLANK_SLOTS,
 };
 use super::{AnswerSetVersion, ErrorCode};
 
@@ -353,9 +353,10 @@ impl fmt::Debug for TextAnswer {
     }
 }
 
-/// 组合题 19 的答案：`answers` 以子题 qid 为键，值按子题题型给出。
+/// 组合题的答案：`answers` 以子题 qid 为键，值按子题题型给出。
 ///
-/// 0 单选的值为 option key 字符串，1 多选为 option key 数组，3 判断为 bool。
+/// 0 单选的值为 option key 字符串，1 多选为 option key 数组，2 填空为
+/// `{"blanks":[{"index":1,"text":"…"}]}`，3 判断为 bool，4 文本为 `{"text":"…"}`。
 /// 未知字段、未知 / 缺失 / 重复子题 qid 与错误类型在反序列化或校验阶段被拒绝。
 #[derive(Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct CompositeAnswer {
@@ -446,13 +447,16 @@ impl<'de> Deserialize<'de> for UniqueAnswers {
     }
 }
 
-/// 单个子题的答案值：0 单选为 option key 字符串，1 多选为 key 数组，3 判断为 bool。
+/// 单个子题的答案值：0 单选为 option key 字符串，1 多选为 key 数组，2 填空为
+/// `FillBlankAnswer`（`blanks`），3 判断为 bool，4 文本为 `TextAnswer`（`text`）。
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum CompositeChildAnswer {
     Choice(String),
     MultiChoice(Vec<String>),
+    FillBlank(FillBlankAnswer),
     Judge(bool),
+    Text(TextAnswer),
 }
 
 impl CompositeChildAnswer {
@@ -460,7 +464,9 @@ impl CompositeChildAnswer {
         match self {
             Self::Choice(_) => "choice",
             Self::MultiChoice(_) => "multi_choice",
+            Self::FillBlank(_) => "fill_blank",
             Self::Judge(_) => "judge",
+            Self::Text(_) => "text",
         }
     }
 }
@@ -470,7 +476,9 @@ impl fmt::Debug for CompositeChildAnswer {
         match self {
             Self::Choice(_) => f.write_str("CompositeChildAnswer::Choice(<redacted>)"),
             Self::MultiChoice(_) => f.write_str("CompositeChildAnswer::MultiChoice(<redacted>)"),
+            Self::FillBlank(_) => f.write_str("CompositeChildAnswer::FillBlank(<redacted>)"),
             Self::Judge(_) => f.write_str("CompositeChildAnswer::Judge(<redacted>)"),
+            Self::Text(_) => f.write_str("CompositeChildAnswer::Text(<redacted>)"),
         }
     }
 }
@@ -682,8 +690,14 @@ pub fn answer_set_digest(answer_set: &AnswerSet) -> String {
             AnswerResponse::FillBlank(blank) => blank.blanks.sort_by_key(|item| item.index),
             AnswerResponse::Composite(composite) => {
                 for child in composite.answers.values_mut() {
-                    if let CompositeChildAnswer::MultiChoice(option_keys) = child {
-                        option_keys.sort();
+                    match child {
+                        CompositeChildAnswer::MultiChoice(option_keys) => option_keys.sort(),
+                        CompositeChildAnswer::FillBlank(blank) => {
+                            blank.blanks.sort_by_key(|item| item.index);
+                        }
+                        CompositeChildAnswer::Choice(_)
+                        | CompositeChildAnswer::Judge(_)
+                        | CompositeChildAnswer::Text(_) => {}
                     }
                 }
             }
@@ -889,7 +903,17 @@ fn validate_composite_child(
             QuestionResponse::MultiChoice { options },
             CompositeChildAnswer::MultiChoice(option_keys),
         ) => validate_option_keys(qid, options, option_keys, false),
+        (QuestionResponse::FillBlank { blanks }, CompositeChildAnswer::FillBlank(payload)) => {
+            validate_fill_blank(qid, blanks, payload)
+        }
         (QuestionResponse::Judge {}, CompositeChildAnswer::Judge(_)) => Ok(()),
+        (QuestionResponse::Text { .. }, CompositeChildAnswer::Text(payload)) => {
+            validate_plain_text(&payload.text).map_err(|err| AnswerError::InvalidAnswer {
+                qid: qid.to_owned(),
+                field: "text.text",
+                reason: err.reason(),
+            })
+        }
         (response, value) => Err(AnswerError::KindMismatch {
             qid: qid.to_owned(),
             expected: response.kind(),
@@ -961,14 +985,17 @@ fn validate_fill_blank(
             reason: "fill_blank question has no blank slots",
         });
     }
-    let mut seen_slots = HashSet::new();
-    for slot in slots {
-        if slot.index == 0 || !seen_slots.insert(slot.index) {
-            return Err(AnswerError::InvalidQuestion {
-                qid: qid.to_owned(),
-                reason: "blank slots must be nonzero and unique",
-            });
-        }
+    if slots.len() > MAX_BLANK_SLOTS as usize {
+        return Err(AnswerError::InvalidQuestion {
+            qid: qid.to_owned(),
+            reason: "fill_blank question has too many blank slots",
+        });
+    }
+    if !valid_blank_slots(slots) {
+        return Err(AnswerError::InvalidQuestion {
+            qid: qid.to_owned(),
+            reason: "blank slots must be contiguous from 1",
+        });
     }
     if payload.blanks.len() != slots.len() {
         return Err(AnswerError::InvalidAnswer {
@@ -1086,40 +1113,9 @@ fn question_item_schema(question: &Question) -> Value {
             );
             ("multi_choice", payload)
         }
-        QuestionResponse::FillBlank { blanks } => {
-            let mut payload = payload_schema::<FillBlankAnswer>();
-            let blanks_schema = if blanks.is_empty() {
-                json!({ "not": {} })
-            } else {
-                let prefix_items: Vec<Value> = blanks
-                    .iter()
-                    .map(|slot| {
-                        let mut item = payload_schema::<BlankAnswer>();
-                        override_property(
-                            &mut item,
-                            "index",
-                            json!({ "type": "integer", "const": slot.index }),
-                        );
-                        override_property(&mut item, "text", plain_text_schema());
-                        item
-                    })
-                    .collect();
-                json!({
-                    "type": "array",
-                    "minItems": blanks.len(),
-                    "maxItems": blanks.len(),
-                    "prefixItems": prefix_items
-                })
-            };
-            override_property(&mut payload, "blanks", blanks_schema);
-            ("fill_blank", payload)
-        }
+        QuestionResponse::FillBlank { blanks } => ("fill_blank", fill_blank_payload_schema(blanks)),
         QuestionResponse::Judge {} => ("judge", payload_schema::<JudgeAnswer>()),
-        QuestionResponse::Text { .. } => {
-            let mut payload = payload_schema::<TextAnswer>();
-            override_property(&mut payload, "text", plain_text_schema());
-            ("text", payload)
-        }
+        QuestionResponse::Text { .. } => ("text", text_payload_schema()),
         QuestionResponse::Composite {} => {
             ("composite", composite_payload_schema(&question.children))
         }
@@ -1137,6 +1133,41 @@ fn question_item_schema(question: &Question) -> Value {
         "required": ["qid", kind],
         "properties": properties
     })
+}
+
+fn fill_blank_payload_schema(blanks: &[BlankSlot]) -> Value {
+    let mut payload = payload_schema::<FillBlankAnswer>();
+    let blanks_schema = if blanks.is_empty() {
+        json!({ "not": {} })
+    } else {
+        let prefix_items: Vec<Value> = blanks
+            .iter()
+            .map(|slot| {
+                let mut item = payload_schema::<BlankAnswer>();
+                override_property(
+                    &mut item,
+                    "index",
+                    json!({ "type": "integer", "const": slot.index }),
+                );
+                override_property(&mut item, "text", plain_text_schema());
+                item
+            })
+            .collect();
+        json!({
+            "type": "array",
+            "minItems": blanks.len(),
+            "maxItems": blanks.len(),
+            "prefixItems": prefix_items
+        })
+    };
+    override_property(&mut payload, "blanks", blanks_schema);
+    payload
+}
+
+fn text_payload_schema() -> Value {
+    let mut payload = payload_schema::<TextAnswer>();
+    override_property(&mut payload, "text", plain_text_schema());
+    payload
 }
 
 fn composite_payload_schema(children: &[Question]) -> Value {
@@ -1161,7 +1192,9 @@ fn composite_payload_schema(children: &[Question]) -> Value {
                     })
                 }
             }
+            QuestionResponse::FillBlank { blanks } => fill_blank_payload_schema(blanks),
             QuestionResponse::Judge {} => json!({ "type": "boolean" }),
+            QuestionResponse::Text { .. } => text_payload_schema(),
             _ => json!({ "not": {} }),
         };
         properties.insert(child.qid.clone(), child_schema);

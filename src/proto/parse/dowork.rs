@@ -9,7 +9,7 @@
 //! 填空位置写成 `【n】`；块级标签的换行保留（段落之间 `\n\n`，`<br>` 是 `\n`）。
 //! 调用方拿到的正文是纯文本，不必回读 HTML。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use scraper::{ElementRef, Html};
 
@@ -22,6 +22,7 @@ use crate::proto::model::{
     kind_name, AssetRef, AssetRole, AssetSource, Attachment, DoworkPage, OptionItem, Question,
     Response,
 };
+use xxt_core::contract::v2::{max_blank_marker, MAX_BLANK_SLOTS};
 
 pub fn parse_dowork(html: &str) -> Result<DoworkPage, ProtoError> {
     let doc = parse_html(html, endpoints::DOWORK.id)?;
@@ -43,11 +44,20 @@ pub fn parse_dowork(html: &str) -> Result<DoworkPage, ProtoError> {
         .ok_or_else(|| ProtoError::drift(endpoints::DOWORK.id, "没有 h2.mark_title 标题"))?;
 
     let answer_types = answer_type_hidden_inputs(&doc);
+    let blank_controls = blank_controls(&doc);
     let mut media = Media::default();
     let questions: Vec<Question> = doc
         .select(&selector("div.questionLi"))
         .enumerate()
-        .map(|(i, node)| question(node, i as u32 + 1, &answer_types, &mut media))
+        .map(|(i, node)| {
+            question(
+                node,
+                i as u32 + 1,
+                &answer_types,
+                &blank_controls,
+                &mut media,
+            )
+        })
         .collect::<Result<_, _>>()?;
     if questions.is_empty() {
         return Err(ProtoError::drift(
@@ -135,6 +145,7 @@ fn question(
     node: ElementRef<'_>,
     number: u32,
     answer_types: &HashMap<String, String>,
+    controls: &BlankControls,
     media: &mut Media,
 ) -> Result<Question, ProtoError> {
     let qid = node
@@ -166,7 +177,7 @@ fn question(
         }
     };
     let kind = kind_label(node, &answer_type);
-    let composite = answer_type == "19";
+    let composite = is_composite_answer_type(&answer_type);
     let owner = Owner {
         qid: &qid,
         child_id: None,
@@ -185,8 +196,7 @@ fn question(
     let rows = option_rows(node, composite);
     let plan = plan_media(node, &rows, composite, owner, media);
 
-    let (mut stem, blanks) = normalized(h3, &plan, owner, Scope::Stem, media);
-    let blanks = blanks.max(editor_blank_count(node, &qid));
+    let (mut stem, stem_blanks) = normalized(h3, &plan, owner, Scope::Stem, media);
     let options: Vec<OptionItem> = rows
         .iter()
         .map(|row| row_option(row, &plan, owner, media))
@@ -202,14 +212,38 @@ fn question(
     }
     let stem = clean_stem(&stem);
 
+    let nested_children = composite
+        && child_nodes
+            .iter()
+            .any(|child| has_nested_child_block(*child));
     let mut children = Vec::new();
     for (index, child) in child_nodes.iter().enumerate() {
-        children.push(child_question(*child, index as u32 + 1, &qid, media)?);
+        children.push(child_question(
+            *child,
+            index as u32 + 1,
+            &qid,
+            controls,
+            media,
+        )?);
     }
 
     let mut response = Response::from_answer_type(&answer_type);
-    if let Response::FillBlank { blanks: slots } = &mut response {
-        *slots = (blanks > 0).then_some(blanks);
+    let mut malformed = nested_children;
+    if matches!(answer_type.as_str(), "2" | "9" | "10") {
+        let count = if answer_type == "2" {
+            controls.fill_blank_count(&qid, stem_blanks, &stem)
+        } else {
+            controls.top_level_count(&qid)
+        };
+        match (count, &mut response) {
+            (Some(count), Response::FillBlank { blanks: slots }) => *slots = Some(count),
+            _ => malformed = true,
+        }
+    }
+    if malformed {
+        response = Response::Unsupported {
+            raw_type: answer_type.clone(),
+        };
     }
     require_options(&response, &options, &qid)?;
 
@@ -231,6 +265,7 @@ fn child_question(
     node: ElementRef<'_>,
     number: u32,
     parent_qid: &str,
+    controls: &BlankControls,
     media: &mut Media,
 ) -> Result<Question, ProtoError> {
     let item_id = node
@@ -283,13 +318,29 @@ fn child_question(
     }
     let stem = clean_stem(&stem);
 
+    let field_id = node
+        .value()
+        .attr("data")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(item_id.as_str());
     let mut response = Response::from_answer_type(&answer_type);
+    let mut malformed = false;
     if let Response::FillBlank { blanks: slots } = &mut response {
-        *slots = (blanks > 0).then_some(blanks);
+        match controls.composite_fill_count(field_id, blanks, &stem) {
+            Some(count) => *slots = Some(count),
+            None => malformed = true,
+        }
+    }
+    if malformed {
+        response = Response::Unsupported {
+            raw_type: answer_type.clone(),
+        };
     }
     require_options(&response, &options, &item_id)?;
 
     // 子题的 children 不展开：页面上没出现过嵌套组合题，遇到时宁可空数组也不猜。
+    // 嵌套由父题解析时的 `has_nested_child_block` 检出并让父题 fail closed。
     Ok(Question {
         number,
         qid: item_id,
@@ -313,6 +364,226 @@ fn answer_type_hidden_inputs(doc: &Html) -> HashMap<String, String> {
             Some((qid.to_owned(), input.value().attr("value")?.to_owned()))
         })
         .collect()
+}
+
+/// 组合题原码：14/15/16/19 共用 `reading_answer` 子题结构。
+pub(crate) fn is_composite_answer_type(answer_type: &str) -> bool {
+    matches!(answer_type, "14" | "15" | "16" | "19")
+}
+
+/// 页面级填空题空位元数据：`tiankongsize{qid}`、子题 `blankNum{itemId}`（按 id）与
+/// `answerEditor{qid}{n}`（按 name 或 id）。字段名有前缀包含关系（数字 qid、uuid），
+/// 所以对已知 qid 取最长匹配，与写侧 `answerEditor` 字段拆分保持一致。
+#[derive(Default)]
+pub(crate) struct BlankControls {
+    tiankong_sizes: HashMap<String, String>,
+    blank_nums: HashMap<String, String>,
+    editor_indices: HashMap<String, BTreeSet<u32>>,
+}
+
+impl BlankControls {
+    /// 9/10 的声明空位数：`tiankongsize{qid}` 必须存在且为正整数，且不超过
+    /// [`MAX_BLANK_SLOTS`]；页面必须给出 `answerEditor{qid}{n}` 且编号恰好覆盖
+    /// `1..=n`，缺任一侧都拒绝。
+    pub(crate) fn top_level_count(&self, qid: &str) -> Option<u32> {
+        let declared = parse_positive_count(self.tiankong_sizes.get(qid)?)?;
+        let indices = self.editor_indices.get(qid)?;
+        (exact_editor_count(indices) == Some(declared)).then_some(declared)
+    }
+
+    /// raw 2 顶层空位数：有 `tiankongsize{qid}` 时按它并校验 `answerEditor` 恰好覆盖
+    /// `1..=n`（缺 editor 或不一致→`None`）；无 `tiankongsize` 时保留旧页兼容：
+    /// 有 editor 则要求连续 `1..=n`，否则用题干 input 计数与 `【n】` 占位最大值。
+    pub(crate) fn fill_blank_count(&self, qid: &str, stem_blanks: u32, stem: &str) -> Option<u32> {
+        let marker = max_blank_marker(stem)?;
+        if let Some(raw) = self.tiankong_sizes.get(qid) {
+            let declared = parse_positive_count(raw)?;
+            let indices = self.editor_indices.get(qid)?;
+            if exact_editor_count(indices) != Some(declared)
+                || stem_blanks > declared
+                || marker > declared
+            {
+                return None;
+            }
+            return Some(declared);
+        }
+        if let Some(indices) = self.editor_indices.get(qid) {
+            let count = exact_editor_count(indices)?;
+            if stem_blanks > count || marker > count {
+                return None;
+            }
+            return Some(count);
+        }
+        let count = stem_blanks.max(marker);
+        (count > 0 && count <= MAX_BLANK_SLOTS).then_some(count)
+    }
+
+    /// 组合子题 2 的空位数：优先 `#blankNum{qtid}`，其次题面占位 `【n】`；
+    /// 页面给出 `answerEditor{qtid}{n}` 时要求编号恰好覆盖 `1..=n`。
+    pub(crate) fn composite_fill_count(
+        &self,
+        field_id: &str,
+        stem_blanks: u32,
+        stem: &str,
+    ) -> Option<u32> {
+        let marker = max_blank_marker(stem)?;
+        let declared = match self.blank_nums.get(field_id) {
+            Some(raw) => Some(parse_positive_count(raw)?),
+            None => None,
+        };
+        let editors = self.editor_indices.get(field_id);
+        match (declared, editors) {
+            (Some(declared), Some(indices)) => (exact_editor_count(indices) == Some(declared)
+                && stem_blanks <= declared
+                && marker <= declared)
+                .then_some(declared),
+            (Some(declared), None) => {
+                (stem_blanks <= declared && marker <= declared).then_some(declared)
+            }
+            (None, Some(indices)) => {
+                let count = exact_editor_count(indices)?;
+                (stem_blanks <= count && marker <= count).then_some(count)
+            }
+            (None, None) => {
+                let count = stem_blanks.max(marker);
+                (count > 0 && count <= MAX_BLANK_SLOTS).then_some(count)
+            }
+        }
+    }
+}
+
+/// 从整页读取填空题元数据；JS 使用全局选择器（`biz-final-quiz.html:2168`、`:1896`）。
+pub(crate) fn blank_controls(doc: &Html) -> BlankControls {
+    let qids = known_qids(doc);
+    let mut controls = BlankControls::default();
+    for control in doc.select(&selector(
+        "input[name], textarea[name], input[id], textarea[id]",
+    )) {
+        let element = control.value();
+        let is_input = element.name() == "input";
+        let is_hidden = element
+            .attr("type")
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("hidden"));
+        let value = element.attr("value").unwrap_or_default().to_owned();
+        for attr in ["name", "id"] {
+            let Some(raw) = element.attr(attr) else {
+                continue;
+            };
+            if is_input {
+                if let Some(qid) = raw.strip_prefix("tiankongsize") {
+                    if !qid.is_empty() {
+                        controls
+                            .tiankong_sizes
+                            .entry(qid.to_owned())
+                            .or_insert_with(|| value.clone());
+                    }
+                }
+            }
+            if let Some(qid) = raw.strip_prefix("blankNum") {
+                if !qid.is_empty() {
+                    controls
+                        .blank_nums
+                        .entry(qid.to_owned())
+                        .or_insert_with(|| value.clone());
+                }
+            }
+        }
+        if is_input && is_hidden {
+            continue;
+        }
+        for attr in ["name", "id"] {
+            let Some(raw) = element.attr(attr) else {
+                continue;
+            };
+            let Some(rest) = raw.strip_prefix("answerEditor") else {
+                continue;
+            };
+            let Some((qid, index)) = editor_owner(rest, &qids) else {
+                continue;
+            };
+            controls
+                .editor_indices
+                .entry(qid.to_owned())
+                .or_default()
+                .insert(index);
+        }
+    }
+    controls
+}
+
+fn known_qids(doc: &Html) -> Vec<String> {
+    let mut qids = BTreeSet::new();
+    for node in doc.select(&selector("div.questionLi")) {
+        if let Some(qid) = node
+            .value()
+            .attr("id")
+            .and_then(|id| id.strip_prefix("question"))
+            .filter(|qid| !qid.is_empty())
+        {
+            qids.insert(qid.to_owned());
+        }
+    }
+    for node in doc.select(&selector("[itemid]")) {
+        let attr = node.value();
+        if let Some(item_id) = attr
+            .attr("itemid")
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            qids.insert(item_id.to_owned());
+        }
+        if let Some(data) = attr.attr("data").map(str::trim).filter(|id| !id.is_empty()) {
+            qids.insert(data.to_owned());
+        }
+    }
+    for node in doc.select(&selector("div.reading_answer[data]")) {
+        if let Some(data) = node
+            .value()
+            .attr("data")
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            qids.insert(data.to_owned());
+        }
+    }
+    qids.into_iter().collect()
+}
+
+fn editor_owner<'a>(rest: &str, qids: &'a [String]) -> Option<(&'a str, u32)> {
+    qids.iter()
+        .filter_map(|qid| {
+            let tail = rest.strip_prefix(qid.as_str())?;
+            if tail.is_empty() || !tail.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let index = tail.parse::<u32>().ok()?;
+            (index > 0).then_some((qid.as_str(), index))
+        })
+        .max_by_key(|(qid, _)| qid.len())
+}
+
+fn exact_editor_count(indices: &BTreeSet<u32>) -> Option<u32> {
+    let count = *indices.last()?;
+    if count == 0 || count > MAX_BLANK_SLOTS {
+        return None;
+    }
+    (indices.len() == count as usize && indices.iter().copied().eq(1..=count)).then_some(count)
+}
+
+fn parse_positive_count(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let count = trimmed.parse::<u32>().ok()?;
+    (count > 0 && count <= MAX_BLANK_SLOTS).then_some(count)
+}
+
+/// 子题节点里还嵌着另一层 `reading_answer` / `itemid` 块：组合题禁止嵌套。
+pub(crate) fn has_nested_child_block(node: ElementRef<'_>) -> bool {
+    node.descendants()
+        .filter_map(ElementRef::wrap)
+        .any(|element| element != node && is_child_block(element))
 }
 
 /// 一行选项：`element` 决定媒体归属，`key`/`label` 是提交值与显示字母，
@@ -505,26 +776,6 @@ fn kind_label(node: ElementRef<'_>, answer_type: &str) -> String {
         })
         .or_else(|| kind_name(answer_type).map(str::to_owned))
         .unwrap_or_default()
-}
-
-/// 填空题的空位也可能只由题干外的 `input` / `textarea`（`name="answerEditor{qid}{n}"`）承载；
-/// 取最大编号补齐空位数，题干内已计数的空位保持不变。
-fn editor_blank_count(node: ElementRef<'_>, qid: &str) -> u32 {
-    let prefix = format!("answerEditor{qid}");
-    node.select(&selector("input[name], textarea[name]"))
-        .filter(|control| !inside_child(*control, node))
-        .filter(|control| {
-            control
-                .value()
-                .attr("type")
-                .is_none_or(|kind| !kind.eq_ignore_ascii_case("hidden"))
-        })
-        .filter_map(|control| control.value().attr("name"))
-        .filter_map(|name| name.strip_prefix(prefix.as_str()))
-        .filter_map(|tail| tail.parse::<u32>().ok())
-        .filter(|index| *index > 0)
-        .max()
-        .unwrap_or(0)
 }
 
 /// 选择题一个选项都没解析到，说明模板变了。宁可报 drift，也不给调用方

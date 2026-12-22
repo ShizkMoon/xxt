@@ -1,8 +1,8 @@
-# syntax=docker/dockerfile:1
-# 多阶段构建：rust 1.88 编译（对应 Cargo.toml 的 rust-version），Debian slim 运行。
+# 多阶段构建：rust 1.89 编译（Cargo.lock 中的 rusqlite 0.43 要求 rustc >= 1.89，
+# 高于 Cargo.toml 声明的 rust-version 1.88），Debian slim 运行。
 # 不复制 rust-toolchain.toml：它固定的是 Windows 宿主工具链，Linux 构建使用镜像自带工具链。
 
-FROM rust:1.88-bookworm AS builder
+FROM rust:1.89-bookworm AS builder
 WORKDIR /app
 
 # 根 package 依赖 rusqlite bundled（编 C 源码）与 rustls/ring（编 C 代码），需要 C 编译器。

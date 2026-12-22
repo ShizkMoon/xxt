@@ -1,0 +1,36 @@
+# 构建上下文是仓库根目录（docker build -f deploy/Dockerfile .）。
+# BuildKit 读取与 Dockerfile 同名的 <Dockerfile>.dockerignore，因此本文件必须叫
+# deploy/Dockerfile.dockerignore；放在仓库根的 .dockerignore 不归 deploy/ 管，deploy/.dockerignore 不会被使用。
+
+# 版本库、本地工具链与构建产物
+.git
+.github
+.cargo
+rust-toolchain.toml
+target
+out
+*.log
+.tmp_*
+*.tmp
+
+# 文档、测试与部署脚本不进入构建上下文
+docs
+tests
+deploy
+*.md
+
+# 凭据、会话、真实数据与本地配置
+data
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+master.key
+config.toml
+cookies*.json
+session_cookies*.json
+.env
+.env.*
+xxt-hw-probe*
+*.pem
+*.key

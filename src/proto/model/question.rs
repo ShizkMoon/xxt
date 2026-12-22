@@ -17,7 +17,7 @@ pub struct Question {
     pub options: Vec<OptionItem>,
     /// `answer_type` 映射出的作答形态。表外的码进 `unsupported`，保留原码。
     pub response: Response,
-    /// `answer_type = 19` 的子题；其它题型是空数组。
+    /// `answer_type` 为 14/15/16/19 组合题时的子题；其它题型是空数组。
     pub children: Vec<Question>,
     /// 题干里的附件入口（`iframe.attach-iframe`）。位置与出处见 `assets`，
     /// 这里留 `filename`：`assets` 只记 objectid，丢掉它调用方就不知道该交哪个文件。
@@ -48,16 +48,18 @@ pub enum Response {
 }
 
 impl Response {
-    /// `answertype` 隐藏域的码 → 作答形态。表外的码（17 完形、22 附件题、24 复合题）
+    /// `answertype` 隐藏域的码 → 作答形态。表外的码（11/13/17/20/21/22/24/26 等）
     /// 留 `raw_type`，不压成 `text`：压平之后调用方分不出「简答」和「不认识」。
+    /// 2/9/10 共用多空填空（页面 JS `tiankongsize` + `answerEditor` 循环）；
+    /// 4/5/6/7/8/18 共用富文本编辑器；14/15/16/19 共用 `reading_answer` 子题结构。
     pub fn from_answer_type(raw: &str) -> Self {
         match raw.trim() {
             "0" => Self::Choice,
             "1" => Self::MultiChoice,
-            "2" => Self::FillBlank { blanks: None },
+            "2" | "9" | "10" => Self::FillBlank { blanks: None },
             "3" => Self::Judge,
-            "4" | "5" | "6" | "7" | "8" | "9" | "18" => Self::Text,
-            "19" => Self::Composite,
+            "4" | "5" | "6" | "7" | "8" | "18" => Self::Text,
+            "14" | "15" | "16" | "19" => Self::Composite,
             other => Self::Unsupported {
                 raw_type: other.to_owned(),
             },

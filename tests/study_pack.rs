@@ -2148,7 +2148,7 @@ async fn listening_19_auto_enabled_claim_and_answer_complete_with_token() {
 async fn listening_19_invalid_child_blocks_claim_emits_event_once_and_rejects_answer() {
     let html = quiz_listening_19_html().replace(
         "itemId=\"33333333-3333-4333-8333-333333333333\" qtype=\"3\"",
-        "itemId=\"33333333-3333-4333-8333-333333333333\" qtype=\"2\"",
+        "itemId=\"33333333-3333-4333-8333-333333333333\" qtype=\"99\"",
     );
     assert_ne!(html, quiz_listening_19_html());
     let env = Env::new("quiz-listening-19-invalid-child");
@@ -2166,7 +2166,8 @@ async fn listening_19_invalid_child_blocks_claim_emits_event_once_and_rejects_an
     assert_eq!(parent.raw_answer_type, 19);
     assert!(parent.is_unsupported());
     assert_eq!(parent.children.len(), 3);
-    assert_eq!(parent.children[2].raw_answer_type, 2);
+    assert_eq!(parent.children[2].raw_answer_type, 99);
+    assert!(parent.children[2].is_unsupported());
 
     let store = env.open_store();
     let events = store
@@ -2432,6 +2433,137 @@ fn assert_migrated_checkpoint(
         .question_set(&cas, profile_id)
         .unwrap();
     assert!(!set.questions.is_empty());
+}
+
+fn quiz_expanded_types_html() -> String {
+    r#"<!doctype html><html><body>
+<form id="submitForm" name="submitForm" action="/mooc-ans/work/addStudentWorkNewWeb" method="post">
+<input type="hidden" id="courseId" name="courseId" value="23456789" />
+<input type="hidden" id="classId" name="classId" value="1122334" />
+<input type="hidden" id="cpi" name="cpi" value="99" />
+<input type="hidden" id="workId" name="workRelationId" value="5001" />
+<input type="hidden" id="answerId" name="workAnswerId" value="0" />
+<input type="hidden" id="userId" value="1" />
+<input type="hidden" id="uploadEnc" value="u" />
+<input type="hidden" id="uploadTimeStamp" value="1" />
+<input type="hidden" id="uploadtype" value="work" />
+<input type="hidden" id="enc" value="e" />
+<input type="hidden" id="workTimesEnc" name="workTimesEnc" value="" />
+<input type="hidden" id="answerwqbid" name="answerwqbid" value="" />
+<input type="hidden" id="answertype501" name="answertype501" value="5" />
+<input type="hidden" id="answer501" name="answer501" value="" />
+<input type="hidden" id="answertype502" name="answertype502" value="10" />
+<input type="hidden" id="answer502" name="answer502" value="" />
+<input type="hidden" id="tiankongsize502" name="tiankongsize502" value="2" />
+<input type="hidden" id="answertype503" name="answertype503" value="14" />
+<input type="hidden" id="answer503" name="answer503" value="" />
+<h2 class="mark_title">扩展题型章节测验</h2>
+<div class="questionLi" id="question501" typeName="简答题">
+<h3 class="mark_name"><p>短文本题</p></h3>
+<textarea name="answerEditor5011"></textarea>
+</div>
+<div class="questionLi" id="question502" typeName="其它题">
+<h3 class="mark_name"><p>双空题</p></h3>
+<input type="text" name="answerEditor5021" value="" />
+<input type="text" name="answerEditor5022" value="" />
+</div>
+<div class="questionLi" id="question503" typeName="组合题">
+<h3 class="mark_name"><p>组合十四</p></h3>
+<div class="reading_answer" itemId="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" qtype="0">
+<div class="reader_answer_tit"><p>单选子题</p></div>
+<div class="answer"><span class="num_option" data="A">A</span><div class="answer_p"><p>甲</p></div></div>
+</div>
+<div class="reading_answer" itemId="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" qtype="1">
+<div class="reader_answer_tit"><p>多选子题</p></div>
+<ul class="mark_letter"><li>A. <p>甲</p></li><li>B. <p>乙</p></li></ul>
+</div>
+<div class="reading_answer" itemId="cccccccc-cccc-4ccc-8ccc-cccccccccccc" qtype="2">
+<div class="reader_answer_tit"><p>填空子题</p></div>
+<input type="hidden" id="blankNumcccccccc-cccc-4ccc-8ccc-cccccccccccc" value="2" />
+<input type="text" name="answerEditorcccccccc-cccc-4ccc-8ccc-cccccccccccc1" value="" />
+<input type="text" name="answerEditorcccccccc-cccc-4ccc-8ccc-cccccccccccc2" value="" />
+</div>
+<div class="reading_answer" itemId="dddddddd-dddd-4ddd-8ddd-dddddddddddd" qtype="4">
+<div class="reader_answer_tit"><p>文本子题</p></div>
+</div>
+</div>
+</form></body></html>"#
+        .to_string()
+}
+
+#[tokio::test]
+async fn study_claim_schema_matches_expanded_text_multi_blank_and_composite_types() {
+    let env = Env::new("quiz-expanded-types-claim");
+    let profile = env.create_profile("13800002040", 1_760_000_000);
+    let run_id = start_quiz_env(&env, profile.id, &quiz_expanded_types_html()).await;
+
+    let claim = invoke(
+        &env,
+        profile.id,
+        "study.claim",
+        json!({"run": run_id, "lease": 600}),
+    )
+    .await
+    .unwrap();
+    let claim: AgentClaim = serde_json::from_value(claim).unwrap();
+    let claim = claim.claim.expect("扩展题型应可认领");
+    let by_qid = |qid: &str| {
+        claim
+            .question_set
+            .questions
+            .iter()
+            .find(|question| question.qid == qid)
+            .unwrap_or_else(|| panic!("缺少题目 {qid}"))
+    };
+    assert_eq!(by_qid("501").raw_answer_type, 5);
+    assert!(matches!(
+        by_qid("501").response,
+        QuestionResponse::Text {
+            mode: xxt_core::contract::v2::TextMode::Short
+        }
+    ));
+    assert_eq!(by_qid("502").raw_answer_type, 10);
+    assert!(matches!(
+        &by_qid("502").response,
+        QuestionResponse::FillBlank { blanks }
+            if blanks.iter().map(|slot| slot.index).collect::<Vec<_>>() == [1, 2]
+    ));
+    assert_eq!(by_qid("503").raw_answer_type, 14);
+    assert_eq!(by_qid("503").children.len(), 4);
+    assert!(claim
+        .question_set
+        .questions
+        .iter()
+        .all(|question| !question.is_unsupported()));
+
+    let answers = json!({
+        "schema_version": "xxt.answer-set/v1",
+        "answers": [
+            {"qid": "501", "text": {"text": "短答"}},
+            {"qid": "502", "fill_blank": {"blanks": [
+                {"index": 1, "text": "甲"},
+                {"index": 2, "text": "乙"}
+            ]}},
+            {"qid": "503", "composite": {"answers": {
+                "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa": "A",
+                "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb": ["A"],
+                "cccccccc-cccc-4ccc-8ccc-cccccccccccc": {"blanks": [
+                    {"index": 1, "text": "子甲"},
+                    {"index": 2, "text": "子乙"}
+                ]},
+                "dddddddd-dddd-4ddd-8ddd-dddddddddddd": {"text": "子说明"}
+            }}}
+        ]
+    });
+    let validator = jsonschema::validator_for(&claim.answer_schema).expect("claim schema 应合法");
+    assert!(
+        validator.is_valid(&answers),
+        "claim answer_schema 应接受启用题型的合法答案"
+    );
+    assert!(!validator.is_valid(&json!({
+        "schema_version": "xxt.answer-set/v1",
+        "answers": [{"qid": "502", "fill_blank": {"blanks": [{"index": 1, "text": "甲"}]}}]
+    })));
 }
 
 #[tokio::test]

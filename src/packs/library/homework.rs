@@ -180,8 +180,21 @@ fn list_handler<'a>(
     args: HomeworkListArgs,
 ) -> BoxFuture<'a, Result<ReadOutput<HomeworkList>, KernelError>> {
     Box::pin(async move {
-        let result = list_async(ctx, registry, args).await;
-        crate::kernel::read_challenge::finish_read(ctx, "homework.list", result).await
+        let mut retry_allowed = true;
+        loop {
+            let result = list_async(ctx, registry, args.clone()).await;
+            match crate::kernel::read_challenge::finish_read(
+                ctx,
+                "homework.list",
+                result,
+                retry_allowed,
+            )
+            .await?
+            {
+                crate::kernel::read_challenge::ReadFinish::Output(output) => return Ok(output),
+                crate::kernel::read_challenge::ReadFinish::Retry => retry_allowed = false,
+            }
+        }
     })
 }
 
@@ -336,8 +349,21 @@ fn show_handler<'a>(
     args: HomeworkShowArgs,
 ) -> BoxFuture<'a, Result<ReadOutput<HomeworkDetail>, KernelError>> {
     Box::pin(async move {
-        let result = show_async(ctx, registry, args).await;
-        crate::kernel::read_challenge::finish_read(ctx, "homework.show", result).await
+        let mut retry_allowed = true;
+        loop {
+            let result = show_async(ctx, registry, args.clone()).await;
+            match crate::kernel::read_challenge::finish_read(
+                ctx,
+                "homework.show",
+                result,
+                retry_allowed,
+            )
+            .await?
+            {
+                crate::kernel::read_challenge::ReadFinish::Output(output) => return Ok(output),
+                crate::kernel::read_challenge::ReadFinish::Retry => retry_allowed = false,
+            }
+        }
     })
 }
 
@@ -403,8 +429,21 @@ fn result_handler<'a>(
     args: HomeworkResultArgs,
 ) -> BoxFuture<'a, Result<ReadOutput<HomeworkResult>, KernelError>> {
     Box::pin(async move {
-        let result = result_async(ctx, registry, args).await;
-        crate::kernel::read_challenge::finish_read(ctx, "homework.result", result).await
+        let mut retry_allowed = true;
+        loop {
+            let result = result_async(ctx, registry, args.clone()).await;
+            match crate::kernel::read_challenge::finish_read(
+                ctx,
+                "homework.result",
+                result,
+                retry_allowed,
+            )
+            .await?
+            {
+                crate::kernel::read_challenge::ReadFinish::Output(output) => return Ok(output),
+                crate::kernel::read_challenge::ReadFinish::Retry => retry_allowed = false,
+            }
+        }
     })
 }
 
@@ -514,8 +553,21 @@ fn questions_handler<'a>(
     args: HomeworkQuestionsArgs,
 ) -> BoxFuture<'a, Result<ReadOutput<QuestionSet>, KernelError>> {
     Box::pin(async move {
-        let result = questions_async(ctx, registry, args).await;
-        crate::kernel::read_challenge::finish_read(ctx, "homework.questions", result).await
+        let mut retry_allowed = true;
+        loop {
+            let result = questions_async(ctx, registry, args.clone()).await;
+            match crate::kernel::read_challenge::finish_read(
+                ctx,
+                "homework.questions",
+                result,
+                retry_allowed,
+            )
+            .await?
+            {
+                crate::kernel::read_challenge::ReadFinish::Output(output) => return Ok(output),
+                crate::kernel::read_challenge::ReadFinish::Retry => retry_allowed = false,
+            }
+        }
     })
 }
 

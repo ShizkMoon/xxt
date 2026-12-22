@@ -137,8 +137,21 @@ fn list_handler<'a>(
     args: CourseListArgs,
 ) -> BoxFuture<'a, Result<ReadOutput<CourseList>, KernelError>> {
     Box::pin(async move {
-        let result = list_async(ctx, registry, args).await;
-        crate::kernel::read_challenge::finish_read(ctx, "course.list", result).await
+        let mut retry_allowed = true;
+        loop {
+            let result = list_async(ctx, registry, args.clone()).await;
+            match crate::kernel::read_challenge::finish_read(
+                ctx,
+                "course.list",
+                result,
+                retry_allowed,
+            )
+            .await?
+            {
+                crate::kernel::read_challenge::ReadFinish::Output(output) => return Ok(output),
+                crate::kernel::read_challenge::ReadFinish::Retry => retry_allowed = false,
+            }
+        }
     })
 }
 
@@ -186,8 +199,21 @@ fn show_handler<'a>(
     args: CourseShowArgs,
 ) -> BoxFuture<'a, Result<ReadOutput<CourseDetail>, KernelError>> {
     Box::pin(async move {
-        let result = show_async(ctx, registry, args).await;
-        crate::kernel::read_challenge::finish_read(ctx, "course.show", result).await
+        let mut retry_allowed = true;
+        loop {
+            let result = show_async(ctx, registry, args.clone()).await;
+            match crate::kernel::read_challenge::finish_read(
+                ctx,
+                "course.show",
+                result,
+                retry_allowed,
+            )
+            .await?
+            {
+                crate::kernel::read_challenge::ReadFinish::Output(output) => return Ok(output),
+                crate::kernel::read_challenge::ReadFinish::Retry => retry_allowed = false,
+            }
+        }
     })
 }
 
@@ -255,8 +281,21 @@ fn materials_handler<'a>(
     args: CourseMaterialsArgs,
 ) -> BoxFuture<'a, Result<ReadOutput<MaterialList>, KernelError>> {
     Box::pin(async move {
-        let result = materials_async(ctx, registry, args).await;
-        crate::kernel::read_challenge::finish_read(ctx, "course.materials", result).await
+        let mut retry_allowed = true;
+        loop {
+            let result = materials_async(ctx, registry, args.clone()).await;
+            match crate::kernel::read_challenge::finish_read(
+                ctx,
+                "course.materials",
+                result,
+                retry_allowed,
+            )
+            .await?
+            {
+                crate::kernel::read_challenge::ReadFinish::Output(output) => return Ok(output),
+                crate::kernel::read_challenge::ReadFinish::Retry => retry_allowed = false,
+            }
+        }
     })
 }
 

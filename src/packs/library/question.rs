@@ -1,15 +1,15 @@
 //! 作答页 → `xxt.question-set/v1` 契约。
 //!
 //! 复用 B1 页面解析：隐藏 `answertype`、选项提交 `key` 与显示 `label` 分离、填空位、
-//! 复合题子题与素材占位。只把 v2 启用的原码 `{0,1,2,3,4,6,19}` 归一为强类型响应
-//! （19 为组合题，子题结构不合法的父题由契约判 `unsupported`）；其余一律 `unsupported`，
-//! 保留子题结构但不猜测答案。
+//! 复合题子题与素材占位。只把 v2 启用的原码（0..=10、14/15/16、18/19）归一为强类型
+//! 响应（14/15/16/19 为组合题，子题结构不合法的父题由契约判 `unsupported`）；
+//! 其余一律 `unsupported`，保留子题结构但不猜测答案。
 //! 输出不含 objectid、URL、字节、cookie 或隐藏表单。
 
 use xxt_core::contract::v2::{
-    candidate_for_raw_answer_type, normalize_response, AssetRole, ContentFormat, Question,
-    QuestionAsset, QuestionOption, QuestionResponse, QuestionSet, QuestionSetVersion,
-    RAW_ANSWER_TYPE_MISSING,
+    candidate_for_raw_answer_type, max_blank_marker, normalize_response, AssetRole, ContentFormat,
+    Question, QuestionAsset, QuestionOption, QuestionResponse, QuestionSet, QuestionSetVersion,
+    MAX_BLANK_SLOTS, RAW_ANSWER_TYPE_MISSING,
 };
 
 use crate::chaoxing::dowork::{DoworkPage, SkippedQuestion};
@@ -100,8 +100,7 @@ fn convert_question(
     let raw = raw_code(&question.answer_type, &question.qid)?;
     let type_name = type_name_of(question);
     let options = convert_options(&question.options);
-    let blank_indices = blank_indices(raw, &question.response, &question.stem);
-    let response = normalize_response(raw, &type_name, &options, &blank_indices);
+    let response = contract_response(question, raw, &type_name, &options);
     let children = question
         .children
         .iter()
@@ -123,8 +122,7 @@ fn convert_child(question: &ProtoQuestion) -> Result<Question, KernelError> {
     let raw = raw_code(&question.answer_type, &question.qid)?;
     let type_name = type_name_of(question);
     let options = convert_options(&question.options);
-    let blank_indices = blank_indices(raw, &question.response, &question.stem);
-    let response = normalize_response(raw, &type_name, &options, &blank_indices);
+    let response = contract_response(question, raw, &type_name, &options);
     Ok(Question {
         qid: question.qid.clone(),
         number: question.number,
@@ -135,6 +133,28 @@ fn convert_child(question: &ProtoQuestion) -> Result<Question, KernelError> {
         assets: Vec::new(),
         children: Vec::new(),
     })
+}
+
+/// 解析器标出的结构畸形（响应为 `unsupported`）不能再被题型归一洗成可作答形态；
+/// 否则畸形多空/组合题会绕过 fail-closed。
+fn contract_response(
+    question: &ProtoQuestion,
+    raw: i64,
+    type_name: &str,
+    options: &[xxt_core::contract::v2::QuestionOption],
+) -> QuestionResponse {
+    let unsupported = || QuestionResponse::Unsupported {
+        raw_answer_type: raw,
+        type_name: type_name.to_owned(),
+        candidate: candidate_for_raw_answer_type(raw),
+    };
+    if matches!(question.response, ProtoResponse::Unsupported { .. }) {
+        return unsupported();
+    }
+    let Some(blank_indices) = blank_indices(raw, &question.response, &question.stem) else {
+        return unsupported();
+    };
+    normalize_response(raw, type_name, options, &blank_indices)
 }
 
 fn raw_code(raw: &str, qid: &str) -> Result<i64, KernelError> {
@@ -182,33 +202,22 @@ fn convert_options(options: &[OptionItem]) -> Vec<QuestionOption> {
         .collect()
 }
 
-fn blank_indices(raw: i64, response: &ProtoResponse, stem: &str) -> Vec<u32> {
-    if raw != 2 {
-        return Vec::new();
+fn blank_indices(raw: i64, response: &ProtoResponse, stem: &str) -> Option<Vec<u32>> {
+    if !matches!(raw, 2 | 9 | 10) {
+        return Some(Vec::new());
     }
     let declared = match response {
         ProtoResponse::FillBlank { blanks } => *blanks,
-        _ => None,
+        _ => return None,
     };
-    let count = declared.unwrap_or_else(|| max_blank_marker(stem));
-    (1..=count).collect()
-}
-
-/// 页面的空位占位是 `【n】`；没有显式计数时从题面可见占位取最大编号。
-fn max_blank_marker(stem: &str) -> u32 {
-    let mut max = 0u32;
-    let mut rest = stem;
-    while let Some(start) = rest.find('【') {
-        rest = &rest[start + '【'.len_utf8()..];
-        let Some(end) = rest.find('】') else {
-            break;
-        };
-        if let Ok(index) = rest[..end].trim().parse::<u32>() {
-            max = max.max(index);
-        }
-        rest = &rest[end + '】'.len_utf8()..];
+    let count = match declared {
+        Some(count) => count,
+        None => max_blank_marker(stem)?,
+    };
+    if count == 0 || count > MAX_BLANK_SLOTS {
+        return None;
     }
-    max
+    Some((1..=count).collect())
 }
 
 fn assets_for(assets: &[ProtoAsset], qid: &str) -> Vec<QuestionAsset> {

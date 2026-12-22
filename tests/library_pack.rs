@@ -3,11 +3,14 @@
 //! 全部使用离线 fixture 与 `ReplayTransport`，不访问真实网络，也不写 profile 临时目录之外的位置。
 
 use std::collections::BTreeMap;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process;
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -15,7 +18,7 @@ use xxt::chaoxing::{encode_cookies, AuthorizedTransport, Platform, ReplayReply, 
 use xxt::kernel::cas::Cas;
 use xxt::kernel::challenge::{Challenges, NewChallenge};
 use xxt::kernel::command::BoxFuture;
-use xxt::kernel::config::Config;
+use xxt::kernel::config::{CommandSolverConfig, Config, HttpSolverConfig, SolverConfig};
 use xxt::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
 use xxt::kernel::error::{ErrorCode, KernelError};
 use xxt::kernel::gate::{AuthorizedRequest, Budget, Gate};
@@ -105,25 +108,96 @@ impl Drop for TestDir {
     }
 }
 
+/// 读路径 9010 退避在 `start_paused` 测试里靠自动推进时间压缩；真实 Solver（HTTP/命令）
+/// 需要真实时钟，因此在拉取验证码图片时恢复时间流动，或在指定调用前重新暂停。
+#[derive(Clone, Copy, Default)]
+struct TimeControl {
+    resume_on_binary: bool,
+    pause_on_send: Option<usize>,
+}
+
+struct TimeControlTransport {
+    inner: Arc<ReplayTransport>,
+    control: TimeControl,
+    resumed: Arc<AtomicBool>,
+}
+
+impl AuthorizedTransport for TimeControlTransport {
+    fn send<'a>(
+        &'a self,
+        request: AuthorizedRequest<ProtoRequest>,
+    ) -> BoxFuture<'a, Result<Response, ProtoError>> {
+        Box::pin(async move {
+            if self.control.pause_on_send == Some(self.inner.call_count() + 1) {
+                tokio::time::pause();
+            }
+            self.inner.send(request).await
+        })
+    }
+
+    fn fetch_binary<'a>(
+        &'a self,
+        request: AuthorizedRequest<BinaryRequest>,
+    ) -> BoxFuture<'a, Result<BinaryResponse, ProtoError>> {
+        Box::pin(async move {
+            if self.control.resume_on_binary && !self.resumed.swap(true, Ordering::SeqCst) {
+                tokio::time::resume();
+            }
+            self.inner.fetch_binary(request).await
+        })
+    }
+}
+
 struct Env {
     _dir: TestDir,
     db_path: PathBuf,
     secrets: Arc<Secrets>,
     replay: Arc<ReplayTransport>,
     services: Arc<RuntimeServices>,
+    config: Config,
     clean_profiles: Mutex<Vec<i64>>,
 }
 
 impl Env {
     fn new(tag: &str) -> Self {
+        Self::with_config(tag, Config::default())
+    }
+
+    fn with_config(tag: &str, config: Config) -> Self {
+        let auto_solver = config
+            .solver
+            .chain
+            .first()
+            .is_some_and(|name| name != "agent");
+        Self::with_config_and_control(
+            tag,
+            config,
+            TimeControl {
+                resume_on_binary: auto_solver,
+                pause_on_send: None,
+            },
+        )
+    }
+
+    fn with_config_and_control(tag: &str, config: Config, control: TimeControl) -> Self {
         let dir = TestDir::new(tag);
         let db_path = dir.dir.join("xxt.db");
         let _ = Store::open(&db_path).unwrap();
         let gate = Arc::new(Gate::new(Store::open(&db_path).unwrap()).with_budgets(zero_budgets()));
         let secrets = Arc::new(Secrets::load_or_create(dir.dir.join("master.key")).unwrap());
         let replay = Arc::new(ReplayTransport::new(Vec::new()));
-        let solvers = Arc::new(SolverChain::from_global_config(&Config::default()).unwrap());
-        let platform = Arc::new(Platform::new(gate.clone(), secrets.clone(), replay.clone()));
+        let solvers = Arc::new(SolverChain::from_global_config(&config).unwrap());
+        let transport: Arc<dyn AuthorizedTransport> =
+            if control.resume_on_binary || control.pause_on_send.is_some() {
+                Arc::new(TimeControlTransport {
+                    inner: replay.clone(),
+                    control,
+                    resumed: Arc::new(AtomicBool::new(false)),
+                })
+            } else {
+                replay.clone()
+            };
+        let platform = Arc::new(Platform::new(gate.clone(), secrets.clone(), transport));
         let services = Arc::new(RuntimeServices::new(
             gate.clone(),
             secrets.clone(),
@@ -136,6 +210,7 @@ impl Env {
             secrets,
             replay,
             services,
+            config,
             clean_profiles: Mutex::new(Vec::new()),
         }
     }
@@ -149,7 +224,7 @@ impl Env {
             self.open_store(),
             TempRoot::new(),
             Arc::new(FixedClock::new(now)),
-            Config::default(),
+            self.config.clone(),
         )
         .with_services(self.services.clone())
     }
@@ -351,10 +426,184 @@ fn seed_read_challenge(
         .id
 }
 
+fn read_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let read = match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        data.extend_from_slice(&buffer[..read]);
+        if let Some(pos) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+            let header_end = pos + 4;
+            let headers = String::from_utf8_lossy(&data[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while data.len() < header_end + content_length {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => data.extend_from_slice(&buffer[..read]),
+                }
+            }
+            break;
+        }
+    }
+    data
+}
+
+struct SolverMock {
+    url: String,
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+impl SolverMock {
+    fn spawn(status: u16, answer: Option<&'static str>, delay: Duration) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let raw = read_http_request(&mut stream);
+                let body_start = raw
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .map_or(raw.len(), |pos| pos + 4);
+                let parsed: Value =
+                    serde_json::from_slice(&raw[body_start..]).unwrap_or(Value::Null);
+                captured.lock().unwrap().push(parsed.clone());
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                }
+                let response_body = match answer {
+                    Some(answer) => json!({
+                        "schema_version": "xxt.solver-answer/v1",
+                        "challenge_id": parsed["challenge_id"],
+                        "answer": answer,
+                    })
+                    .to_string(),
+                    None => "{\"error\":\"solver failed\"}".to_string(),
+                };
+                let reason = match status {
+                    200 => "OK",
+                    500 => "Internal Server Error",
+                    _ => "Error",
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                    response_body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        Self {
+            url: format!("http://{addr}/solve"),
+            requests,
+        }
+    }
+
+    fn request_count(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+}
+
+fn http_solver_chain(name: &str, url: String, timeout_ms: u64) -> SolverConfig {
+    SolverConfig {
+        chain: vec![format!("http:{name}"), "agent".to_string()],
+        http: BTreeMap::from([(
+            name.to_string(),
+            HttpSolverConfig {
+                url,
+                timeout_ms,
+                secret_file: None,
+                secret_env: None,
+            },
+        )]),
+        command: BTreeMap::new(),
+    }
+}
+
+fn command_solver_chain(name: &str, argv: Vec<String>, timeout_ms: u64) -> SolverConfig {
+    SolverConfig {
+        chain: vec![format!("command:{name}"), "agent".to_string()],
+        http: BTreeMap::new(),
+        command: BTreeMap::from([(
+            name.to_string(),
+            CommandSolverConfig {
+                argv,
+                timeout_ms,
+                max_output_bytes: 64 * 1024,
+            },
+        )]),
+    }
+}
+
+fn command_solver_success_argv(dir: &std::path::Path, answer: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let path = dir.join("read-solver.ps1");
+        let body = format!(
+            "$req = [Console]::In.ReadToEnd() | ConvertFrom-Json; @{{ schema_version = 'xxt.solver-answer/v1'; challenge_id = $req.challenge_id; answer = '{answer}' }} | ConvertTo-Json -Compress"
+        );
+        std::fs::write(&path, body).unwrap();
+        vec![
+            "powershell".to_string(),
+            "-NoProfile".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
+            "-File".to_string(),
+            path.display().to_string(),
+        ]
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("read-solver.sh");
+        let body = format!(
+            "id=$(sed -n 's/.*\"challenge_id\":\"\\([^\"]*\\)\".*/\\1/p' | head -n 1)\nprintf '{{\"schema_version\":\"xxt.solver-answer/v1\",\"challenge_id\":\"%s\",\"answer\":\"{answer}\"}}\\n' \"$id\""
+        );
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        vec![path.display().to_string()]
+    }
+}
+
+fn command_solver_failing_argv(dir: &std::path::Path) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let path = dir.join("read-solver-fail.cmd");
+        std::fs::write(&path, "@echo off\r\nexit /b 1\r\n").unwrap();
+        vec![
+            "cmd".to_string(),
+            "/C".to_string(),
+            path.display().to_string(),
+        ]
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("read-solver-fail.sh");
+        std::fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        vec![path.display().to_string()]
+    }
+}
+
 /// 在 `fetch_binary` 处等所有并发请求都完成预检查，再用真实 `ReplayTransport` 回放。
 struct BarrierTransport {
     inner: Arc<ReplayTransport>,
     barrier: Arc<tokio::sync::Barrier>,
+    resume_on_binary: bool,
+    resumed: Arc<AtomicBool>,
 }
 
 impl AuthorizedTransport for BarrierTransport {
@@ -370,6 +619,9 @@ impl AuthorizedTransport for BarrierTransport {
         request: AuthorizedRequest<BinaryRequest>,
     ) -> BoxFuture<'a, Result<BinaryResponse, ProtoError>> {
         Box::pin(async move {
+            if self.resume_on_binary && !self.resumed.swap(true, Ordering::SeqCst) {
+                tokio::time::resume();
+            }
             self.barrier.wait().await;
             self.inner.fetch_binary(request).await
         })
@@ -1083,6 +1335,10 @@ async fn homework_questions_normalizes_enabled_types_and_marks_other_codes_unsup
 <input type="hidden" id="answertype204" value="6" />
 <input type="hidden" id="answertype205" value="10" />
 <input type="hidden" id="answertype206" value="" />
+<input type="hidden" id="answertype207" value="11" />
+<input type="hidden" id="tiankongsize205" name="tiankongsize205" value="2" />
+<input type="text" name="answerEditor2051" />
+<input type="text" name="answerEditor2052" />
 <h2 class="mark_title">合成题型</h2>
 <div class="questionLi" id="question201" typeName="填空题">
 <h3 class="mark_name">甲<input type="text" name="answerEditor2011" />乙<input type="text" name="answerEditor2012" />丙</h3>
@@ -1105,6 +1361,9 @@ async fn homework_questions_normalizes_enabled_types_and_marks_other_codes_unsup
 <h3 class="mark_name"><p>隐藏题型码为空</p></h3>
 <div class="answerBg"><span data="B" class="num_option">A</span><div class="answer_p"><p>x</p></div></div>
 </div>
+<div class="questionLi" id="question207" typeName="其它题">
+<h3 class="mark_name"><p>未启用题型</p></h3>
+</div>
 </form></body></html>"#;
     env.push_ok(&one_course());
     env.push_ok(COURSE_PAGE);
@@ -1121,7 +1380,7 @@ async fn homework_questions_normalizes_enabled_types_and_marks_other_codes_unsup
     .await
     .unwrap();
     let set: QuestionSet = serde_json::from_value(value.clone()).unwrap();
-    assert_eq!(set.questions.len(), 6);
+    assert_eq!(set.questions.len(), 7);
     let by_qid = |qid: &str| {
         set.questions
             .iter()
@@ -1165,12 +1424,11 @@ async fn homework_questions_normalizes_enabled_types_and_marks_other_codes_unsup
 
     let multi_blank = by_qid("205");
     assert_eq!(multi_blank.raw_answer_type, 10);
+    assert!(!multi_blank.is_unsupported());
     assert!(matches!(
-        multi_blank.response,
-        QuestionResponse::Unsupported {
-            candidate: Some(xxt_core::contract::v2::UnsupportedCandidate::FillBlank),
-            ..
-        }
+        &multi_blank.response,
+        QuestionResponse::FillBlank { blanks }
+            if blanks.iter().map(|slot| slot.index).collect::<Vec<_>>() == vec![1, 2]
     ));
 
     let missing = by_qid("206");
@@ -1183,6 +1441,17 @@ async fn homework_questions_normalizes_enabled_types_and_marks_other_codes_unsup
         missing.response,
         QuestionResponse::Unsupported {
             candidate: None,
+            ..
+        }
+    ));
+
+    let unsupported = by_qid("207");
+    assert_eq!(unsupported.raw_answer_type, 11);
+    assert!(unsupported.is_unsupported());
+    assert!(matches!(
+        unsupported.response,
+        QuestionResponse::Unsupported {
+            candidate: Some(xxt_core::contract::v2::UnsupportedCandidate::NativeJson),
             ..
         }
     ));
@@ -2885,6 +3154,8 @@ async fn concurrent_read_requests_create_one_challenge_and_referenced_image() {
             let transport = Arc::new(BarrierTransport {
                 inner: replay.clone(),
                 barrier,
+                resume_on_binary: false,
+                resumed: Arc::new(AtomicBool::new(false)),
             });
             let gate =
                 Arc::new(Gate::new(Store::open(&db_path).unwrap()).with_budgets(zero_budgets()));
@@ -3078,4 +3349,529 @@ async fn homework_list_dedupes_deadline_fetch_for_repeated_pending_url() {
         4,
         "重复 pending URL 应复用同一次详情页请求"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn course_list_auto_http_solver_consumes_challenge_and_returns_data() {
+    let solver = SolverMock::spawn(200, Some("A7B2"), Duration::ZERO);
+    let config = Config {
+        solver: http_solver_chain("vision", solver.url.clone(), 2_000),
+        ..Config::default()
+    };
+    let env = Env::with_config("read-auto-http-ok", config);
+    let profile = env.create_profile("13800002001", true, 1_760_000_000);
+    env.push_ok(SCHEDULE);
+    push_antispider_9010(&env, 4);
+    env.push_binary(antispider_png(), None);
+    env.push_status(302, "");
+    env.push_ok(SCHEDULE);
+    env.push_ok(&one_course());
+
+    let value = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "course.list",
+        json!({}),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(value["schema_version"], "xxt.course-list/v1");
+    assert_eq!(value["items"][0]["name"], "数据结构");
+
+    let id = {
+        let requests = solver.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let id = requests[0]["challenge_id"].as_str().unwrap().to_string();
+        assert_eq!(requests[0]["scope"], "read.antispider:course.list");
+        id
+    };
+
+    let row = env.open_store().captcha(&id).unwrap().unwrap();
+    assert_eq!(row.state, CaptchaState::Consumed);
+    assert_eq!(row.solver, "read.auto");
+    assert!(row.context_enc.is_none());
+    assert_eq!(row.run_id, None);
+    assert!(!row.payload.contains("A7B2"));
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 1);
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM events WHERE payload LIKE '%A7B2%'"),
+        0
+    );
+    assert_eq!(env.replay.call_count(), 9);
+    assert_eq!(
+        env.replay.calls().iter().filter(|call| call.binary).count(),
+        1
+    );
+    assert_no_challenge_pending_event(&env, profile.id).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn course_list_auto_command_solver_consumes_challenge_and_returns_data() {
+    let script_dir = TestDir::new("read-auto-command-script");
+    let argv = command_solver_success_argv(&script_dir.dir, "B8C3");
+    let config = Config {
+        solver: command_solver_chain("local", argv, 10_000),
+        ..Config::default()
+    };
+    let env = Env::with_config("read-auto-command-ok", config);
+    let profile = env.create_profile("13800002003", true, 1_760_000_000);
+    env.push_ok(SCHEDULE);
+    push_antispider_9010(&env, 4);
+    env.push_binary(antispider_png(), None);
+    env.push_status(302, "");
+    env.push_ok(SCHEDULE);
+    env.push_ok(&one_course());
+
+    let value = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "course.list",
+        json!({}),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(value["schema_version"], "xxt.course-list/v1");
+    assert_eq!(value["items"][0]["name"], "数据结构");
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 1);
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM events WHERE payload LIKE '%B8C3%'"),
+        0
+    );
+    assert_eq!(env.replay.call_count(), 9);
+    let conn = rusqlite::Connection::open(&env.db_path).unwrap();
+    let id: String = conn
+        .query_row("SELECT id FROM captchas", [], |row| row.get(0))
+        .unwrap();
+    drop(conn);
+    let row = env.open_store().captcha(&id).unwrap().unwrap();
+    assert_eq!(row.state, CaptchaState::Consumed);
+    assert_eq!(row.solver, "read.auto");
+    assert!(row.context_enc.is_none());
+    assert!(!row.payload.contains("B8C3"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn course_list_auto_command_solver_failure_falls_back_to_challenge_without_replay() {
+    let script_dir = TestDir::new("read-auto-command-fail-script");
+    let argv = command_solver_failing_argv(&script_dir.dir);
+    let config = Config {
+        solver: command_solver_chain("local", argv, 5_000),
+        ..Config::default()
+    };
+    let env = Env::with_config("read-auto-command-fail", config);
+    let profile = env.create_profile("13800002011", true, 1_760_000_000);
+    push_course_list_captcha(&env, &antispider_png());
+
+    let value = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "course.list",
+        json!({}),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(value["schema_version"], "xxt.challenge/v1");
+    let id = value["id"].as_str().unwrap();
+    let row = env.open_store().captcha(id).unwrap().unwrap();
+    assert_eq!(row.state, CaptchaState::Pending);
+    assert_eq!(row.attempts, 0);
+    assert_eq!(row.solver, "");
+    assert!(row.lease_until.is_none());
+    assert_eq!(env.replay.call_count(), 6);
+    assert_eq!(
+        env.replay.calls().iter().filter(|call| call.binary).count(),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn course_list_auto_solver_failure_falls_back_to_challenge_without_replay() {
+    let solver = SolverMock::spawn(500, None, Duration::ZERO);
+    let config = Config {
+        solver: http_solver_chain("broken", solver.url.clone(), 2_000),
+        ..Config::default()
+    };
+    let env = Env::with_config("read-auto-http-fail", config);
+    let profile = env.create_profile("13800002004", true, 1_760_000_000);
+    push_course_list_captcha(&env, &antispider_png());
+
+    let value = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "course.list",
+        json!({}),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(value["schema_version"], "xxt.challenge/v1");
+    let id = value["id"].as_str().unwrap();
+    let row = env.open_store().captcha(id).unwrap().unwrap();
+    assert_eq!(row.state, CaptchaState::Pending);
+    assert_eq!(row.attempts, 0);
+    assert_eq!(row.solver, "");
+    assert!(row.lease_until.is_none());
+    assert!(row.context_enc.is_some());
+    assert_eq!(solver.request_count(), 1);
+    assert_eq!(env.replay.call_count(), 6);
+    assert_eq!(
+        env.replay.calls().iter().filter(|call| call.binary).count(),
+        1
+    );
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 1);
+    assert_no_challenge_pending_event(&env, profile.id).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn course_list_auto_solver_timeout_falls_back_to_challenge_without_replay() {
+    let solver = SolverMock::spawn(200, Some("C9D4"), Duration::from_millis(300));
+    let config = Config {
+        solver: http_solver_chain("slow", solver.url.clone(), 50),
+        ..Config::default()
+    };
+    let env = Env::with_config("read-auto-http-timeout", config);
+    let profile = env.create_profile("13800002005", true, 1_760_000_000);
+    push_course_list_captcha(&env, &antispider_png());
+
+    let value = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "course.list",
+        json!({}),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(value["schema_version"], "xxt.challenge/v1");
+    let id = value["id"].as_str().unwrap();
+    let row = env.open_store().captcha(id).unwrap().unwrap();
+    assert_eq!(row.state, CaptchaState::Pending);
+    assert_eq!(row.attempts, 0);
+    assert_eq!(row.solver, "");
+    assert_eq!(solver.request_count(), 1);
+    assert_eq!(env.replay.call_count(), 6);
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM events WHERE payload LIKE '%C9D4%'"),
+        0
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn course_list_auto_solver_rejected_answer_falls_back_and_counts_attempt() {
+    let solver = SolverMock::spawn(200, Some("D1E5"), Duration::ZERO);
+    let config = Config {
+        solver: http_solver_chain("vision", solver.url.clone(), 2_000),
+        ..Config::default()
+    };
+    let env = Env::with_config("read-auto-verify-reject", config);
+    let profile = env.create_profile("13800002006", true, 1_760_000_000);
+    env.push_ok(SCHEDULE);
+    push_antispider_9010(&env, 4);
+    env.push_binary(antispider_png(), None);
+    env.push_status(202, "");
+
+    let value = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "course.list",
+        json!({}),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(value["schema_version"], "xxt.challenge/v1");
+    let id = value["id"].as_str().unwrap();
+    let row = env.open_store().captcha(id).unwrap().unwrap();
+    assert_eq!(row.state, CaptchaState::Pending);
+    assert_eq!(row.attempts, 1);
+    assert_eq!(row.solver, "");
+    assert_eq!(solver.request_count(), 1);
+    assert_eq!(env.replay.call_count(), 7);
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM events WHERE payload LIKE '%D1E5%'"),
+        0
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn course_list_auto_solver_replay_captcha_returns_new_challenge_without_loop() {
+    let solver = SolverMock::spawn(200, Some("E2F6"), Duration::ZERO);
+    let config = Config {
+        solver: http_solver_chain("vision", solver.url.clone(), 2_000),
+        ..Config::default()
+    };
+    let env = Env::with_config_and_control(
+        "read-auto-replay-captcha",
+        config,
+        TimeControl {
+            resume_on_binary: true,
+            pause_on_send: Some(8),
+        },
+    );
+    let profile = env.create_profile("13800002007", true, 1_760_000_000);
+    env.push_ok(SCHEDULE);
+    push_antispider_9010(&env, 4);
+    env.push_binary(antispider_png(), None);
+    env.push_status(302, "");
+    env.push_ok(SCHEDULE);
+    push_antispider_9010(&env, 4);
+    env.push_binary(antispider_png(), None);
+
+    let value = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "course.list",
+        json!({}),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(value["schema_version"], "xxt.challenge/v1");
+    let second_id = value["id"].as_str().unwrap().to_string();
+    let requests = solver.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let first_id = requests[0]["challenge_id"].as_str().unwrap().to_string();
+    assert_ne!(first_id, second_id);
+    drop(requests);
+
+    let first = env.open_store().captcha(&first_id).unwrap().unwrap();
+    let second = env.open_store().captcha(&second_id).unwrap().unwrap();
+    assert_eq!(first.state, CaptchaState::Consumed);
+    assert_eq!(second.state, CaptchaState::Pending);
+    assert_eq!(second.attempts, 0);
+    assert_eq!(second.solver, "");
+    assert_eq!(second.scope, "read.antispider:course.list");
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 2);
+    assert_eq!(env.replay.call_count(), 13);
+    assert_eq!(
+        env.replay.calls().iter().filter(|call| call.binary).count(),
+        2
+    );
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM events WHERE payload LIKE '%E2F6%'"),
+        0
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn course_list_agent_first_chain_does_not_auto_solve() {
+    let solver = SolverMock::spawn(200, Some("F3A7"), Duration::ZERO);
+    let config = Config {
+        solver: SolverConfig {
+            chain: vec!["agent".to_string(), "http:vision".to_string()],
+            http: BTreeMap::from([(
+                "vision".to_string(),
+                HttpSolverConfig {
+                    url: solver.url.clone(),
+                    timeout_ms: 2_000,
+                    secret_file: None,
+                    secret_env: None,
+                },
+            )]),
+            command: BTreeMap::new(),
+        },
+        ..Config::default()
+    };
+    let env = Env::with_config("read-auto-agent-first", config);
+    let profile = env.create_profile("13800002008", true, 1_760_000_000);
+    push_course_list_captcha(&env, &antispider_png());
+
+    let value = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "course.list",
+        json!({}),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(value["schema_version"], "xxt.challenge/v1");
+    let id = value["id"].as_str().unwrap();
+    let row = env.open_store().captcha(id).unwrap().unwrap();
+    assert_eq!(row.state, CaptchaState::Pending);
+    assert_eq!(row.attempts, 0);
+    assert_eq!(solver.request_count(), 0);
+    assert_eq!(env.replay.call_count(), 6);
+    assert_eq!(
+        env.replay.calls().iter().filter(|call| call.binary).count(),
+        1
+    );
+    assert_no_challenge_pending_event(&env, profile.id).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_course_list_auto_solver_runs_once_and_retries_once() {
+    let solver = SolverMock::spawn(200, Some("A4B8"), Duration::from_millis(200));
+    let config = Arc::new(Config {
+        solver: http_solver_chain("vision", solver.url.clone(), 5_000),
+        ..Config::default()
+    });
+    let env = Env::new("read-auto-concurrent");
+    let profile = env.create_profile("13800002009", true, 1_760_000_000);
+    let png = antispider_png();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let resumed = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let db_path = env.db_path.clone();
+        let secrets = env.secrets.clone();
+        let barrier = Arc::clone(&barrier);
+        let resumed = Arc::clone(&resumed);
+        let png = png.clone();
+        let config = Arc::clone(&config);
+        handles.push(tokio::spawn(async move {
+            let replay = Arc::new(ReplayTransport::new(vec![
+                ok(SCHEDULE),
+                ok(ANTISPIDER_9010),
+                ok(ANTISPIDER_9010),
+                ok(ANTISPIDER_9010),
+                ok(ANTISPIDER_9010),
+                ReplayReply::BinaryBody {
+                    response: BinaryResponse {
+                        status: 200,
+                        location: None,
+                        content_disposition: None,
+                        bytes: 0,
+                    },
+                    body: png,
+                },
+                ReplayReply::Response(Response {
+                    status: 302,
+                    location: None,
+                    body: String::new(),
+                    set_cookies: Vec::new(),
+                }),
+                ok(SCHEDULE),
+                ok(&one_course()),
+            ]));
+            let transport = Arc::new(BarrierTransport {
+                inner: replay.clone(),
+                barrier,
+                resume_on_binary: true,
+                resumed,
+            });
+            let gate =
+                Arc::new(Gate::new(Store::open(&db_path).unwrap()).with_budgets(zero_budgets()));
+            let solvers = Arc::new(SolverChain::from_global_config(&config).unwrap());
+            let platform = Arc::new(Platform::new(gate.clone(), secrets.clone(), transport));
+            let services = Arc::new(RuntimeServices::new(
+                gate,
+                secrets.clone(),
+                solvers,
+                platform,
+            ));
+            let mut ctx = Context::new(
+                Store::open(&db_path).unwrap(),
+                TempRoot::new(),
+                Arc::new(FixedClock::new(1_760_000_000)),
+                config.as_ref().clone(),
+            )
+            .with_services(services);
+            let request = CommandRequest::new("course.list", json!({}), InvocationSource::Agent)
+                .with_profile(profile.id);
+            let dispatcher = Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap());
+            let result = dispatcher.invoke(&mut ctx, request).await;
+            (result, replay)
+        }));
+    }
+    let mut data = 0;
+    let mut challenges = 0;
+    let mut challenge_id = None;
+    let mut calls = Vec::new();
+    for handle in handles {
+        let (result, replay) = handle.await.unwrap();
+        let value = result.unwrap();
+        if value["schema_version"] == "xxt.course-list/v1" {
+            data += 1;
+            assert_eq!(value["items"].as_array().unwrap().len(), 1);
+        } else {
+            assert_eq!(value["schema_version"], "xxt.challenge/v1");
+            challenges += 1;
+            challenge_id = Some(value["id"].as_str().unwrap().to_string());
+        }
+        calls.push(replay.call_count());
+    }
+    assert_eq!(data, 1);
+    assert_eq!(challenges, 1);
+    calls.sort_unstable();
+    assert_eq!(calls, vec![6, 9]);
+    assert_eq!(solver.request_count(), 1);
+    let id = {
+        let requests = solver.requests.lock().unwrap();
+        let id = requests[0]["challenge_id"].as_str().unwrap().to_string();
+        assert_eq!(challenge_id.as_deref(), Some(id.as_str()));
+        id
+    };
+    let row = env.open_store().captcha(&id).unwrap().unwrap();
+    assert_eq!(row.state, CaptchaState::Consumed);
+    assert_eq!(row.solver, "read.auto");
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 1);
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM events WHERE payload LIKE '%A4B8%'"),
+        0
+    );
+    assert_no_challenge_pending_event(&env, profile.id).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn course_list_auto_solver_leaves_other_command_scope_untouched() {
+    let solver = SolverMock::spawn(200, Some("F3A7"), Duration::ZERO);
+    let config = Config {
+        solver: http_solver_chain("vision", solver.url.clone(), 2_000),
+        ..Config::default()
+    };
+    let env = Env::with_config("read-auto-scope", config);
+    let profile = env.create_profile("13800002010", true, 1_760_000_000);
+    let other_id = seed_read_challenge(
+        &env,
+        profile.id,
+        "image",
+        "read.antispider:homework.result",
+        Some(ANTISPIDER_CONTEXT),
+        1_760_000_000,
+        1_760_000_300,
+    );
+    env.push_ok(SCHEDULE);
+    push_antispider_9010(&env, 4);
+    env.push_binary(antispider_png(), None);
+    env.push_status(302, "");
+    env.push_ok(SCHEDULE);
+    env.push_ok(&one_course());
+
+    let value = invoke(
+        &env,
+        Some(profile.id),
+        InvocationSource::Agent,
+        "course.list",
+        json!({}),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(value["schema_version"], "xxt.course-list/v1");
+    let requests = solver.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let solved_id = requests[0]["challenge_id"].as_str().unwrap().to_string();
+    assert_ne!(solved_id, other_id);
+    assert_eq!(requests[0]["scope"], "read.antispider:course.list");
+    drop(requests);
+
+    let other = env.open_store().captcha(&other_id).unwrap().unwrap();
+    assert_eq!(other.state, CaptchaState::Pending);
+    assert_eq!(other.scope, "read.antispider:homework.result");
+    let solved = env.open_store().captcha(&solved_id).unwrap().unwrap();
+    assert_eq!(solved.state, CaptchaState::Consumed);
+    assert_eq!(solved.scope, "read.antispider:course.list");
+    assert_eq!(env.count("SELECT COUNT(*) FROM captchas"), 2);
 }
