@@ -4,7 +4,7 @@
 
 2026-12-28 修复：`temp.clean` 保护集匹配改为哈希路径祖先查找，消除 profile 级清理在大量 scope 目录下的平方耗时（`serve` / MCP 的 `temp.clean` 曾因此超时）；`homework.submit` 新增 `--clazzid`，预览 next 与重跑命令保留班号，只读回查按目标课程 / 班号定位，重复 `courseid` 下不再返回 `AmbiguousTarget`。
 
-2026-12-28 结构优化：`control` 从 `packs` 移到顶层 `src/control/`，`RuntimeServices` 移到 `src/services.rs`，能力包共享代码集中在 `src/packs/shared/`；新增 `tests/architecture_boundaries.rs` 固定 kernel 与 packs 的依赖边界；用参数对象与句柄收掉全部 `#[allow(clippy::too_many_arguments)]`（25 → 0）。
+2026-12-28 结构优化：`control` 从 `packs` 移到顶层 `src/control/`，`RuntimeServices` 移到 `src/services.rs`，能力包共享代码集中在 `src/packs/shared/`；新增 `tests/architecture_boundaries.rs` 固定 kernel 与 packs 的依赖边界；用参数对象与句柄收掉全部 `#[allow(clippy::too_many_arguments)]`（25 → 0）。大模块按职责拆到同名子目录（`packs/answer/submit`、`packs/study/worker`、`packs/study/quiz`、`kernel/config`、`kernel/runs`、`serve/http`、`chaoxing/platform`、`contract/v2/answer_set`）；运行时依赖对齐 RustCrypto 0.10、固定 `hyper-util 0.1.20` 去掉重复 `base64`、移除 `anyhow`。
 
 ## 总状态
 
@@ -66,7 +66,7 @@
 - 通用 antispider / 9010 图形挑战的 302 通过、202 错答与 302 跳登录归 `Auth` 的现网交互未实测（仅离线 mock）；8 条纯读命令的读 challenge 取图 / 交码 / 重跑与首个策略为 `http` / `command` 时的自动求解仅离线覆盖，默认 `["agent"]` 仍人工交码，真实读 solver 未实测；登录二次校验协议未取证：`purpose=login` 的 challenge 校验返回 `Unsupported`，不能自动续跑登录。materialize 遇 antispider 绑定 run challenge（取图失败分类、复用与并发单条）、supervisor 跳过开放 challenge、`run resume` 开放 challenge 409 与 `homework.list` 新排序 / 当前页 deadline 均只有离线测试，未在真实平台验证。
 - 题型启用 raw `0..=10`、`14`、`15`、`16`、`18`、`19`，空位上限 `128`，组合题 children `0..=4`；raw `22` 附件题没有答案字段证据，保持 `unsupported`。`5/7/8/10/14/15/16/18` 与组合题 children `2/4` 仅有合成 fixture，真实页 fixture 未验证；D60 附件上传与嵌入只有 fake / replay transport 与脚本化 HTTP mock 覆盖，真实上传、`Accepted` 后回读与嵌入 HTML 接受未验证；远程附件 blob 契约（`blob:<sha>`、remote CLI PUT 改写、Agent `put_blob`、当前 profile CAS）只有单测与脚本化 HTTP mock，真实 serve + 远程 CLI / Agent 往返未端到端验证；资产下载 429 / 5xx 重试耗尽、418 / antispider 分级与上游 `Retry-After` 头解析未在真实 CDN 验证（429 当前固定 60 s 兜底）。
 - 本地登录 cookie 导入（`login --cookie-file`）仅有离线测试覆盖：只接受 Netscape `cookies.txt`（1 MiB / 4096 数据行上限，拒绝目录与符号链接），探测 `i.chaoxing.com/base` 核对 uid 后复用加密存储，已有会话需 `--replace`，cookie 轮换写回 CAS；真实浏览器导出格式、真实账号导入与并发轮换未实测，`--server` 被拒绝且不新增 Agent 命令。
-- `document` / `reading` 完成上报已实现；Reading 只有离线 fixture，未在真实页验证；未知类型 fail closed（`src/packs/study/worker.rs:299`），完成响应无正向标志按 `ParseDrift`。
+- `document` / `reading` 完成上报已实现；Reading 只有离线 fixture，未在真实页验证；未知类型 fail closed（`src/packs/study/worker.rs:515`），完成响应无正向标志按 `ParseDrift`。
 - `xxt mcp` 仅由本机与脚本化 HTTP mock 测试覆盖；真实 MCP 客户端、真实账号与外网远程未验证。
 - 旧 quiz checkpoint 题干迁移 CAS 与明文清理有回归测试；未在真实旧库上执行迁移。
 - 历史 work/view 结果页题目未解析；考试、AI 实践等核心外项保持原状。

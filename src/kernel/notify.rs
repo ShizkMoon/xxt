@@ -68,7 +68,7 @@ pub fn sign_webhook(
     delivery_id: &str,
     raw_body: &[u8],
 ) -> Result<String, KernelError> {
-    let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(secret)
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret)
         .map_err(|_| KernelError::internal("webhook HMAC 初始化失败"))?;
     mac.update(timestamp.to_string().as_bytes());
     mac.update(b".");

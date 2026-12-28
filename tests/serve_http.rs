@@ -433,7 +433,7 @@ impl Drop for WebhookReceiver {
     }
 }
 fn hmac_signature(secret: &[u8], timestamp: i64, delivery_id: &str, raw_body: &[u8]) -> String {
-    let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(secret).unwrap();
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
     mac.update(format!("{timestamp}.{delivery_id}.").as_bytes());
     mac.update(raw_body);
     format!("v1={}", hex(mac.finalize().into_bytes().as_slice()))

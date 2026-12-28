@@ -24,7 +24,7 @@
 请求路径只有一条：
 
 - **本机 CLI**：`Cli` 解析（`src/cli/mod.rs:39`）→ `execute::run` 映射为命令 id + JSON args（`src/cli/execute.rs:9`）→ `local::invoke` 打开 `Locations`、Store、解析 profile、构造 `Registry::builtin_with(crate::commands())` 与 `Dispatcher`（`src/cli/local.rs:26`、`src/cli/local.rs:56`）→ `Dispatcher::invoke`。
-- **HTTP**：`serve/http.rs` 校验 Bearer key、限流、profile 与 scope（`src/serve/http.rs:387`、`src/serve/http.rs:648`）→ 同一 `Dispatcher::invoke`，参数先按派生 JSON Schema 校验（`src/kernel/dispatcher.rs:141`）。
+- **HTTP**：`serve/http.rs` 校验 Bearer key、限流、profile 与 scope（`src/serve/http.rs:512`、`src/serve/http.rs:200`、`src/serve/http.rs:582`、`src/serve/http/commands.rs:38`）→ 同一 `Dispatcher::invoke`，参数先按派生 JSON Schema 校验（`src/kernel/dispatcher.rs:141`）。
 - **远程 CLI**：`--server` 时先取 `/v1/manifest` 判断命令是否对当前 key 可见，再走专用 GET 或 `POST /v1/commands/{id}`（`src/cli/remote.rs:18`、`src/cli/remote.rs:121`）；`xxt.asset-manifest/v1` 的 blob 下载到调用端 TempRoot 并本地化 `path`。
 - **MCP stdio**：`xxt mcp`（可选 `--server` 远程）从 stdin 每行读一条 JSON-RPC 2.0 请求，`tools/list` 来自本机 registry 或远程 `/v1/manifest`，`tools/call` 映射到同一 dispatcher / `RemoteClient`；stdout 只写协议响应，诊断走 stderr。
 - **`--detach` 后台推进**：本机 CLI 与本地 MCP 共用 `local::invoke_with_services`（`src/cli/local.rs:80`）。`study.start` / `course.download` / `homework.files` 且 `detach=true` 成功返回非终态 `xxt.job-status/v1` 时，`detached_worker_target`（`src/control/worker.rs:301`）仅对 `running` 或 `waiting(captcha|rate|window)` 返回 run id，再由 `spawn_detached_worker` 以同 bin 拉起 `__worker <run-id>`（`src/control/worker.rs:271`）；`waiting(answer|manual|auth)` 与终态不拉起。显式 `--data-dir` / `--config` 作为全局参数放在 `__worker` 前；子进程 stdin / stdout / stderr 为 null，后台线程回收；spawn 失败返回 `Internal`，非法 run id 拒绝。
@@ -76,10 +76,10 @@ SQLite 单文件 `xxt.db`，WAL；连接级 PRAGMA：`journal_mode=WAL`、`synch
 
 ### 3.2 runs、租约、写幂等与恢复
 
-- worker 租约 15 秒，心跳每 5 秒（`src/kernel/runs.rs:34`、`src/kernel/runs.rs:36`）；`runs_active` 保证同一 `(profile, kind, input_digest)` 只有一个活跃 run，重复启动返回已有 run（`src/kernel/runs.rs:564`）。
+- worker 租约 15 秒，心跳每 5 秒（`src/kernel/runs.rs:34`、`src/kernel/runs.rs:36`）；`runs_active` 保证同一 `(profile, kind, input_digest)` 只有一个活跃 run，重复启动返回已有 run（`src/kernel/runs/ops.rs:13`）。
 - `waiting(answer)` 的自动认领租约复用 `runs.lease_owner`（前缀 `claim:`）与 `lease_until`，不新增表或列；`--lease` 60–3600 秒，默认 600（`src/packs/study/commands.rs:333`）。有效 claim 必须匹配 token，否则 `ClaimExpired` / `ClaimHeld` / `RunBusy`（409）。
 - `failed` 唯一可 `run resume` 的情形是 `failed(WriteUnknown)`：只读回查平台，不重发旧写；`waiting(window/rate/manual/auth)`、到点的 `waiting(captcha)` 与过期租约的 `running` 可续跑。`waiting(captcha)` 仍存在开放 challenge（`open_challenge_for_run`：`pending` / `solving` 且未过期）时 `run resume` 返回 409 `Conflict`（`next` 指向 `captcha pending --run <id>`），仅消费、失败或过期后可续跑。
-- worker 推进 `running` run 前先 `acquire_worker_lease`；同一 owner 的有效租约沿用，若认领窗口内 run 已被其他 worker 置为 `waiting` 并清租约，则归还本次租约并重新观察，绝不把 `waiting` 的旧 checkpoint 当 `running` 推进（`src/packs/study/worker.rs:219`）。discovery 翻页、media 状态与上报、quiz 读页 / 提交 / 回查均通过 `LeaseHeartbeat`（独立 Store 连接，按 worker 租约间隔续租）在等待期间续租，心跳失败即取消等待并返回错误。
+- worker 推进 `running` run 前先 `acquire_worker_lease`；同一 owner 的有效租约沿用，若认领窗口内 run 已被其他 worker 置为 `waiting` 并清租约，则归还本次租约并重新观察，绝不把 `waiting` 的旧 checkpoint 当 `running` 推进（`src/packs/study/worker.rs:382`）。discovery 翻页、media 状态与上报、quiz 读页 / 提交 / 回查均通过 `LeaseHeartbeat`（独立 Store 连接，按 worker 租约间隔续租）在等待期间续租，心跳失败即取消等待并返回错误。
 - 写幂等：`write_intents` 状态 `intent → confirmed / unknown / failed`；写请求单发，超时或 5xx 为 `WriteUnknown`，不自动重放；quiz 确认失败转只读对账恢复，无第二次 POST。study 确认通过时 `commit_pass` 在同一 `BEGIN IMMEDIATE` 事务完成 intent `Confirmed` + checkpoint 推进 + 清 waiting/not_before/lease + run `Running` 或 `Done` + `RunDone` 事件；事务失败后 `recover_commit_pass_unknown` 将 intent 置 `Unknown`（`response_ref=commit:unknown`）、保留当前 quiz、phase 置 `QuizCaptcha`、run 保持 `Running` 且清租约，不置 `failed`；恢复写失败则保持 `Intent` + `QuizSubmit` 并返回原错误。只读对账接受 `QuizSubmit` 与 `QuizCaptcha`，租约过期后 `run resume` / `__worker` 回查任务卡：确认通过则 `Confirmed` 并推进 checkpoint / `Running` 或 `Done`，明确未通过则 `Failed` + `waiting(answer, cause=reconciled)`，无法判读保持未知等待，全程无第二次平台 POST。
 - study quiz 策略（`src/packs/study/state.rs:395`）：题集含 `unsupported` 题型时 `blocked_reason=unsupported`；含音频且 `[study] listening_auto=false` 时 `listening_auto_disabled`；自动尝试达到上限（首次认领写死 `auto_attempts_limit`）时 `exhausted`。`study pending` 仍返回题目集与原因；`question.unsupported` / `study.claim_exhausted` 每任务点发一次。
 - discovery 任务卡固定全量扫描 `num = 0..=6` 共 7 页（`src/proto/endpoints.rs:281`、`src/chaoxing/study.rs:309`），按 `dedupe_key` 去重，翻页等待期间每 5 秒写租约心跳；达到 256 张后继续扫描剩余页检测新唯一卡，超过 `MAX_KNOWLEDGE_CARDS=256` 返回 `Conflict`（details 含 `knowledge_id` / `limit` / `page`），重复卡跳过，不提前结束翻页、不静默截断；响应「章节未开放」报 `ParseDrift`（`src/proto/parse/cards.rs:10`），协议错误 / 心跳失败 / 取消立即 fail-closed。
@@ -91,7 +91,7 @@ SQLite 单文件 `xxt.db`，WAL；连接级 PRAGMA：`journal_mode=WAL`、`synch
 
 - `Challenges`（`src/kernel/challenge.rs`）管理 `pending → solving → consumed`（失败 `failed`、到期 `expired`）；认领是条件 UPDATE，30 秒尝试租约，并发只有一个成功；默认错答上限 3。成功 / 失败 / 过期清空 `context_enc`。
 - 通用 antispider / 9010 图形挑战（协议来自公开参考实现，未在现网实测）：study 写路径遇 9010 / antispider 时规划绑定 run 的 platform challenge（scope `study.antispider:<run_id>:<task_point_key>`，TTL 300 秒，同一 run 至多一条开放 challenge 并复用已有）；取图 `GET <host>/processVerifyPng.ac?t=<epoch_ms>` 主 / 备 host 为 `https://mooc1.chaoxing.com` 与 `https://mooc1-api.chaoxing.com`，带固定 Referer，仅 HTTP 200、非空、≤2 MiB 且 PNG 签名匹配才入 CAS 以 `role=image` 返回；3xx 不跟随，401 归 `Auth`，5xx 或非 Auth / Risk 传输错误回退备用 host，其他状态直接失败。交码走 `/html/processVerify.ac` 主 POST / 备 GET 端点：302 仅在未指向登录页或风控页时记 `Accepted`（跳登录归 `Auth` 且不计 attempts，跳 antispider 归 `Captcha`）；202 记 `Rejected` 并 `attempts+1`（未达上限回 `pending`，达上限 `failed`）；404 / 405 / 5xx 才回退备用端点，传输错误 / `Auth` / `Risk` 直接返回，不重发同一 ucode；其他状态 fail-closed 为 `Captcha`。
-- 作业图形验证码 `work/verify/code` 沿用既有校验路径；登录二次校验（短信 / 图形续跑）明确返回 `Unsupported`（`src/chaoxing/platform.rs:134`），`purpose=login` challenge 不能自动续跑登录。
+- 作业图形验证码 `work/verify/code` 沿用既有校验路径；登录二次校验（短信 / 图形续跑）明确返回 `Unsupported`（`src/chaoxing/platform.rs:158`），`purpose=login` challenge 不能自动续跑登录。
 - materialize run（`--detach` 的 `course download` / `homework files`）遇 antispider / 418 时以同一模型绑定 `materialize.antispider:<run_id>` 的 image challenge（TTL 300 秒），同一事务写 `challenge.pending` 与 `waiting(captcha)`，`context_enc` 存 `{"verifier":"antispider"}`；同一 run 已有开放 challenge 时复用不再取图；同步物化遇 antispider 直接返回 `Captcha`，不建 run / challenge。取图失败按 401 / 登录页 → `Auth`、风控 / 限流 → `Rate` 转等待，其余 fail-closed 失败并清租约，不留空 challenge 或无 challenge 的 `waiting(captcha)`。
 - 8 条纯读命令（`course.list/show/materials`、`homework.list/show/questions/result`、`checkin.list`）遇读路径 antispider `Captcha` 时，由 `src/packs/shared/read_challenge.rs` 创建 profile 级无 run challenge（scope `read.antispider:<command_id>`，TTL 300 秒，`pending` 开放行按 profile+scope 去重，不含 URL query）；`solving` 行不直接返回，取图 / CAS / 建行失败回退原始 `Captcha` 错误。命令输出为 untagged `ReadOutput<T>`（`Data(T)` 或 `Challenge(ChallengeResponse)`），不写 `challenge.pending` 事件，`next` 指向 `captcha answer`，解后由调用方重跑原读命令。默认 Solver 链 `["agent"]` 仍人工交码；仅当首个策略不是 `agent`（即 `http` / `command`）时启用自动链路：claim→solve→verify→consume 成功后返回 `Retry`，调用方最多重放原读一次，失败回退 challenge。
 - supervisor 200 ms 轮询到期 waiting 与 stale-running run，并发 `limits.workers`（默认 4）；跳过仍有开放 challenge 的 run，challenge 消费、失败或过期后重新入候选；`waiting(captcha)` 的 409 不自唤醒，退回 200 ms 轮询；GC 每 3600 秒一次。
@@ -100,7 +100,7 @@ SQLite 单文件 `xxt.db`，WAL；连接级 PRAGMA：`journal_mode=WAL`、`synch
 
 - **TempRoot**：根固定 `std::env::temp_dir()/xxt`，不读应用级覆盖（`src/kernel/temp.rs:18`）；子目录 `assets/<scope>/`（`scope` 为 profile id 或首登 `_login`）、`staging/<profile>/`、`agent/<profile>/<run>/<attempt>/`；Agent 残留固定 24 小时 TTL（`src/kernel/temp.rs:24`）。Unix 目录 `0700`、文件 `0600`。
 - **CAS**（`src/kernel/cas.rs`）：`assets/<scope>/<sha256>.<ext>`；边读边算 sha256、嗅探前 512 字节 mime；先落 `staging` 再原子 rename；同内容复用；读前复算 sha256，损坏报 `BlobCorrupt`。单文件 200 MiB（`src/kernel/cas.rs:23`），每 scope 配额 2 GiB（`src/kernel/cas.rs:25`），写前检查配额。answer-set 的 `blob:<sha256>` 只按当前 profile 命名空间解析（§3.8）。
-- **主密钥**（`src/kernel/secrets.rs:23`）：`master.key` 32 字节，首次使用原子生成（临时文件 `0600` + hard link），权限过宽或长度不符显式报错；密文格式 `[version=1][nonce=12][ciphertext||tag]`，AES-256-GCM，每次随机 nonce，AAD 绑定行上下文。cookie 加密的 AAD 为 `xxt.profile.cookies/v1/<phone>`（`src/chaoxing/platform.rs:42`）。
+- **主密钥**（`src/kernel/secrets.rs:23`）：`master.key` 32 字节，首次使用原子生成（临时文件 `0600` + hard link），权限过宽或长度不符显式报错；密文格式 `[version=1][nonce=12][ciphertext||tag]`，AES-256-GCM，每次随机 nonce，AAD 绑定行上下文。cookie 加密的 AAD 为 `xxt.profile.cookies/v1/<phone>`（`src/chaoxing/platform.rs:77`）。
 - `temp clean` / GC 保护集：未消费未到期 challenge 引用的 blob、非终态 run checkpoint 引用的 blob、活跃 `write_intents` 引用的 blob、有效 `study claim` 引用的 blob 与工作区；`--older-than` 支持 `h` / `d` / `w`，默认 7 天（`src/control/temp_clean.rs:34`）。
 
 ### 3.5 events、outbox 与 Webhook
@@ -190,11 +190,11 @@ SQLite 单文件 `xxt.db`，WAL；连接级 PRAGMA：`journal_mode=WAL`、`synch
 | `schema` | `schema <id>` | read | read | 否 | |
 | `temp.clean` | `temp clean` | act | write | 否 | |
 
-`requires_profile=false` 的命令：`account.doctor`、`account.login`、`captcha.pending`、`captcha.answer`、`manifest`、`schema`、`temp.clean`；其余必须解析出 profile。管理命令 `serve`、`key create/list/revoke`、`notify test`、`agent run` 与 `mcp` 以及隐藏 `__worker` 不在 manifest，HTTP `/v1/commands/{id}` 不提供。本机 `--profile` 接受数字 id、名称或手机号（`src/cli/input.rs:149`）；HTTP `X-XXT-Profile` 只接受数字 id 或名称（`src/serve/http.rs:583`）。本机 `login` 可为新手机号建 profile；HTTP 的 `account.login` 必须已解析 profile，`act` key 不能新建或接管手机号（`src/packs/account.rs:131`）。`login --cookie-file <PATH>|-` 仅本机执行（`--server` 拒绝），不新增命令 id。
+`requires_profile=false` 的命令：`account.doctor`、`account.login`、`captcha.pending`、`captcha.answer`、`manifest`、`schema`、`temp.clean`；其余必须解析出 profile。管理命令 `serve`、`key create/list/revoke`、`notify test`、`agent run` 与 `mcp` 以及隐藏 `__worker` 不在 manifest，HTTP `/v1/commands/{id}` 不提供。本机 `--profile` 接受数字 id、名称或手机号（`src/cli/input.rs:149`）；HTTP `X-XXT-Profile` 只接受数字 id 或名称（`src/serve/http.rs:582`）。本机 `login` 可为新手机号建 profile；HTTP 的 `account.login` 必须已解析 profile，`act` key 不能新建或接管手机号（`src/packs/account.rs:131`）。`login --cookie-file <PATH>|-` 仅本机执行（`--server` 拒绝），不新增命令 id。
 
 ### 5.2 HTTP API
 
-默认监听 `127.0.0.1:7777`（`src/kernel/config.rs:37`）；非回环监听未显式 `--allow-insecure` 时启动失败；xxt 不内置 TLS，由本机反代终止。
+默认监听 `127.0.0.1:7777`（`src/kernel/config.rs:90`）；非回环监听未显式 `--allow-insecure` 时启动失败；xxt 不内置 TLS，由本机反代终止。
 
 | 方法与路径 | 鉴权 | 语义 |
 |---|---|---|
@@ -210,8 +210,8 @@ SQLite 单文件 `xxt.db`，WAL；连接级 PRAGMA：`journal_mode=WAL`、`synch
 
 - key 形如 `xxt_<prefix>_<secret>`，库中存 SHA-256 与前缀，常量时间比较；吊销立即失效；认证刷新 `last_used_at`（`src/serve/keys.rs`）。每 key 令牌桶默认 120 req/min，超限 429 + `Retry-After`。
 - 所有 `/v1` 响应带 `X-XXT-Request-Id`；请求 body 不写日志。
-- 连接与请求上限：命令 body 1 MiB、读取总超时 15 s（`src/serve/http.rs:45`）；blob 上传总超时 300 s；同时 64 个连接，超出 503 + `Retry-After`（`src/serve/http.rs:51`）；请求头读取 10 s；停机排空连接 2 s。
-- `POST /v1/commands/{id}` 在读请求 body 前用短生命周期只读连接完成 profile 解析与校验（`resolve_profile_readonly`，`src/serve/http.rs:686`）；profile 错误立即返回并在后台排空 body，读 body 后才打开可写连接。`/readyz` 由轻量只读连接执行 `SELECT 1` 并核对 `user_version`（`check_db_health_readonly`，`src/serve/http.rs:379`）。
+- 连接与请求上限：命令 body 1 MiB、读取总超时 15 s（`src/serve/http.rs:62`）；blob 上传总超时 300 s；同时 64 个连接，超出 503 + `Retry-After`（`src/serve/http.rs:58`）；请求头读取 10 s；停机排空连接 2 s。
+- `POST /v1/commands/{id}` 在读请求 body 前用短生命周期只读连接完成 profile 解析与校验（`resolve_profile`，`src/serve/http/commands.rs:48`）；profile 错误立即返回并在后台排空 body，读 body 后才打开可写连接。`/readyz` 由轻量只读连接执行 `SELECT 1` 并核对 `user_version`（`check_db_health_readonly`，`src/serve/http.rs:378`）。
 - 生命周期：启动自检（配置校验、`serve.lock` 单实例、数据目录、DB 可写探测、TempRoot 可写探测、主密钥加解密探测、可选内嵌 agent 预检）→ 拉起 HTTP / worker / outbox / GC / 可选 agent 角色；任一角色异常退出即置 `/readyz` 不可用并触发优雅停机；停机等待上限 8 秒（`src/serve/mod.rs:154`）。
 - worker supervisor 200 ms 轮询到期 waiting 与 stale-running run，并发 `limits.workers`（默认 4）；跳过仍有开放 challenge 的 run，challenge 消费、失败或过期后重新入候选；`waiting(captcha)` 的 409 不自唤醒；GC 每 3600 秒一次。
 
@@ -245,7 +245,7 @@ SQLite 单文件 `xxt.db`，WAL；连接级 PRAGMA：`journal_mode=WAL`、`synch
 | `[agent]` | `enabled=false`、`driver=pi`、`profile=default`、`max_attempts=3`（1–10）、`claim_lease_s=600`（60–3600）、`pass_env=[]`、`audio_mode=transcribe`、`command.argv` |
 | `[agent.transcribe]` | `provider=none`（`none` / `http` / `command`）；`http` 配 `url` / `model` / 可选 `language` / `timeout_ms=60000`（1–300000）/ `max_output_bytes=1048576`（1–8388608）/ `api_key_env` / `api_key_file` 至多一个（可都不配）；`command` 配 `argv`（须含 `{audio}`） |
 
-`mcp`、签到与 `homework.result` 没有独立配置项；MCP 使用全局 CLI 选项与同一数据目录。配置加载拒绝未知字段（`#[serde(deny_unknown_fields)]`）并一次收集全部字段错误；`secret_file` 在 Unix 要求权限 `0600`（`src/kernel/config.rs:242`、`src/kernel/config.rs:804`）。数据目录解析顺序：`--data-dir` > `XXT_HOME` > `[server].data_dir` > 平台默认（`src/kernel/config.rs:901`）；配置文件路径：`--config` 否则 `<data_dir>/config.toml`，默认路径缺文件用默认配置，显式路径缺文件报错。数据目录只放 `xxt.db`、`master.key`、`config.toml`、`serve.lock`（`src/kernel/config.rs:28`）。
+`mcp`、签到与 `homework.result` 没有独立配置项；MCP 使用全局 CLI 选项与同一数据目录。配置加载拒绝未知字段（`#[serde(deny_unknown_fields)]`）并一次收集全部字段错误；`secret_file` 在 Unix 要求权限 `0600`（`src/kernel/config.rs:293`）。数据目录解析顺序：`--data-dir` > `XXT_HOME` > `[server].data_dir` > 平台默认（`src/kernel/config/locations.rs:44`）；配置文件路径：`--config` 否则 `<data_dir>/config.toml`，默认路径缺文件用默认配置，显式路径缺文件报错。数据目录只放 `xxt.db`、`master.key`、`config.toml`、`serve.lock`（`src/kernel/config.rs:85`）。
 
 运行目标与边界：单节点 SQLite（WAL + 事务 + 租约）允许本机 CLI 与 serve 并存，serve 自身由 `serve.lock` 单实例；HTTP 默认只监听回环；body 日志脱敏；答案与验证码答案只在内存；不提供多租户或跨机共享临时目录。产品边界：手机端只做手机专属签到、位置选择与上传、向服务器派发刷课任务 / 查看状态 / 处理人工与验证码；手机不在本地执行刷课，刷课 worker 只在电脑或服务器运行。
 
