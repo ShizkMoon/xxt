@@ -1,6 +1,8 @@
 # 实现状态（v2）
 
-更新时间：2026-12-22。本文记录当前 v2 实现与验证证据；设计契约见 [ai-core-architecture-proposal.md](ai-core-architecture-proposal.md)，实现结构见 [architecture.md](architecture.md)，旧 R3 状态已被本文取代。
+更新时间：2026-12-28。本文记录当前 v2 实现与验证证据；设计契约见 [ai-core-architecture-proposal.md](ai-core-architecture-proposal.md)，实现结构见 [architecture.md](architecture.md)，旧 R3 状态已被本文取代。
+
+2026-12-28 修复：`temp.clean` 保护集匹配改为哈希路径祖先查找，消除 profile 级清理在大量 scope 目录下的平方耗时（`serve` / MCP 的 `temp.clean` 曾因此超时）；`homework.submit` 新增 `--clazzid`，预览 next 与重跑命令保留班号，只读回查按目标课程 / 班号定位，重复 `courseid` 下不再返回 `AmbiguousTarget`。
 
 ## 总状态
 
@@ -49,6 +51,8 @@
 | 默认 `fast` 长视频与续跑 | 另一门课程（此前 11 个 document 自动通过，进度 11/20）：339 s 视频通过，`playing_secs=309/339`，`reports=5`（恢复前 1 次 + 续跑新增 4 次），`card_page=2`，续跑观察约 86–148 s；随后 552 s 视频通过，`playing_secs=520/552`，`reports=6`，约 ≤4 分 47 秒；继续推进至目标课程 20/20 完成。执行期间无 `waiting(answer)` / `Captcha` / `Risk` / `Auth` / `ParseDrift` / `Unsupported` 错误；未做 `study claim/answer`、作业提交、签到或真实测验答案；其他课程验证受阻。手动暂停后前台 `run resume` 以 `Conflict(lease_heartbeat: lost)` 退出（暂停回收租约的预期结果），最终 run `waiting(manual)`、租约清空、无遗留 `xxt.exe` |
 | `study start --detach` | 通过；返回 `xxt.job-status/v1` `state=running`，无需手动 `__worker`；`tasklist` 出现新 `xxt.exe` 子进程、租约 `worker:*` 写入；自动通过 11 个 document 任务点，进度 0/20→11/20；另一门首次复用过期 running run 的课程因首个任务点 quiz 快速失败（未提交，正常安全停止）；暂停后 worker ≤5 秒退出、无遗留进程 |
 
+| 2026-12-28 真实账号冒烟（隔离数据目录） | `login`、`doctor --probe`、`course list --view full`、`homework list`、`homework questions`、`homework submit --dry-run` 成功；本地 `serve` + 远程 CLI（`manifest`、`course list`、`homework questions`、`homework submit --dry-run`）成功；本机 `mcp` 的 `initialize` / `tools/list` / `xxt_course_list` / `xxt_homework_list` 成功。重复 `courseid` 课程提交预览需 `--clazzid`，新增后远程干跑通过课程定位并返回具体 `Conflict`，未再 `AmbiguousTarget`。未执行 `--yes` 真实提交。 |
+
 ## 未验证与明确降级
 
 - 真实账号只做有限验证：`study claim/answer`、`checkin answer` 未真实提交，其余写提交、验证码验证与风控退避只有 fixture / mock 证据；真实账号验证项见上表。
@@ -77,17 +81,59 @@
 | `cargo fmt --all -- --check` | 通过 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 通过 |
 | `cargo build --bin xxt` | 通过 |
-| `cargo test --workspace --no-fail-fast` | 待协调者全量门禁后回填（占位）：测试目标数、passed / failed / ignored 与 doc-test `test result` 行数 |
+| `cargo test --workspace --no-fail-fast` | 通过：40 个测试目标，743 passed / 0 failed / 1 ignored（`perf_budget` 显式忽略）；含 2 个 doc-test 目标 |
 | `cargo check --quiet --bin xxt`、`cargo metadata --locked --no-deps --format-version 1` | 通过（`Cargo.lock` 与 `Cargo.toml` 一致） |
 | `XXT_HOME=<临时目录> xxt --config deploy/xxt.toml.example doctor` | 通过（退出码 0，db / temp / key 三项） |
 | `xxt manifest` / `xxt <子命令> --help` | 通过；30 条命令的 id、CLI 词、scope、effect、durable、pauses 已核对；`study pause <run> --reason manual` 为位置参数 |
 | `key create` / `key list` / `serve` + `/healthz` / `/readyz` / `/metrics` | 通过；输出 `xxt.key-list/v1` 不含明文与哈希；`serve` 输出 `xxt.serve/v1` 就绪对象；缺 profile 返回 `ProfileRequired`（退出码 2）；全局选项在子命令后可用 |
 | `deploy/Dockerfile` 实机验证 | 通过；`rust:1.89-bookworm` 构建、`debian:bookworm-slim` 非 root（uid 10001）、`/data` 持久化、health / readyz / metrics 正常、`SIGTERM` 优雅停机；`Dockerfile.dockerignore` 生效 |
 
-测试目标与通过数：**待协调者全量门禁后统一回填（占位；`perf_budget` 性能基线显式忽略）**。逐目标行（`xxt` lib / main、`xxt-core`、`account_cookie_import`、`agent_runner`、`answer_pack`、`answer_types`、`binary_serve_e2e`、`checkin_pack`、`cli_surface`、`control_pack`、`detach_spawn`、`enc_vector`、`kernel_commands`、`kernel_runs` 等）均保留为待回填。
+测试目标与通过数：40 个测试目标，743 passed / 0 failed / 1 ignored（`perf_budget` 性能基线显式忽略）。逐目标：
+
+| 目标 | passed | failed | ignored |
+|---|---:|---:|---:|
+| `xxt lib` | 139 | 0 | 0 |
+| `xxt main` | 0 | 0 | 0 |
+| `tests\account_cookie_import.rs` | 13 | 0 | 0 |
+| `tests\agent_runner.rs` | 38 | 0 | 0 |
+| `tests\answer_pack.rs` | 37 | 0 | 0 |
+| `tests\answer_types.rs` | 21 | 0 | 0 |
+| `tests\binary_serve_e2e.rs` | 6 | 0 | 0 |
+| `tests\checkin_pack.rs` | 17 | 0 | 0 |
+| `tests\cli_surface.rs` | 24 | 0 | 0 |
+| `tests\control_pack.rs` | 25 | 0 | 0 |
+| `tests\detach_spawn.rs` | 6 | 0 | 0 |
+| `tests\enc_vector.rs` | 4 | 0 | 0 |
+| `tests\kernel_commands.rs` | 3 | 0 | 0 |
+| `tests\kernel_runs.rs` | 10 | 0 | 0 |
+| `tests\kernel_store.rs` | 15 | 0 | 0 |
+| `tests\library_pack.rs` | 71 | 0 | 0 |
+| `tests\mcp.rs` | 9 | 0 | 0 |
+| `tests\media_report.rs` | 3 | 0 | 0 |
+| `tests\observability.rs` | 9 | 0 | 0 |
+| `tests\parse_fixtures.rs` | 36 | 0 | 0 |
+| `tests\perf_budget.rs` | 0 | 0 | 1 |
+| `tests\serve_http.rs` | 15 | 0 | 0 |
+| `tests\session_redirect.rs` | 5 | 0 | 0 |
+| `tests\study_discovery_speed.rs` | 6 | 0 | 0 |
+| `tests\study_gaps.rs` | 9 | 0 | 0 |
+| `tests\study_lease_unknown.rs` | 11 | 0 | 0 |
+| `tests\study_media_recovery.rs` | 10 | 0 | 0 |
+| `tests\study_optimizations.rs` | 14 | 0 | 0 |
+| `tests\study_pack.rs` | 75 | 0 | 0 |
+| `tests\study_real_fixes.rs` | 8 | 0 | 0 |
+| `tests\study_video_fast.rs` | 15 | 0 | 0 |
+| `tests\throttle.rs` | 3 | 0 | 0 |
+| `tests\transport_binary.rs` | 2 | 0 | 0 |
+| `tests\transport_policy.rs` | 8 | 0 | 0 |
+| `tests\v2_packs.rs` | 20 | 0 | 0 |
+| `tests\write_form.rs` | 21 | 0 | 0 |
+| `xxt-core lib` | 2 | 0 | 0 |
+| `xxt-core tests\v2_question_contract.rs` | 33 | 0 | 0 |
+| `Doc-tests xxt` | 0 | 0 | 0 |
+| `Doc-tests xxt_core` | 0 | 0 | 0 |
 
 ## 待办
 
-1. 协调者执行全量门禁并回填测试计数（含逐目标与 doc-test 套件）。
-2. 用真实账号补一次端到端冒烟（读、`--dry-run`、低风险写提交与回查）；`study start --detach` 的自动拉起与 11 个 document 任务点已实证，目标课程 20/20，剩余 quiz 人工作答与其他课程继续验证。
-3. 按未验证清单补现网证据：403/9010 恢复、真实读 solver、登录二次校验、真实听力页、D60 真实上传 / 回读、远程 blob 往返、systemd 实机。
+1. 真实账号补低风险写提交与回查：`homework.submit --yes`、`study.answer`、`checkin.answer` 仍未真实写入；读侧、`--dry-run`、远程 CLI 与本机 MCP 只读已于 2026-12-28 实测。`study start --detach` 的自动拉起与 11 个 document 任务点已实证，目标课程 20/20，剩余 quiz 人工作答与其他课程继续验证。
+2. 按未验证清单补现网证据：403/9010 恢复、真实读 solver、登录二次校验、真实听力页、D60 真实上传 / 回读、远程 blob 往返、systemd 实机。

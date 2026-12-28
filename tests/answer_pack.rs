@@ -171,6 +171,7 @@ struct PausedClock { base: i64, start: tokio::time::Instant }
 impl PausedClock { fn new(base: i64) -> Self { Self { base, start: tokio::time::Instant::now() } } }
 impl Clock for PausedClock { fn now_unix(&self) -> i64 { self.base.saturating_add(i64::try_from(self.start.elapsed().as_secs()).unwrap_or(i64::MAX)) } }
 fn course_list_html() -> String { r#"<!doctype html><html><body><div class="course-card"><a href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=23456789&clazzid=1122334&cpi=99">课程入口</a><span class="course-name" title="数据结构"></span><p class="line2 color3" title="张老师"></p></div></body></html>"#.to_string() }
+fn duplicate_course_list_html() -> String { r#"<!doctype html><html><body><div class="course-card"><a href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=23456789&clazzid=1122334&cpi=99">课程入口</a><span class="course-name" title="数据结构"></span><p class="line2 color3" title="张老师"></p></div><div class="course-card"><a href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=23456789&clazzid=9988776&cpi=98">课程入口</a><span class="course-name" title="数据结构"></span><p class="line2 color3" title="张老师"></p></div></body></html>"#.to_string() }
 fn work_list_pending() -> String { WORK_LIST.replace("待批阅", "未交").replace("已完成", "未交") }
 fn work_list_done() -> String { WORK_LIST.replace("待批阅", "已完成").replace("未交", "已完成") }
 fn answers_for(html: &str) -> AnswerSet {
@@ -254,6 +255,30 @@ async fn preview_rejects_invalid_option_key_without_echoing_answers() {
     let err = invoke(&env, profile.id, "homework.submit", submit_args(&answers, false, false)).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::ValidationFailed);
     assert!(!err.to_string().contains("ZZZ_SECRET_KEY")); assert_eq!(env.post_count(), 0);
+}
+
+#[tokio::test]
+async fn duplicate_course_requires_clazzid_and_readback_stays_unambiguous() {
+    let env = Env::new("clazzid"); let profile = env.create_profile("13800000003", 1_760_000_000);
+    let answers = answers_for(FINAL_QUIZ);
+    env.push_ok(&duplicate_course_list_html());
+    let err = invoke(&env, profile.id, "homework.submit", submit_args(&answers, true, false)).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::AmbiguousTarget);
+    assert_eq!(env.post_count(), 0);
+
+    env.push_ok(&duplicate_course_list_html()); env.push_ok(COURSE_PAGE); env.push_ok(WORK_LIST); env.push_ok(FINAL_QUIZ); env.push_ok(r#"{"status":3}"#);
+    let mut preview_args = submit_args(&answers, true, false); preview_args["clazzid"] = json!("1122334");
+    let preview = invoke(&env, profile.id, "homework.submit", preview_args).await.unwrap();
+    assert_eq!(preview["target"]["class_id"], "1122334");
+    let command = preview["next"]["command"].as_array().unwrap();
+    assert!(command.windows(2).any(|pair| pair[0] == "--clazzid" && pair[1] == "1122334"), "{preview}");
+
+    let commit_env = Env::new("clazzid-commit"); let commit_profile = commit_env.create_profile("13800000004", 1_760_000_000);
+    commit_env.push_ok(&duplicate_course_list_html()); commit_env.push_ok(COURSE_PAGE); commit_env.push_ok(WORK_LIST); commit_env.push_ok(FINAL_QUIZ); commit_env.push_ok(r#"{"status":3}"#); commit_env.push(ok(r#"{"status":true}"#));
+    commit_env.push_ok(&duplicate_course_list_html()); commit_env.push_ok(&work_list_done());
+    let mut commit_args = submit_args(&answers, false, true); commit_args["clazzid"] = json!("1122334");
+    let committed = invoke(&commit_env, commit_profile.id, "homework.submit", commit_args).await.unwrap();
+    assert_eq!(committed["status"], "submitted"); assert_eq!(committed["write_intent_state"], "confirmed"); assert_eq!(commit_env.post_count(), 1);
 }
 
 #[tokio::test]

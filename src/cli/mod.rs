@@ -219,6 +219,8 @@ pub enum HomeworkCommand {
         course: String,
         n: u32,
         #[arg(long)]
+        clazzid: Option<String>,
+        #[arg(long)]
         input: String,
         #[arg(long)]
         dry_run: bool,

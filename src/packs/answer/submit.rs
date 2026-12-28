@@ -519,7 +519,11 @@ async fn send_reserved(
         Err(err) => {
             let f = fin_failed_no_intent(
                 "intent:insert_failed",
-                Some(rerun_next(course_keyword, prepared.target.index)),
+                Some(rerun_next(
+                    course_keyword,
+                    prepared.target.index,
+                    &prepared.target.class_id,
+                )),
                 vec!["写意图登记失败，未发送提交请求；修正后重跑同一答案".to_string()],
             );
             let _ = fin! { ctx; profile_id; &run.id; &owner; prepared; now; f };
@@ -589,7 +593,11 @@ async fn send_reserved(
             if code == ErrorCode::Auth {
                 let f = fin_failed(
                     "platform:submit_auth",
-                    Some(rerun_next(course_keyword, prepared.target.index)),
+                    Some(rerun_next(
+                        course_keyword,
+                        prepared.target.index,
+                        &prepared.target.class_id,
+                    )),
                     vec!["提交跳转到登录页或鉴权失败，确定未写入；登录后重跑同一答案".to_string()],
                 );
                 return fin! { ctx; profile_id; &run.id; &owner; prepared; now; f };
@@ -1488,16 +1496,19 @@ fn fin_unknown(source: &str, next: Option<NextStep>, warnings: Vec<String>) -> F
     }
 }
 
-fn rerun_next(course_keyword: &str, index: u32) -> NextStep {
-    NextStep::Command {
-        command: vec![
-            "homework".to_string(),
-            "submit".to_string(),
-            course_keyword.to_string(),
-            index.to_string(),
-            "--yes".to_string(),
-        ],
+fn rerun_next(course_keyword: &str, index: u32, class_id: &str) -> NextStep {
+    let mut command = vec![
+        "homework".to_string(),
+        "submit".to_string(),
+        course_keyword.to_string(),
+        index.to_string(),
+    ];
+    if !class_id.trim().is_empty() {
+        command.push("--clazzid".to_string());
+        command.push(class_id.to_string());
     }
+    command.push("--yes".to_string());
+    NextStep::Command { command }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1512,7 +1523,11 @@ fn finalize_handoff(
     warnings: Vec<String>,
     now: i64,
 ) -> Result<WriteResult, KernelError> {
-    let rerun = rerun_next(course_keyword, prepared.target.index);
+    let rerun = rerun_next(
+        course_keyword,
+        prepared.target.index,
+        &prepared.target.class_id,
+    );
     let challenge_response = challenge.map(|value| value.to_response(rerun.clone()));
     let tx = ctx.store.begin_immediate()?;
     let run = run_in(&tx, run_id)?.ok_or_else(|| {

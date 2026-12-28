@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -157,10 +158,11 @@ impl TempRoot {
             dry_run,
             ..CleanReport::default()
         };
+        let protect = protection_set(protect);
         for area in [ASSETS, STAGING] {
             let top = self.root.join(area);
-            if is_real_dir(&top)? && !is_protected(&top, protect) {
-                sweep_old_files(&top, cutoff, protect, &mut report)?;
+            if is_real_dir(&top)? && !is_protected(&top, &protect) {
+                sweep_old_files(&top, cutoff, &protect, &mut report)?;
             }
         }
         Ok(report)
@@ -178,19 +180,20 @@ impl TempRoot {
             ..CleanReport::default()
         };
         let top = self.root.join(AGENT);
-        if !is_real_dir(&top)? || is_protected(&top, protect) {
+        let protect = protection_set(protect);
+        if !is_real_dir(&top)? || is_protected(&top, &protect) {
             return Ok(report);
         }
         for scope in child_dirs(&top)? {
-            if is_protected(&scope, protect) {
+            if is_protected(&scope, &protect) {
                 continue;
             }
             for run in child_dirs(&scope)? {
-                if is_protected(&run, protect) {
+                if is_protected(&run, &protect) {
                     continue;
                 }
                 for workspace in child_dirs(&run)? {
-                    if is_protected(&workspace, protect) {
+                    if is_protected(&workspace, &protect) {
                         continue;
                     }
                     let (newest, bytes) = workspace_usage(&workspace)?;
@@ -275,10 +278,12 @@ fn is_safe_ext(raw: &str) -> bool {
     !raw.is_empty() && raw.len() <= 16 && raw.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
-fn is_protected(path: &Path, protect: &[PathBuf]) -> bool {
-    protect
-        .iter()
-        .any(|protected| path == protected || path.starts_with(protected))
+fn protection_set(protect: &[PathBuf]) -> HashSet<PathBuf> {
+    protect.iter().cloned().collect()
+}
+
+fn is_protected(path: &Path, protect: &HashSet<PathBuf>) -> bool {
+    path.ancestors().any(|ancestor| protect.contains(ancestor))
 }
 
 fn io_error(path: &Path, source: std::io::Error) -> TempError {
@@ -352,7 +357,7 @@ fn mtime_secs(meta: &std::fs::Metadata) -> i64 {
 fn sweep_old_files(
     dir: &Path,
     cutoff: i64,
-    protect: &[PathBuf],
+    protect: &HashSet<PathBuf>,
     report: &mut CleanReport,
 ) -> Result<(), TempError> {
     let Some(entries) = read_dir_opt(dir)? else {

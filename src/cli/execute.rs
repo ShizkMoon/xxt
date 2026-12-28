@@ -203,6 +203,7 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
             HomeworkCommand::Submit {
                 course,
                 n,
+                clazzid,
                 input,
                 dry_run,
                 yes,
@@ -213,6 +214,7 @@ fn build_args(command: &Command) -> Result<(&'static str, Value), KernelError> {
                 let answers = read_json_input(input)?;
                 map.insert("course".into(), course.clone().into());
                 map.insert("n".into(), (*n).into());
+                put(&mut map, "clazzid", clazzid.clone());
                 map.insert("answers".into(), answers);
                 map.insert("dry_run".into(), (*dry_run).into());
                 map.insert("yes".into(), (*yes).into());

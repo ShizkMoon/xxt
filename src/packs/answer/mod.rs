@@ -59,7 +59,8 @@ use crate::kernel::store::Store;
 use crate::proto::model::{Course, HomeworkItem, SubmitForm, UploadContext};
 
 use super::library::common::{
-    course_keyword, is_pending, resolve_course, resolve_index, resolve_work_item,
+    course_keyword, is_pending, resolve_course, resolve_course_selector, resolve_index,
+    resolve_work_item,
 };
 use super::library::question::build_question_set;
 
@@ -68,6 +69,8 @@ use super::library::question::build_question_set;
 #[serde(deny_unknown_fields)]
 pub struct HomeworkSubmitArgs {
     pub course: String,
+    #[serde(default)]
+    pub clazzid: Option<String>,
     #[serde(default)]
     pub index: Option<u32>,
     #[serde(default)]
@@ -84,6 +87,7 @@ impl fmt::Debug for HomeworkSubmitArgs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HomeworkSubmitArgs")
             .field("course", &self.course)
+            .field("clazzid", &self.clazzid)
             .field("index", &self.index)
             .field("n", &self.n)
             .field("answers", &"<redacted>")
@@ -139,7 +143,7 @@ async fn submit_async(
         &mut ctx.store,
         profile_id,
         &keyword,
-        None,
+        args.clazzid.as_deref(),
     )
     .await?;
 
@@ -285,15 +289,18 @@ fn preview(
             ],
         })
     } else {
-        Some(NextStep::Command {
-            command: vec![
-                "homework".to_string(),
-                "submit".to_string(),
-                keyword.to_string(),
-                prepared.target.index.to_string(),
-                "--yes".to_string(),
-            ],
-        })
+        let mut command = vec![
+            "homework".to_string(),
+            "submit".to_string(),
+            keyword.to_string(),
+            prepared.target.index.to_string(),
+        ];
+        if !prepared.target.class_id.trim().is_empty() {
+            command.push("--clazzid".to_string());
+            command.push(prepared.target.class_id.clone());
+        }
+        command.push("--yes".to_string());
+        Some(NextStep::Command { command })
     };
     Ok(WritePreview {
         schema_version: WritePreviewVersion,
@@ -970,7 +977,19 @@ pub(super) async fn readonly_verify(
     course_keyword_text: &str,
     target: &WriteTarget,
 ) -> Result<(ReadonlyVerdict, String), KernelError> {
-    let course = resolve_course(platform, store, profile_id, course_keyword_text, None).await?;
+    let course = if target.course_id.trim().is_empty() {
+        resolve_course(platform, store, profile_id, course_keyword_text, None).await?
+    } else {
+        resolve_course_selector(
+            platform,
+            store,
+            profile_id,
+            None,
+            Some(&target.course_id),
+            Some(&target.class_id),
+        )
+        .await?
+    };
     let item = resolve_work_item(platform, store, profile_id, &course, target.index).await?;
     let status = item.status.trim();
     if status.is_empty() || is_pending(status) {
