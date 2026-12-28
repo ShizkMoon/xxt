@@ -17,13 +17,12 @@ use xxt::kernel::error::{ErrorCode, KernelError};
 use xxt::kernel::gate::{Budget, Gate, GateClass};
 use xxt::kernel::registry::Registry;
 use xxt::kernel::secrets::Secrets;
-use xxt::kernel::services::RuntimeServices;
 use xxt::kernel::solver::SolverChain;
 use xxt::kernel::store::{NewProfile, NewRun, Profile, RunKind, RunState, Store, WaitingReason};
 use xxt::kernel::temp::TempRoot;
 use xxt::kernel::FixedClock;
-use xxt::packs;
 use xxt::proto::transport::{Method, Response};
+use xxt::services::RuntimeServices;
 use xxt_core::contract::v2::{
     AccountStatus, AccountStatusVersion, ChallengeList, ChallengeListVersion, ChallengePayload,
     ChallengePurpose, ChallengeResult, ChallengeResultVersion, ChallengeState, CommandResult,
@@ -94,7 +93,7 @@ fn platform_payload(course_id: &str) -> ChallengePayload {
 }
 fn answer_args(id: &str, answer: &str) -> Value { json!({ "id": id, "input": { "schema_version": SolverAnswerVersion::AS_STR, "challenge_id": id, "answer": answer } }) }
 async fn invoke(ctx: &mut Context, request: CommandRequest) -> Result<Value, KernelError> {
-    Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap()).invoke(ctx, request).await
+    Dispatcher::new(Registry::builtin_with(xxt::commands()).unwrap()).invoke(ctx, request).await
 }
 fn raw_context_enc(db_path: &PathBuf, id: &str) -> Option<Vec<u8>> {
     let conn = rusqlite::Connection::open(db_path).unwrap();

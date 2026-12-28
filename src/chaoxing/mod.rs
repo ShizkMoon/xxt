@@ -38,6 +38,7 @@ pub mod study;
 pub mod transport;
 
 pub use assets::{FetchedMedia, MediaFetchError};
+pub use checkin::LocationSubmission;
 pub use cookies::{
     parse_netscape_cookies, CookieFileError, ParsedCookieFile, MAX_COOKIE_FILE_BYTES,
     MAX_COOKIE_LINES,

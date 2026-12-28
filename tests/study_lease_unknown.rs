@@ -17,14 +17,13 @@ use xxt::kernel::error::KernelError;
 use xxt::kernel::gate::{AuthorizedRequest, Budget, Gate};
 use xxt::kernel::registry::Registry;
 use xxt::kernel::secrets::Secrets;
-use xxt::kernel::services::RuntimeServices;
 use xxt::kernel::solver::SolverChain;
+use xxt::services::RuntimeServices;
 #[rustfmt::skip]
 use xxt::kernel::store::{NewProfile, Profile, RunState as StoreRunState, Store, WaitingReason as StoreWaiting};
+use xxt::control::run_worker;
 use xxt::kernel::temp::TempRoot;
 use xxt::kernel::Clock;
-use xxt::packs;
-use xxt::packs::control::run_worker;
 #[rustfmt::skip]
 use xxt::packs::study::state::{StudyPhase, StudyState, TaskBlockReason::TaskKindUnsupported as Unsupported, TaskKind, TaskKind::*, TaskPoint, TaskStatus, TaskStatus::{Passed, Pending}};
 use xxt::packs::study::{run_study_with, Sleeper, StudyOptions};
@@ -190,7 +189,7 @@ impl Env {
 async fn invoke(env: &Env, profile_id: i64, command: &str, args: Value) -> Result<Value, KernelError> {
     let mut ctx = env.context();
     let request = CommandRequest::new(command, args, InvocationSource::Local).with_profile(profile_id);
-    let dispatcher = Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap());
+    let dispatcher = Dispatcher::new(Registry::builtin_with(xxt::commands()).unwrap());
     dispatcher.invoke(&mut ctx, request).await
 }
 #[rustfmt::skip]
@@ -785,7 +784,7 @@ async fn media_hop_long_wait_renews_lease_through_run_resume_and_hidden_worker()
         let status: JobStatus = if entry == "resume" {
             #[rustfmt::skip]
             let request = CommandRequest::new("run.resume", json!({"run": run_id}), InvocationSource::Local).with_profile(profile.id);
-            let dispatcher = Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap());
+            let dispatcher = Dispatcher::new(Registry::builtin_with(xxt::commands()).unwrap());
             serde_json::from_value(dispatcher.invoke(&mut ctx, request).await.unwrap()).unwrap()
         } else {
             run_worker(&mut ctx, &run_id).await.unwrap()

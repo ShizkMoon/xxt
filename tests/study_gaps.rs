@@ -21,14 +21,13 @@ use xxt::kernel::error::KernelError;
 use xxt::kernel::gate::{Budget, Gate};
 use xxt::kernel::registry::Registry;
 use xxt::kernel::secrets::Secrets;
-use xxt::kernel::services::RuntimeServices;
 use xxt::kernel::solver::SolverChain;
 use xxt::kernel::store::{NewProfile, Profile, RunState, Store};
 use xxt::kernel::temp::TempRoot;
 use xxt::kernel::FixedClock;
-use xxt::packs;
 use xxt::packs::study::state::{QuizAssetSource, MAX_TASK_RECOVERIES};
 use xxt::proto::transport::{BinaryResponse, Response};
+use xxt::services::RuntimeServices;
 use xxt_core::contract::v2::{
     ErrorCode as ContractErrorCode, JobStatus, PauseKind, RunState as ContractRunState,
     SolverAnswerVersion,
@@ -123,7 +122,7 @@ macro_rules! support {
             let mut ctx = env.context(now);
             let mut request = CommandRequest::new(command, args, InvocationSource::Local);
             if let Some(id) = profile_id { request = request.with_profile(id); }
-            let dispatcher = Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap());
+            let dispatcher = Dispatcher::new(Registry::builtin_with(xxt::commands()).unwrap());
             dispatcher.invoke(&mut ctx, request).await
         }
         async fn invoke(env: &Env, profile_id: i64, command: &str, args: Value) -> Result<Value, KernelError> {

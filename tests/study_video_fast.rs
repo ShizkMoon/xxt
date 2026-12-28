@@ -16,16 +16,15 @@ use xxt::kernel::error::{ErrorCode, KernelError};
 use xxt::kernel::gate::{Budget, Gate};
 use xxt::kernel::registry::Registry;
 use xxt::kernel::secrets::Secrets;
-use xxt::kernel::services::RuntimeServices;
 use xxt::kernel::solver::SolverChain;
 use xxt::kernel::store::{Captcha, CaptchaState, NewProfile, Profile, RunState, Store};
 use xxt::kernel::temp::TempRoot;
 use xxt::kernel::FixedClock;
-use xxt::packs;
 use xxt::packs::study::state::{TaskPoint, TaskStatus};
 use xxt::packs::study::{run_study_with, RandomSource, RecordingSleeper, StudyOptions};
 use xxt::proto::session::CookieJar;
 use xxt::proto::transport::{BinaryResponse, Response};
+use xxt::services::RuntimeServices;
 use xxt_core::contract::v2::{JobStatus, PauseKind, RunState as ContractRunState};
 const VIDEO_OBJECT: &str = "a0b1c2d3e4f5061728394a5b6c7d8e9f";
 const VIDEO_JOB: &str = "1700000000000001";
@@ -231,7 +230,7 @@ async fn invoke_at(env: &Env, id: Option<i64>, command: &str, args: Value, now: 
     if let Some(id) = id {
         request = request.with_profile(id);
     }
-    let dispatcher = Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap());
+    let dispatcher = Dispatcher::new(Registry::builtin_with(xxt::commands()).unwrap());
     dispatcher.invoke(&mut ctx, request).await
 }
 async fn invoke(env: &Env, id: i64, command: &str, args: Value) -> CmdResult {

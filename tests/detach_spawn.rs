@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use xxt::packs::control::worker::{
+use xxt::control::worker::{
     detached_worker_command, detached_worker_target, is_detach_command, spawn_detached_worker,
     spawn_detached_worker_with,
 };

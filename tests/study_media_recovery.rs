@@ -20,16 +20,15 @@ use xxt::kernel::error::KernelError;
 use xxt::kernel::gate::{Budget, Gate};
 use xxt::kernel::registry::Registry;
 use xxt::kernel::secrets::Secrets;
-use xxt::kernel::services::RuntimeServices;
 use xxt::kernel::solver::SolverChain;
 use xxt::kernel::store::{NewProfile, Profile, Run, RunState, Store, WaitingReason};
 use xxt::kernel::temp::TempRoot;
 use xxt::kernel::FixedClock;
-use xxt::packs;
 use xxt::packs::study::state::{StudyState, TaskStatus, MAX_TASK_RECOVERIES};
 use xxt::packs::study::{run_study_with, RecordingSleeper, StudyOptions};
 use xxt::proto::transport::{BinaryResponse, Response};
 use xxt::proto::ProtoError;
+use xxt::services::RuntimeServices;
 use xxt_core::contract::v2::{
     ErrorCode as ContractErrorCode, JobStatus, PauseKind, RunState as ContractRunState,
     SolverAnswerVersion,
@@ -251,7 +250,7 @@ async fn invoke_at(env: &Env, profile: Option<i64>, op: &str, args: Value, now: 
     if let Some(id) = profile {
         request = request.with_profile(id);
     }
-    let dispatcher = Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap());
+    let dispatcher = Dispatcher::new(Registry::builtin_with(xxt::commands()).unwrap());
     dispatcher.invoke(&mut ctx, request).await
 }
 

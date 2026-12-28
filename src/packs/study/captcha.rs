@@ -17,8 +17,8 @@ use crate::kernel::runs::{RunError, Runs, WORKER_LEASE_SECS};
 use crate::kernel::secrets::Secrets;
 use crate::kernel::solver::SolveOutcome;
 
-use super::tx;
 use super::worker::{await_with_lease, job_status, map_run_error, LeaseHeartbeat, StudyOptions};
+use crate::packs::shared::tx;
 
 /// 自动作答写入 challenge `solver`/租约归属的稳定标签。
 pub(crate) const AUTO_SOLVER: &str = "study.auto";
@@ -37,7 +37,7 @@ pub(crate) enum AutoSolveOutcome {
 
 /// 当前 solver 链是否可能在 `agent` 之前给出答案；默认 `["agent"]` 直接走原交接。
 pub(crate) fn solver_can_auto_solve(ctx: &Context) -> Result<bool, KernelError> {
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let names = services.solvers.strategy_names();
     Ok(names.first().is_some_and(|name| name != "agent"))
 }
@@ -84,7 +84,7 @@ pub(crate) async fn auto_solve_bound(
     owner: &str,
     options: &StudyOptions,
 ) -> Result<AutoSolveOutcome, KernelError> {
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let secrets = Arc::clone(&services.secrets);
     let solvers = Arc::clone(&services.solvers);
     let platform: Arc<Platform> = Arc::clone(&services.platform);
@@ -246,7 +246,7 @@ pub(crate) fn bound_open_challenges(
     profile_id: i64,
     run_id: &str,
 ) -> Result<Vec<Challenge>, KernelError> {
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let secrets = Arc::clone(&services.secrets);
     let now = ctx.now();
     let mut challenges = Challenges::new(&mut ctx.store, &secrets);

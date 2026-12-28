@@ -88,7 +88,7 @@ async fn pending_async(
     _registry: &Registry,
     args: PendingArgs,
 ) -> Result<ChallengeList, KernelError> {
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let now = ctx.now();
     let caller = ctx.profile_id();
     if caller.is_none() && ctx.source() != InvocationSource::Local {
@@ -131,7 +131,7 @@ async fn answer_async(
     _registry: &Registry,
     args: AnswerArgs,
 ) -> Result<ChallengeResult, KernelError> {
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     if args.input.challenge_id != args.id {
         return Err(KernelError::new(
             ErrorCode::ValidationFailed,

@@ -31,12 +31,16 @@ use crate::kernel::store::{
 use crate::kernel::Clock;
 use crate::proto::model::{Course, HomeworkItem, SubmitOutcome, ValidationStatus};
 
-use super::super::library::question::build_question_set;
+use crate::packs::shared::artifact::{
+    pending_artifacts, resolve_or_upload_artifact, ArtifactAccess, UploadTarget,
+    UploadedArtifactRecord,
+};
+use crate::packs::shared::form::fill_form_with_embeds;
+use crate::packs::shared::question::build_question_set;
 
 use super::{
-    fill_form_with_embeds, pending_artifacts, prepare_submit, readonly_verify,
-    request_summary_from_path, resolve_or_upload_artifact, serialize_result, ArtifactAccess,
-    HomeworkSubmitArgs, Prepared, ReadonlyVerdict, UploadedArtifactRecord,
+    prepare_submit, readonly_verify, request_summary_from_path, serialize_result,
+    HomeworkSubmitArgs, PrepareSubmit, Prepared, ReadonlyVerdict,
 };
 
 macro_rules! fin {
@@ -48,7 +52,17 @@ macro_rules! fin {
 macro_rules! readback {
     ($ctx:expr; $platform:expr; $pid:expr; $kw:expr; $prepared:expr; $run_id:expr; $owner:expr; $now:expr; $receipt:expr) => {
         finish_after_accept_readback(
-            $ctx, $platform, $pid, $kw, $prepared, $run_id, $owner, $receipt, $now,
+            $ctx,
+            $platform,
+            $pid,
+            $prepared,
+            Readback {
+                course_keyword: $kw,
+                run_id: $run_id,
+                owner: $owner,
+                now: $now,
+                receipt: $receipt,
+            },
         )
         .await
     };
@@ -62,63 +76,54 @@ const SOLVER_NAME: &str = "pending";
 const CHALLENGE_SCOPE_PREFIX: &str = "homework.submit";
 const MAX_IN_CALL_ROUNDS: usize = 2;
 
+/// 提交入口共享的课程/作业/参数引用。
+#[derive(Clone, Copy)]
+pub(super) struct SubmitTarget<'a> {
+    pub(super) course_keyword: &'a str,
+    pub(super) course: &'a Course,
+    pub(super) item: &'a HomeworkItem,
+    pub(super) args: &'a HomeworkSubmitArgs,
+}
+
+struct Readback<'a> {
+    course_keyword: &'a str,
+    run_id: &'a str,
+    owner: &'a str,
+    now: i64,
+    receipt: &'a str,
+}
+
+struct SubmitResultFields<'a> {
+    cursor: i64,
+    status: WriteStatus,
+    verification: (WriteVerificationState, &'a str),
+    intent_state: WriteIntentState,
+    challenge: Option<xxt_core::contract::v2::ChallengeResponse>,
+    next: Option<NextStep>,
+    warnings: Vec<String>,
+}
+
 /// 提交入口：先校验，再在事务里登记写意图，最后只发一次 POST。
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn commit(
     ctx: &mut Context,
     platform: &Platform,
     profile_id: i64,
-    course_keyword: &str,
-    course: &Course,
-    item: &HomeworkItem,
+    target: SubmitTarget<'_>,
     prepared: Prepared,
-    args: &HomeworkSubmitArgs,
 ) -> Result<WriteResult, KernelError> {
     let validation = platform
         .homework_validate(&mut ctx.store, profile_id, prepared.form.clone())
         .await;
     match validation {
         Ok(ValidationStatus::Ok | ValidationStatus::Warning | ValidationStatus::Skipped) => {
-            send_first_attempt(
-                ctx,
-                platform,
-                profile_id,
-                course_keyword,
-                course,
-                item,
-                &prepared,
-                args,
-            )
-            .await
+            send_first_attempt(ctx, platform, profile_id, target, &prepared).await
         }
         Ok(ValidationStatus::NeedCaptcha) => {
-            handle_challenge(
-                ctx,
-                platform,
-                profile_id,
-                course_keyword,
-                course,
-                item,
-                prepared,
-                args,
-                None,
-            )
-            .await
+            handle_challenge(ctx, platform, profile_id, target, prepared, None).await
         }
         Ok(ValidationStatus::AccountAbnormal) => Err(account_abnormal()),
         Err(err) if err.code() == ErrorCode::Captcha => {
-            handle_challenge(
-                ctx,
-                platform,
-                profile_id,
-                course_keyword,
-                course,
-                item,
-                prepared,
-                args,
-                Some(err),
-            )
-            .await
+            handle_challenge(ctx, platform, profile_id, target, prepared, Some(err)).await
         }
         Err(err) => Err(err),
     }
@@ -128,17 +133,14 @@ fn account_abnormal() -> KernelError {
     kerr! { ValidationFailed; "平台提交前校验返回账号异常，本次不发送写请求"; fix "在平台确认账号状态后再试" }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn send_first_attempt(
     ctx: &mut Context,
     platform: &Platform,
     profile_id: i64,
-    course_keyword: &str,
-    _course: &Course,
-    _item: &HomeworkItem,
+    target: SubmitTarget<'_>,
     prepared: &Prepared,
-    _args: &HomeworkSubmitArgs,
 ) -> Result<WriteResult, KernelError> {
+    let course_keyword = target.course_keyword;
     let now = ctx.now();
     match reserve_new_or_active(ctx, profile_id, prepared, course_keyword, now)? {
         Reserve::Existing(intent) => {
@@ -613,18 +615,20 @@ async fn send_reserved(
 }
 
 /// 平台接受了提交响应仍不算确认：只读回查作业列表/页面，确认后才置 submitted。
-#[allow(clippy::too_many_arguments)]
 async fn finish_after_accept_readback(
     ctx: &mut Context,
     platform: &Platform,
     profile_id: i64,
-    course_keyword: &str,
     prepared: &Prepared,
-    run_id: &str,
-    owner: &str,
-    receipt: &str,
-    now: i64,
+    rb: Readback<'_>,
 ) -> Result<WriteResult, KernelError> {
+    let Readback {
+        course_keyword,
+        run_id,
+        owner,
+        now,
+        receipt,
+    } = rb;
     let (verdict, source) = match readonly_verify(
         platform,
         &mut ctx.store,
@@ -759,20 +763,21 @@ async fn prepare_artifact_form(
     let mut embeds = std::collections::BTreeMap::new();
     for item in &pending {
         lease.heartbeat()?;
-        let result = await_upload_with_lease(
-            &lease,
-            resolve_or_upload_artifact(
+        let result = {
+            let mut target = UploadTarget {
                 platform,
-                &mut ctx.store,
+                store: &mut ctx.store,
                 profile_id,
-                &fresh.upload,
-                &fresh.url,
-                item,
-                &mut records,
-                &access,
-            ),
-        )
-        .await;
+                upload: &fresh.upload,
+                referer: &fresh.url,
+                access: &access,
+            };
+            await_upload_with_lease(
+                &lease,
+                resolve_or_upload_artifact(&mut target, item, &mut records),
+            )
+            .await
+        };
         let embed = match result {
             Ok(Ok(embed)) => embed,
             Ok(Err(err)) => {
@@ -812,19 +817,21 @@ struct Finish<'a> {
     response_intent: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn submit_result(
     prepared: &Prepared,
     run_id: &str,
     now: i64,
-    cursor: i64,
-    status: WriteStatus,
-    verification: (WriteVerificationState, &str),
-    intent_state: WriteIntentState,
-    challenge: Option<xxt_core::contract::v2::ChallengeResponse>,
-    next: Option<NextStep>,
-    warnings: Vec<String>,
+    fields: SubmitResultFields<'_>,
 ) -> WriteResult {
+    let SubmitResultFields {
+        cursor,
+        status,
+        verification,
+        intent_state,
+        challenge,
+        next,
+        warnings,
+    } = fields;
     WriteResult {
         schema_version: WriteResultVersion,
         run_id: run_id.to_string(),
@@ -897,7 +904,6 @@ fn update_reconciled(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finish_result(
     ctx: &mut Context,
     profile_id: i64,
@@ -947,13 +953,15 @@ fn finish_result(
         prepared,
         run_id,
         now,
-        event.seq,
-        finish.status,
-        (finish.verification, finish.source),
-        finish.intent_state,
-        finish.challenge,
-        finish.next.clone(),
-        finish.warnings.clone(),
+        SubmitResultFields {
+            cursor: event.seq,
+            status: finish.status,
+            verification: (finish.verification, finish.source),
+            intent_state: finish.intent_state,
+            challenge: finish.challenge,
+            next: finish.next.clone(),
+            warnings: finish.warnings.clone(),
+        },
     );
     let result_json = serialize_result(&result)?;
     let attempts = if finish.run_state == RunState::Failed {
@@ -1010,18 +1018,20 @@ fn intent_view(state: WriteIntentState) -> WriteIntentStateView {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_challenge(
     ctx: &mut Context,
     platform: &Platform,
     profile_id: i64,
-    course_keyword: &str,
-    course: &Course,
-    item: &HomeworkItem,
+    target: SubmitTarget<'_>,
     prepared: Prepared,
-    args: &HomeworkSubmitArgs,
     validation_error: Option<KernelError>,
 ) -> Result<WriteResult, KernelError> {
+    let SubmitTarget {
+        course_keyword,
+        course,
+        item,
+        args,
+    } = target;
     let now = ctx.now();
     let (run, owner) = ensure_challenge_run(ctx, profile_id, &prepared, course_keyword, now)?;
     let mut current = prepared;
@@ -1040,24 +1050,29 @@ async fn handle_challenge(
                 let _ = finalize_handoff(
                     ctx,
                     profile_id,
-                    &run.id,
-                    &owner,
                     &current,
-                    None,
-                    course_keyword,
-                    vec![format!("创建挑战失败：{}", err.code().as_str())],
-                    now,
+                    Handoff {
+                        run_id: &run.id,
+                        owner: &owner,
+                        challenge: None,
+                        course_keyword,
+                        warnings: vec![format!("创建挑战失败：{}", err.code().as_str())],
+                        now,
+                    },
                 );
                 return Err(err);
             }
         };
         let claimed = {
-            let services = ctx.require_services()?;
+            let services = crate::services::require_services(ctx)?;
             let mut challenges = Challenges::new(&mut ctx.store, &services.secrets);
             challenges.claim(&challenge.id, SOLVER_NAME, now)?
         };
         let cas = Cas::new(ctx.temp.clone());
-        let outcome = ctx.require_services()?.solvers.solve(&claimed, &cas).await;
+        let outcome = crate::services::require_services(ctx)?
+            .solvers
+            .solve(&claimed, &cas)
+            .await;
         match outcome {
             crate::kernel::solver::SolveOutcome::Agent { .. } => {
                 let updated = release_and_get(ctx, &challenge.id, now)?;
@@ -1072,13 +1087,15 @@ async fn handle_challenge(
                 return finalize_handoff(
                     ctx,
                     profile_id,
-                    &run.id,
-                    &owner,
                     &current,
-                    Some(updated),
-                    course_keyword,
-                    warnings,
-                    now,
+                    Handoff {
+                        run_id: &run.id,
+                        owner: &owner,
+                        challenge: Some(updated),
+                        course_keyword,
+                        warnings,
+                        now,
+                    },
                 );
             }
             crate::kernel::solver::SolveOutcome::Answered { answer, .. } => {
@@ -1087,13 +1104,17 @@ async fn handle_challenge(
                     return finalize_handoff(
                         ctx,
                         profile_id,
-                        &run.id,
-                        &owner,
                         &current,
-                        Some(updated),
-                        course_keyword,
-                        vec!["验证码答案形状不符合平台协议要求，未重放旧请求".to_string()],
-                        now,
+                        Handoff {
+                            run_id: &run.id,
+                            owner: &owner,
+                            challenge: Some(updated),
+                            course_keyword,
+                            warnings: vec![
+                                "验证码答案形状不符合平台协议要求，未重放旧请求".to_string()
+                            ],
+                            now,
+                        },
                     );
                 };
                 let verify = platform
@@ -1108,16 +1129,16 @@ async fn handle_challenge(
                     Ok(outcome) if outcome.verified => {
                         complete_challenge(ctx, &challenge.id, now)?;
                         let access = ArtifactAccess::new(ctx, profile_id);
-                        let refreshed = match prepare_submit(
+                        let refreshed = match prepare_submit(PrepareSubmit {
                             platform,
-                            &mut ctx.store,
+                            store: &mut ctx.store,
                             profile_id,
                             course,
                             item,
-                            current.target.index,
-                            &args.answers,
-                            &access,
-                        )
+                            index: current.target.index,
+                            answers: &args.answers,
+                            access: &access,
+                        })
                         .await
                         {
                             Ok(prepared) => prepared,
@@ -1125,13 +1146,17 @@ async fn handle_challenge(
                                 let _ = finalize_handoff(
                                     ctx,
                                     profile_id,
-                                    &run.id,
-                                    &owner,
                                     &current,
-                                    None,
-                                    course_keyword,
-                                    vec!["验证码已通过但重新规划失败，未重放旧请求".to_string()],
-                                    ctx.now(),
+                                    Handoff {
+                                        run_id: &run.id,
+                                        owner: &owner,
+                                        challenge: None,
+                                        course_keyword,
+                                        warnings: vec![
+                                            "验证码已通过但重新规划失败，未重放旧请求".to_string()
+                                        ],
+                                        now: ctx.now(),
+                                    },
                                 );
                                 return Err(err);
                             }
@@ -1171,13 +1196,17 @@ async fn handle_challenge(
                                 let _ = finalize_handoff(
                                     ctx,
                                     profile_id,
-                                    &run.id,
-                                    &owner,
                                     &refreshed,
-                                    None,
-                                    course_keyword,
-                                    vec!["重新校验返回账号异常，未重放旧请求".to_string()],
-                                    next_now,
+                                    Handoff {
+                                        run_id: &run.id,
+                                        owner: &owner,
+                                        challenge: None,
+                                        course_keyword,
+                                        warnings: vec![
+                                            "重新校验返回账号异常，未重放旧请求".to_string()
+                                        ],
+                                        now: next_now,
+                                    },
                                 );
                                 return Err(KernelError::new(
                                     ErrorCode::ValidationFailed,
@@ -1196,13 +1225,17 @@ async fn handle_challenge(
                                 let _ = finalize_handoff(
                                     ctx,
                                     profile_id,
-                                    &run.id,
-                                    &owner,
                                     &refreshed,
-                                    None,
-                                    course_keyword,
-                                    vec!["验证码已通过但重新校验失败，未重放旧请求".to_string()],
-                                    next_now,
+                                    Handoff {
+                                        run_id: &run.id,
+                                        owner: &owner,
+                                        challenge: None,
+                                        course_keyword,
+                                        warnings: vec![
+                                            "验证码已通过但重新校验失败，未重放旧请求".to_string()
+                                        ],
+                                        now: next_now,
+                                    },
                                 );
                                 return Err(err);
                             }
@@ -1213,13 +1246,15 @@ async fn handle_challenge(
                         return finalize_handoff(
                             ctx,
                             profile_id,
-                            &run.id,
-                            &owner,
                             &current,
-                            Some(updated),
-                            course_keyword,
-                            vec!["验证码答案未通过平台校验，未重放旧请求".to_string()],
-                            ctx.now(),
+                            Handoff {
+                                run_id: &run.id,
+                                owner: &owner,
+                                challenge: Some(updated),
+                                course_keyword,
+                                warnings: vec!["验证码答案未通过平台校验，未重放旧请求".to_string()],
+                                now: ctx.now(),
+                            },
                         );
                     }
                     Err(err) => {
@@ -1227,16 +1262,18 @@ async fn handle_challenge(
                         return finalize_handoff(
                             ctx,
                             profile_id,
-                            &run.id,
-                            &owner,
                             &current,
-                            Some(updated),
-                            course_keyword,
-                            vec![format!(
-                                "验证码校验请求失败（{}），未重放旧请求",
-                                err.code().as_str()
-                            )],
-                            ctx.now(),
+                            Handoff {
+                                run_id: &run.id,
+                                owner: &owner,
+                                challenge: Some(updated),
+                                course_keyword,
+                                warnings: vec![format!(
+                                    "验证码校验请求失败（{}），未重放旧请求",
+                                    err.code().as_str()
+                                )],
+                                now: ctx.now(),
+                            },
                         );
                     }
                 }
@@ -1253,13 +1290,15 @@ async fn handle_challenge(
     finalize_handoff(
         ctx,
         profile_id,
-        &run.id,
-        &owner,
         &current,
-        updated,
-        course_keyword,
-        warnings,
-        ctx.now(),
+        Handoff {
+            run_id: &run.id,
+            owner: &owner,
+            challenge: updated,
+            course_keyword,
+            warnings,
+            now: ctx.now(),
+        },
     )
 }
 
@@ -1315,7 +1354,7 @@ fn create_work_challenge(
         })),
         assets: Vec::new(),
     };
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let mut challenges = Challenges::new(&mut ctx.store, &services.secrets);
     let challenge = challenges.create(
         NewChallenge {
@@ -1360,7 +1399,7 @@ fn release_and_get(
     challenge_id: &str,
     now: i64,
 ) -> Result<Challenge, KernelError> {
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let secrets = std::sync::Arc::clone(&services.secrets);
     let mut challenges = Challenges::new(&mut ctx.store, &secrets);
     challenges.release_lease(challenge_id, SOLVER_NAME, now)?;
@@ -1377,7 +1416,7 @@ fn reject_and_get(
     challenge_id: &str,
     now: i64,
 ) -> Result<Challenge, KernelError> {
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let secrets = std::sync::Arc::clone(&services.secrets);
     let mut challenges = Challenges::new(&mut ctx.store, &secrets);
     challenges.reject(challenge_id, SOLVER_NAME, now, DEFAULT_MAX_ATTEMPTS)?;
@@ -1390,7 +1429,7 @@ fn reject_and_get(
 }
 
 fn complete_challenge(ctx: &mut Context, challenge_id: &str, now: i64) -> Result<(), KernelError> {
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let secrets = std::sync::Arc::clone(&services.secrets);
     let mut challenges = Challenges::new(&mut ctx.store, &secrets);
     challenges.complete(challenge_id, SOLVER_NAME, now)?;
@@ -1403,7 +1442,7 @@ fn current_challenge_for_run(
     profile_id: i64,
 ) -> Result<Option<Challenge>, KernelError> {
     let now = ctx.now();
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let secrets = std::sync::Arc::clone(&services.secrets);
     let challenges = Challenges::new(&mut ctx.store, &secrets);
     let open = challenges.list_open(Some(profile_id), Some(run_id), now)?;
@@ -1511,18 +1550,29 @@ fn rerun_next(course_keyword: &str, index: u32, class_id: &str) -> NextStep {
     NextStep::Command { command }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct Handoff<'a> {
+    run_id: &'a str,
+    owner: &'a str,
+    challenge: Option<Challenge>,
+    course_keyword: &'a str,
+    warnings: Vec<String>,
+    now: i64,
+}
+
 fn finalize_handoff(
     ctx: &mut Context,
     profile_id: i64,
-    run_id: &str,
-    owner: &str,
     prepared: &Prepared,
-    challenge: Option<Challenge>,
-    course_keyword: &str,
-    warnings: Vec<String>,
-    now: i64,
+    handoff: Handoff<'_>,
 ) -> Result<WriteResult, KernelError> {
+    let Handoff {
+        run_id,
+        owner,
+        challenge,
+        course_keyword,
+        warnings,
+        now,
+    } = handoff;
     let rerun = rerun_next(
         course_keyword,
         prepared.target.index,
@@ -1556,16 +1606,18 @@ fn finalize_handoff(
         prepared,
         run_id,
         now,
-        event.seq,
-        WriteStatus::ChallengeRequired,
-        (
-            WriteVerificationState::Pending,
-            "platform:challenge_pending",
-        ),
-        WriteIntentState::Intent,
-        challenge_response,
-        Some(rerun),
-        warnings,
+        SubmitResultFields {
+            cursor: event.seq,
+            status: WriteStatus::ChallengeRequired,
+            verification: (
+                WriteVerificationState::Pending,
+                "platform:challenge_pending",
+            ),
+            intent_state: WriteIntentState::Intent,
+            challenge: challenge_response,
+            next: Some(rerun),
+            warnings,
+        },
     );
     let result_json = serialize_result(&result)?;
     let update = RunUpdate {
@@ -1590,16 +1642,11 @@ fn finalize_handoff(
 }
 
 /// 对已存在的写意图做只读处理：confirmed 直接返回原结果；其它状态不发写请求。
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn reconcile_existing_intent(
     ctx: &mut Context,
     platform: &Platform,
     profile_id: i64,
     course_keyword: &str,
-    _course: &Course,
-    _index: u32,
-    _business_key: &str,
-    _answer_digest: &str,
     intent: WriteIntent,
 ) -> Result<WriteResult, KernelError> {
     if let Some(result) = stored_result_if_confirmed(ctx, &intent)? {
@@ -1774,15 +1821,17 @@ async fn reconcile_known_intent(
                 prepared,
                 &run.id,
                 now,
-                cursor,
-                WriteStatus::Rejected,
-                (WriteVerificationState::Rejected, "platform:submit_rejected"),
-                WriteIntentState::Failed,
-                None,
-                Some(NextStep::Fix {
-                    hint: "修正答案后重新运行 xxt homework submit".to_string(),
-                }),
-                vec!["平台曾拒绝该提交，未重放写请求".to_string()],
+                SubmitResultFields {
+                    cursor,
+                    status: WriteStatus::Rejected,
+                    verification: (WriteVerificationState::Rejected, "platform:submit_rejected"),
+                    intent_state: WriteIntentState::Failed,
+                    challenge: None,
+                    next: Some(NextStep::Fix {
+                        hint: "修正答案后重新运行 xxt homework submit".to_string(),
+                    }),
+                    warnings: vec!["平台曾拒绝该提交，未重放写请求".to_string()],
+                },
             ))
         }
         (WriteIntentState::Confirmed, ReadonlyVerdict::Pending) => {
@@ -1798,13 +1847,15 @@ async fn reconcile_known_intent(
                 prepared,
                 &run.id,
                 now,
-                cursor,
-                WriteStatus::AlreadySubmitted,
-                (WriteVerificationState::Submitted, "write_intent:confirmed"),
-                WriteIntentState::Confirmed,
-                None,
-                None,
-                vec!["业务键已确认提交，未再次发出写请求".to_string()],
+                SubmitResultFields {
+                    cursor,
+                    status: WriteStatus::AlreadySubmitted,
+                    verification: (WriteVerificationState::Submitted, "write_intent:confirmed"),
+                    intent_state: WriteIntentState::Confirmed,
+                    challenge: None,
+                    next: None,
+                    warnings: vec!["业务键已确认提交，未再次发出写请求".to_string()],
+                },
             ))
         }
     }
@@ -1848,13 +1899,15 @@ fn confirm_reconciled(
         prepared,
         &current.id,
         now,
-        event.seq,
-        WriteStatus::AlreadySubmitted,
-        (WriteVerificationState::Submitted, source),
-        WriteIntentState::Confirmed,
-        None,
-        None,
-        vec!["只读回查确认已提交，未重放写请求".to_string()],
+        SubmitResultFields {
+            cursor: event.seq,
+            status: WriteStatus::AlreadySubmitted,
+            verification: (WriteVerificationState::Submitted, source),
+            intent_state: WriteIntentState::Confirmed,
+            challenge: None,
+            next: None,
+            warnings: vec!["只读回查确认已提交，未重放写请求".to_string()],
+        },
     );
     let result_json = serialize_result(&result)?;
     let checkpoint = if prepared.form.fields.is_empty() {
@@ -1923,13 +1976,15 @@ fn unknown_reconciled(
         prepared,
         &current.id,
         now,
-        event.seq,
-        WriteStatus::Unknown,
-        (WriteVerificationState::Unknown, source),
-        WriteIntentState::Unknown,
-        None,
-        Some(next),
-        vec!["只读回查未确认提交；不重放写请求".to_string()],
+        SubmitResultFields {
+            cursor: event.seq,
+            status: WriteStatus::Unknown,
+            verification: (WriteVerificationState::Unknown, source),
+            intent_state: WriteIntentState::Unknown,
+            challenge: None,
+            next: Some(next),
+            warnings: vec!["只读回查未确认提交；不重放写请求".to_string()],
+        },
     );
     let result_json = serialize_result(&result)?;
     let update = terminal_update(
@@ -1984,7 +2039,7 @@ pub async fn resume_submit_run_for_profile(
     if run.kind != RunKind::Submit {
         return Err(KernelError::invalid_args("该 run 不是 submit run"));
     }
-    let ctx_services = ctx.require_services()?;
+    let ctx_services = crate::services::require_services(ctx)?;
     let platform = std::sync::Arc::clone(&ctx_services.platform);
     let checkpoint = checkpoint_fields(&run)?;
     let target = checkpoint

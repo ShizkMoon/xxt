@@ -13,7 +13,6 @@ use xxt_core::contract::v2::{
     question_set_digest, AnswerSet, ErrorCode, JobStatus, NextStep, PauseKind, ValidatedAnswer,
 };
 
-use super::tx as study_tx;
 use crate::chaoxing::Platform;
 use crate::kernel::cas::Cas;
 use crate::kernel::dispatcher::Context;
@@ -27,11 +26,14 @@ use crate::kernel::store::{
     NewWriteIntent, RunKind, RunState as StoreRunState, WaitingReason,
     WriteIntentState as StoreIntentState,
 };
-use crate::packs::answer::{
-    answer_error, fill_form, fill_form_with_embeds, pending_artifacts, resolve_or_upload_artifact,
-    ArtifactAccess, UploadedArtifactRecord,
+use crate::packs::shared::artifact::{
+    pending_artifacts, resolve_or_upload_artifact, ArtifactAccess, UploadTarget,
+    UploadedArtifactRecord,
 };
-use crate::packs::library::build_question_set;
+use crate::packs::shared::form::{fill_form, fill_form_with_embeds};
+use crate::packs::shared::question::build_question_set;
+use crate::packs::shared::tx as study_tx;
+use crate::packs::shared::validation::answer_error;
 use crate::proto::endpoints;
 use crate::proto::model::{SubmitOutcome, ValidationStatus};
 
@@ -43,7 +45,7 @@ use super::state::{
 use super::worker::{
     await_with_lease, bound_challenge_pending, card_matches, cards_for_task_point, is_lease_lost,
     is_lease_storage_unavailable, job_status, map_run_error, quiz_dowork_url, LeaseHeartbeat,
-    StudyOptions,
+    RunHandle, StudyOptions,
 };
 
 struct PreparedAnswer {
@@ -75,7 +77,7 @@ pub(crate) async fn submit_study_answer(
 ) -> Result<JobStatus, KernelError> {
     let prepared = prepare_answer(ctx, profile_id, run_id, answers, claim_token)?;
     let mut prepared = prepared;
-    let services = match ctx.require_services() {
+    let services = match crate::services::require_services(ctx) {
         Ok(services) => services,
         Err(err) => return fail_prepared(ctx, profile_id, run_id, &prepared, err),
     };
@@ -239,20 +241,21 @@ pub(crate) async fn submit_study_answer(
                 if let Err(err) = lease.heartbeat() {
                     return fail_prepared(ctx, profile_id, run_id, &prepared, err);
                 }
-                let uploaded = await_with_lease(
-                    &lease,
-                    resolve_or_upload_artifact(
-                        platform.as_ref(),
-                        &mut ctx.store,
+                let uploaded = {
+                    let mut target = UploadTarget {
+                        platform: platform.as_ref(),
+                        store: &mut ctx.store,
                         profile_id,
-                        &upload_page.upload,
-                        &upload_page.url,
-                        item,
-                        &mut records,
-                        &access,
-                    ),
-                )
-                .await;
+                        upload: &upload_page.upload,
+                        referer: &upload_page.url,
+                        access: &access,
+                    };
+                    await_with_lease(
+                        &lease,
+                        resolve_or_upload_artifact(&mut target, item, &mut records),
+                    )
+                    .await
+                };
                 match uploaded {
                     Ok(Ok(embed)) => {
                         embeds.insert((item.owner.clone(), item.slot), embed);
@@ -803,23 +806,67 @@ fn recover_commit_pass_unknown(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn wait_prepared(
-    ctx: &mut Context,
-    run_id: &str,
-    prepared: &PreparedAnswer,
+struct WaitPrepared<'a> {
     reason: PauseKind,
     not_before: Option<i64>,
     cause: Option<WaitingCause>,
     phase: StudyPhase,
-    intent: Option<(StoreIntentState, Option<&str>)>,
-    challenge: Option<&super::tx::AntispiderPlan>,
+    intent: Option<(StoreIntentState, Option<&'a str>)>,
+    challenge: Option<&'a study_tx::AntispiderPlan>,
+}
+
+impl<'a> WaitPrepared<'a> {
+    fn new(reason: PauseKind, phase: StudyPhase) -> Self {
+        Self {
+            reason,
+            not_before: None,
+            cause: None,
+            phase,
+            intent: None,
+            challenge: None,
+        }
+    }
+
+    fn with_not_before(mut self, not_before: Option<i64>) -> Self {
+        self.not_before = not_before;
+        self
+    }
+
+    fn with_cause(mut self, cause: WaitingCause) -> Self {
+        self.cause = Some(cause);
+        self
+    }
+
+    fn with_intent(mut self, intent: Option<(StoreIntentState, Option<&'a str>)>) -> Self {
+        self.intent = intent;
+        self
+    }
+
+    fn with_challenge(mut self, challenge: &'a study_tx::AntispiderPlan) -> Self {
+        self.challenge = Some(challenge);
+        self
+    }
+}
+
+fn wait_prepared(
+    ctx: &mut Context,
+    run_id: &str,
+    prepared: &PreparedAnswer,
+    opts: WaitPrepared<'_>,
 ) -> Result<JobStatus, KernelError> {
+    let WaitPrepared {
+        reason,
+        not_before,
+        cause,
+        phase,
+        intent,
+        challenge,
+    } = opts;
     let profile_id = prepared.profile_id;
     let mut state = prepared.state.clone();
     state.phase = phase;
     let text = state.encode()?;
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let secrets = Arc::clone(&services.secrets);
     let now = ctx.now();
     let tx = ctx.store.begin_immediate()?;
@@ -836,7 +883,7 @@ fn wait_prepared(
         )?;
     }
     let pending_challenge = if reason == PauseKind::Captcha {
-        super::tx::ensure_bound_challenge_in_tx(
+        crate::packs::shared::tx::ensure_bound_challenge_in_tx(
             &ctx.store, &tx, &secrets, profile_id, run_id, challenge, now,
         )?
     } else {
@@ -869,7 +916,7 @@ fn wait_prepared(
         now,
     )?;
     if let Some(challenge) = pending_challenge {
-        let event = super::tx::challenge_pending_event(&challenge);
+        let event = crate::packs::shared::tx::challenge_pending_event(&challenge);
         append_in_tx(
             &tx,
             profile_id,
@@ -890,7 +937,7 @@ fn wait_quiz(
     reason: PauseKind,
     phase: StudyPhase,
 ) -> Result<JobStatus, KernelError> {
-    wait_prepared(ctx, run_id, p, reason, None, None, phase, None, None)
+    wait_prepared(ctx, run_id, p, WaitPrepared::new(reason, phase))
 }
 
 fn wait_rate(
@@ -904,12 +951,7 @@ fn wait_rate(
         ctx,
         run_id,
         p,
-        PauseKind::Rate,
-        Some(not_before),
-        None,
-        phase,
-        None,
-        None,
+        WaitPrepared::new(PauseKind::Rate, phase).with_not_before(Some(not_before)),
     )
 }
 
@@ -923,7 +965,12 @@ fn wait_intent(
     intent: Option<(StoreIntentState, Option<&str>)>,
 ) -> Result<JobStatus, KernelError> {
     wait_prepared(
-        ctx, run_id, p, reason, not_before, None, phase, intent, None,
+        ctx,
+        run_id,
+        p,
+        WaitPrepared::new(reason, phase)
+            .with_not_before(not_before)
+            .with_intent(intent),
     )
 }
 
@@ -957,12 +1004,9 @@ fn wait_rejected(
         ctx,
         run_id,
         p,
-        PauseKind::Answer,
-        None,
-        Some(WaitingCause::Rejected),
-        StudyPhase::QuizWait,
-        Some((StoreIntentState::Failed, Some(response_ref))),
-        None,
+        WaitPrepared::new(PauseKind::Answer, StudyPhase::QuizWait)
+            .with_cause(WaitingCause::Rejected)
+            .with_intent(Some((StoreIntentState::Failed, Some(response_ref)))),
     )
 }
 
@@ -970,18 +1014,13 @@ fn wait_challenge(
     ctx: &mut Context,
     run_id: &str,
     p: &PreparedAnswer,
-    plan: &super::tx::AntispiderPlan,
+    plan: &crate::packs::shared::tx::AntispiderPlan,
 ) -> Result<JobStatus, KernelError> {
     wait_prepared(
         ctx,
         run_id,
         p,
-        PauseKind::Captcha,
-        None,
-        None,
-        StudyPhase::QuizCaptcha,
-        None,
-        Some(plan),
+        WaitPrepared::new(PauseKind::Captcha, StudyPhase::QuizCaptcha).with_challenge(plan),
     )
 }
 
@@ -993,10 +1032,16 @@ async fn plan_captcha_challenge(
     run_id: &str,
     task_point_key: &str,
     lease: &LeaseHeartbeat,
-) -> Result<super::tx::AntispiderPlan, KernelError> {
+) -> Result<crate::packs::shared::tx::AntispiderPlan, KernelError> {
     await_with_lease(
         lease,
-        super::tx::plan_antispider_challenge(ctx, platform, profile_id, run_id, task_point_key),
+        crate::packs::shared::tx::plan_antispider_challenge(
+            ctx,
+            platform,
+            profile_id,
+            run_id,
+            task_point_key,
+        ),
     )
     .await?
 }
@@ -1396,16 +1441,18 @@ pub(super) async fn reconcile_waiting_unknown_quiz(
 /// “提交 POST 后结果未知或 commit_pass 事务失败（含旧版本遗留 phase=failed）”做只读
 /// 卡片对账：确认通过才完成，明确未通过才回落 waiting(answer,cause=reconciled)，
 /// 无法判读则放回等待，绝不重放旧写。
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn reconcile_running_unknown_quiz(
     ctx: &mut Context,
-    platform: &Platform,
-    profile_id: i64,
-    run_id: &str,
-    owner: &str,
-    lease: &LeaseHeartbeat,
+    run: &RunHandle<'_>,
     state: &mut StudyState,
 ) -> Result<JobStatus, KernelError> {
+    let &RunHandle {
+        platform,
+        profile_id,
+        run_id,
+        owner,
+        lease,
+    } = run;
     if !quiz_submit_unknown(ctx, profile_id, state)? {
         return job_status(ctx, profile_id, run_id);
     }
@@ -1544,7 +1591,7 @@ pub(super) async fn reconcile_running_unknown_quiz(
         }
         None => {
             let now = ctx.now();
-            super::tx::wait_captcha_quiet(&mut ctx.store, run_id, owner, now)?;
+            crate::packs::shared::tx::wait_captcha_quiet(&mut ctx.store, run_id, owner, now)?;
             job_status(ctx, profile_id, run_id)
         }
     }
@@ -1701,7 +1748,7 @@ async fn reconcile_quiz_unknown(
     ) {
         return job_status(ctx, profile_id, run_id);
     }
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let platform = Arc::clone(&services.platform);
     let index = state.current;
     let point = state

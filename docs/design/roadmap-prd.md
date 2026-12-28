@@ -61,4 +61,4 @@
 
 - 2026-12-08：R3 定稿（Agent-first 契约重写）。
 - 2026-12-21：实现后变更，29 条命令、9 表、33 错误码、Document / Reading 上报、题型 19、`audio_mode=transcribe`、checkin 三命令、`homework.result`、antispider、`xxt mcp`、cookie 导入、D60 等陆续落地（历史状态，已被 v2 文档取代）。
-- 2026-12-22：当前 30 条 Agent 命令、`homework.result`、MCP、通用 antispider、旧 quiz checkpoint 迁移 CAS、worker 租约重新观察、`[study.video]` 默认 `fast`、D60 / cookie 导入 / 纯读 challenge / Docker 实机验证等同步；测试计数改由 [implementation-status.md](implementation-status.md) 占位，待协调者全量门禁回填。
+- 2026-12-22：当前 30 条 Agent 命令、`homework.result`、MCP、通用 antispider、旧 quiz checkpoint 迁移 CAS、worker 租约重新观察、`[study.video]` 默认 `fast`、D60 / cookie 导入 / 纯读 challenge / Docker 实机验证等同步；测试计数与质量门禁统一由 [implementation-status.md](implementation-status.md) 维护。

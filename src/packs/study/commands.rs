@@ -26,12 +26,12 @@ use crate::kernel::store::runs::{run_for_profile_in, run_in, update_run_if_state
 use crate::kernel::store::{
     Run, RunKind as StoreRunKind, RunState as StoreRunState, WaitingReason,
 };
-use crate::packs::library::common::resolve_course_selector;
+use crate::packs::shared::course::resolve_course_selector;
 
 use super::quiz::{resume_study_run, submit_study_answer};
 use super::state::{has_valid_claim, quiz_policy, random_token_hex, QuizAssetSource, StudyState};
-use super::tx as study_tx;
 use super::worker::{job_status, map_run_error, run_study_with, StudyOptions};
+use crate::packs::shared::tx as study_tx;
 
 /// `xxt study start [course] [--course-id id] [--clazzid id] [--input answers.json|--detach]` 的参数。
 ///
@@ -224,7 +224,7 @@ async fn start_async(
     let profile_id = ctx
         .profile_id()
         .ok_or_else(|| KernelError::profile_required("study.start"))?;
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let platform = Arc::clone(&services.platform);
     let course = resolve_course_selector(
         &platform,
@@ -645,7 +645,7 @@ async fn files_async(
     let profile_id = ctx
         .profile_id()
         .ok_or_else(|| KernelError::profile_required("study.files"))?;
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let platform = Arc::clone(&services.platform);
     let run = Runs::new(&mut ctx.store, &ctx.config.notify)
         .get_for_profile(profile_id, &args.run)
@@ -696,7 +696,7 @@ async fn files_async(
                         },
                         filename: source.filename.clone(),
                     };
-                    let asset = crate::packs::library::assets::materialize_asset(
+                    let asset = crate::packs::shared::media::materialize_asset(
                         ctx, &platform, profile_id, &asset_ref, local,
                     )
                     .await?;

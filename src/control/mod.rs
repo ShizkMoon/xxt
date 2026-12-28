@@ -1,7 +1,7 @@
 //! v2 通用控制包（设计 `ai-core-architecture-proposal.md` §5.5–§5.8、§6 行 19–21 / 26、§7.2、
 //! §7.4、§11）：`run.status`、`run.resume`、`events.wait`、`temp.clean` 与隐藏 `__worker`。
 //!
-//! 这些命令由内核 / surface 提供，不隶属于某个学习能力包；放在 `packs::control` 作为统一
+//! 这些命令由内核 / surface 提供，不隶属于某个学习能力包；放在 `control` 作为统一
 //! 注册与 helper 入口，复用 `kernel::{runs,events,temp,store}` 与各 pack 的执行器：
 //! - `status`：单 run 读 `job-status`；不带 run 时给出该 profile 的分页 run 列表；
 //! - `resume`：按设计只推进可恢复状态，调用 library / study / answer 的续跑函数；

@@ -1,12 +1,14 @@
 //! `course.*` 四条命令：列表、合并详情、资料列表、资料物化。
 
 use super::assets::{create_materialize_run, materialize_sync, MaterializeTask};
-use super::common::{course_keyword, optional_clazzid, resolve_course, resolve_material_id};
-use super::pagination::paginate;
 use crate::kernel::command::{BoxFuture, Command, CommandMeta, TypedCommand};
 use crate::kernel::dispatcher::Context;
 use crate::kernel::error::KernelError;
 use crate::kernel::registry::Registry;
+use crate::packs::shared::course::{
+    course_keyword, optional_clazzid, resolve_course, resolve_material_id,
+};
+use crate::packs::shared::pagination::paginate;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use xxt_core::contract::v2::manifest::{Effect, PauseKind, Scope};
@@ -44,7 +46,7 @@ macro_rules! read_handler {
                 let mut retry_allowed = true;
                 loop {
                     let result = $op(ctx, registry, args.clone()).await;
-                    match crate::kernel::read_challenge::finish_read(
+                    match crate::packs::shared::read_challenge::finish_read(
                         ctx,
                         $id,
                         result,
@@ -52,10 +54,12 @@ macro_rules! read_handler {
                     )
                     .await?
                     {
-                        crate::kernel::read_challenge::ReadFinish::Output(output) => {
+                        crate::packs::shared::read_challenge::ReadFinish::Output(output) => {
                             return Ok(output);
                         }
-                        crate::kernel::read_challenge::ReadFinish::Retry => retry_allowed = false,
+                        crate::packs::shared::read_challenge::ReadFinish::Retry => {
+                            retry_allowed = false
+                        }
                     }
                 }
             })
@@ -123,7 +127,7 @@ async fn list_async(
     let profile_id = ctx
         .profile_id()
         .ok_or_else(|| KernelError::profile_required("course.list"))?;
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let schedule = services
         .platform
         .schedule(&mut ctx.store, profile_id)
@@ -163,7 +167,7 @@ async fn show_async(
         .ok_or_else(|| KernelError::profile_required("course.show"))?;
     let keyword = course_keyword(&args.course)?;
     let clazzid = optional_clazzid(args.clazzid);
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let course = resolve_course(
         &services.platform,
         &mut ctx.store,
@@ -221,7 +225,7 @@ async fn materials_async(
         .ok_or_else(|| KernelError::profile_required("course.materials"))?;
     let keyword = course_keyword(&args.course)?;
     let clazzid = optional_clazzid(args.clazzid);
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let course = resolve_course(
         &services.platform,
         &mut ctx.store,

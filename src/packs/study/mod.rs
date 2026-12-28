@@ -5,14 +5,12 @@
 //! - `state`：`StudyState` checkpoint 形状、任务点类型与 quiz 策略（纯函数）；
 //! - `worker`：`run_study` 执行器（视频/音频上报链、文档/阅读 fail-closed、quiz 物化）；
 //! - `quiz`：`study.answer` 提交状态机、`failed(WriteUnknown)` 只读回查；
-//! - `tx`：状态迁移与事件同事务的写辅助；
 //! - `commands`：六条命令的 manifest 定义与 handler。
 
 mod captcha;
 pub mod commands;
 pub mod quiz;
 pub mod state;
-pub mod tx;
 pub mod worker;
 
 use crate::kernel::command::Command;

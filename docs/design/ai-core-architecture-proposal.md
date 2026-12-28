@@ -1,7 +1,7 @@
 # xxt 架构方案 v2：AI 核心、服务化与多端
 
 - 日期：2026-12-21。状态：方案定稿 v2，取代本文件 2026-12-19 的 v1；已回写 [architecture.md](architecture.md) 与 [implementation-status.md](implementation-status.md)。本文件保留设计契约、关键理由、不可逆边界与验收门槛；与源码不一致处以源码与现行实现文档为准。
-- 基线：代码 `main` 309808f（审计时全量测试通过；测试计数不在此处固化，以 [implementation-status.md](implementation-status.md) 占位为准）；v1 提案提交 182e3b4。
+- 基线：代码 `main` 309808f（审计时全量测试通过；当前测试计数与门禁以 [implementation-status.md](implementation-status.md) 为准）；v1 提案提交 182e3b4。
 
 ## 1 结论
 
@@ -55,7 +55,7 @@
 
 ### 4.1 模块与方向规则
 
-- 依赖方向单向：`xxt-core` 无 I/O 依赖；`proto` 不依赖 `kernel` / `packs` / `serve`；`kernel` 不依赖 `packs` / `chaoxing` / `serve`；`packs` 只经 `Context` 读写、互不 import；`serve` / `mcp` 复用同一 dispatcher 与 `RemoteClient`，无第二套命令实现；`agent` 不直连平台、不写库。
+- 依赖方向单向：`xxt-core` 无 I/O 依赖；`proto` 不依赖 `kernel` / `packs` / `serve`；`kernel` 不依赖 `packs` / `chaoxing` / `serve` / `control` / `services`；`packs` 经 `Context` 与 `packs/shared` 共享代码，各能力包互不 import；控制面在顶层 `control`，运行时服务在 `services`；`serve` / `mcp` 复用同一 dispatcher 与 `RemoteClient`，无第二套命令实现；`agent` 不直连平台、不写库。
 - 模块表与请求路径见 [architecture.md §1](architecture.md)；核心是 thin orchestrator：dispatcher 按 manifest 分发，业务在 `packs` / `kernel`。
 
 ### 4.2 两种模式与跨端同构
@@ -156,7 +156,7 @@
 
 - 离线：fixture / fake / replay transport / 脚本化 HTTP mock；每个 MUST 有可观察验收与测试；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --no-fail-fast` 通过。
 - 真账号纪律沿用 roadmap §12.3：dry-run 先行、低风险单课、一次一个变量、写后 24 h 回查、9010 即停、写请求不重放、验收留档。
-- 真实账号证据与未验证项集中记在 [implementation-status.md](implementation-status.md)；测试总数与逐目标计数由其占位，待协调者全量门禁回填。
+- 真实账号证据、未验证项、质量门禁与逐目标测试计数集中记在 [implementation-status.md](implementation-status.md)。
 
 ### 7.3 定案与未决
 

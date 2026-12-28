@@ -11,7 +11,7 @@ use crate::kernel::dispatcher::Context;
 use crate::kernel::error::KernelError;
 use crate::kernel::registry::Registry;
 use crate::kernel::runs::{job_status_from_run, Runs};
-use crate::packs::library::pagination::paginate;
+use crate::packs::shared::pagination::paginate;
 
 /// `xxt run status [<run>]` 的参数。带 `run` 时忽略分页字段（给了即报参数错误）。
 #[derive(Debug, Clone, Deserialize, JsonSchema)]

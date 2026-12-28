@@ -365,15 +365,15 @@ async fn process_claim<A: AgentPort, C: Future<Output = ()> + Send>(
                 return failed_outcome(options, run_id, err.error_code());
             }
         };
-    let inner = attempt_claim(
+    let inner = attempt_claim(AttemptClaim {
         options,
         port,
-        &claim,
-        &workspace_path,
-        lease.task_deadline_unix,
+        claim: &claim,
+        workspace: &workspace_path,
+        task_deadline_unix: lease.task_deadline_unix,
         deadline,
         cancel,
-    )
+    })
     .await;
     let (pass, cancelled, needs_release) = match inner {
         Ok(SubmitStatus::Done) => (
@@ -434,16 +434,28 @@ fn status_to_submit(status: &JobStatus) -> SubmitStatus {
         }),
     }
 }
-#[allow(clippy::too_many_arguments)]
-async fn attempt_claim<A: AgentPort, C: Future<Output = ()> + Send>(
-    options: &AgentOptions,
-    port: &mut A,
-    claim: &Claim,
-    workspace: &std::path::Path,
+struct AttemptClaim<'a, A, C> {
+    options: &'a AgentOptions,
+    port: &'a mut A,
+    claim: &'a Claim,
+    workspace: &'a std::path::Path,
     task_deadline_unix: i64,
     deadline: tokio::time::Instant,
-    cancel: &mut Pin<Box<C>>,
+    cancel: &'a mut Pin<Box<C>>,
+}
+
+async fn attempt_claim<A: AgentPort, C: Future<Output = ()> + Send>(
+    attempt: AttemptClaim<'_, A, C>,
 ) -> Result<SubmitStatus, AgentError> {
+    let AttemptClaim {
+        options,
+        port,
+        claim,
+        workspace,
+        task_deadline_unix,
+        deadline,
+        cancel,
+    } = attempt;
     write_question_set(workspace, &claim.question_set)?;
     write_answer_schema(workspace, &claim.answer_schema)?;
     let manifest = cancellable(port.files(claim.run.clone()), cancel)

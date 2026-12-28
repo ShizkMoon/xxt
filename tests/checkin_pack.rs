@@ -22,12 +22,11 @@ use xxt::kernel::error::{ErrorCode, KernelError};
 use xxt::kernel::gate::{AuthorizedRequest, Budget, Gate};
 use xxt::kernel::registry::Registry;
 use xxt::kernel::secrets::Secrets;
-use xxt::kernel::services::RuntimeServices;
+use xxt::services::RuntimeServices;
 use xxt::kernel::solver::SolverChain;
 use xxt::kernel::store::{CaptchaPurpose, CaptchaState, NewProfile, Profile, Store};
 use xxt::kernel::temp::TempRoot;
 use xxt::kernel::FixedClock;
-use xxt::packs;
 use xxt::proto::endpoints;
 use xxt::proto::session::CookieJar;
 use xxt::proto::transport::{BinaryRequest, BinaryResponse, Method, Request as ProtoRequest, Response};
@@ -129,7 +128,7 @@ async fn invoke(env: &Env, profile_id: Option<i64>, command: &str, args: Value) 
     let mut ctx = env.context(1_760_000_000);
     let mut request = CommandRequest::new(command, args, InvocationSource::Local);
     if let Some(id) = profile_id { request = request.with_profile(id); }
-    Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap()).invoke(&mut ctx, request).await
+    Dispatcher::new(Registry::builtin_with(xxt::commands()).unwrap()).invoke(&mut ctx, request).await
 }
 fn list_args() -> Value { json!({ "course_id": COURSE, "class_id": CLASS }) }
 fn answer_args(active_id: &str) -> Value { json!({ "course_id": COURSE, "class_id": CLASS, "active_id": active_id }) }

@@ -36,7 +36,7 @@ use crate::kernel::runs::{
 };
 use crate::kernel::store::{CaptchaState, Run, RunKind, RunState, Store, WaitingReason};
 use crate::kernel::Clock;
-use crate::packs::library::build_question_set;
+use crate::packs::shared::question::build_question_set;
 use crate::proto::endpoints::{self, MediaLogPrefix};
 use crate::proto::media::parse_report;
 use crate::proto::model::{CardAttachment, Course, JobOutcome};
@@ -49,7 +49,7 @@ use super::state::{
     QuizAssetSource, QuizState, StudyPhase, StudyState, TaskBlockReason, TaskKind, TaskPoint,
     TaskStatus, DEFAULT_ISDRAG, DEFAULT_MEDIA_PREFIX, MAX_MEDIA_REPORTS, MAX_TASK_RECOVERIES,
 };
-use super::tx;
+use crate::packs::shared::tx;
 
 /// 风控/限流没有给出 `until` 时的回退等待秒数。
 const RISK_WAIT_FALLBACK_SECS: i64 = 60;
@@ -253,6 +253,16 @@ impl StudyOptions {
 }
 
 /// `run_study`：以默认选项推进一个 study run；供 `__worker`、serve supervisor 与测试调用。
+/// worker 推进循环内重复使用的身份与依赖；拆分参数用。
+#[derive(Clone, Copy)]
+pub(super) struct RunHandle<'a> {
+    pub(super) platform: &'a Platform,
+    pub(super) profile_id: i64,
+    pub(super) run_id: &'a str,
+    pub(super) owner: &'a str,
+    pub(super) lease: &'a LeaseHeartbeat,
+}
+
 pub async fn run_study(
     ctx: &mut Context,
     profile_id: i64,
@@ -271,7 +281,7 @@ pub async fn run_study_with(
     owner: &str,
     options: &StudyOptions,
 ) -> Result<JobStatus, KernelError> {
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let platform = Arc::clone(&services.platform);
     let mut pending_answers = options.answers.clone();
 
@@ -386,11 +396,16 @@ pub async fn run_study_with(
     let mut state = StudyState::from_run(&run)?;
     state.migrate_legacy_quiz(&Cas::new(ctx.temp.clone()), profile_id)?;
     let lease = LeaseHeartbeat::new(ctx, run_id, owner)?;
+    let run = RunHandle {
+        platform: platform.as_ref(),
+        profile_id,
+        run_id,
+        owner,
+        lease: &lease,
+    };
     if state.quiz.is_some() && quiz_submit_unknown(ctx, profile_id, &state)? {
-        return crate::packs::study::quiz::reconcile_running_unknown_quiz(
-            ctx, &platform, profile_id, run_id, owner, &lease, &mut state,
-        )
-        .await;
+        return crate::packs::study::quiz::reconcile_running_unknown_quiz(ctx, &run, &mut state)
+            .await;
     }
     let mut skipped_since_persist = false;
 
@@ -402,10 +417,7 @@ pub async fn run_study_with(
                     persist_state(ctx, run_id, owner, &state)?;
                 }
                 Err(err) => {
-                    return settle_error(
-                        ctx, &platform, profile_id, run_id, owner, &lease, &state, err,
-                    )
-                    .await;
+                    return settle_error(ctx, &run, &state, err).await;
                 }
             }
         }
@@ -441,11 +453,7 @@ pub async fn run_study_with(
         }
         match point.kind {
             TaskKind::Video | TaskKind::Audio => {
-                match advance_media(
-                    ctx, &platform, profile_id, run_id, owner, &lease, &mut state, options,
-                )
-                .await
-                {
+                match advance_media(ctx, &run, &mut state, options).await {
                     Ok(MediaStep::Passed) => continue,
                     Ok(MediaStep::Paused(status)) => return Ok(status),
                     Ok(MediaStep::Retry) => {
@@ -455,19 +463,12 @@ pub async fn run_study_with(
                         continue;
                     }
                     Err(err) => {
-                        return settle_error(
-                            ctx, &platform, profile_id, run_id, owner, &lease, &state, err,
-                        )
-                        .await;
+                        return settle_error(ctx, &run, &state, err).await;
                     }
                 }
             }
             TaskKind::Quiz => {
-                match advance_quiz(
-                    ctx, &platform, profile_id, run_id, owner, &lease, &mut state,
-                )
-                .await
-                {
+                match advance_quiz(ctx, &run, &mut state).await {
                     Ok(QuizStep::Wait(status)) => {
                         if status.waiting_reason == Some(PauseKind::Answer) {
                             if let Some(answers) = pending_answers.take() {
@@ -492,19 +493,12 @@ pub async fn run_study_with(
                         return Ok(status);
                     }
                     Err(err) => {
-                        return settle_error(
-                            ctx, &platform, profile_id, run_id, owner, &lease, &state, err,
-                        )
-                        .await;
+                        return settle_error(ctx, &run, &state, err).await;
                     }
                 }
             }
             TaskKind::Document | TaskKind::Reading => {
-                match advance_task_job(
-                    ctx, &platform, profile_id, run_id, owner, &lease, &mut state, options,
-                )
-                .await
-                {
+                match advance_task_job(ctx, &run, &mut state, options).await {
                     Ok(JobStep::Passed) => continue,
                     Ok(JobStep::Paused(status)) => return Ok(status),
                     Ok(JobStep::Retry) => {
@@ -514,10 +508,7 @@ pub async fn run_study_with(
                         continue;
                     }
                     Err(err) => {
-                        return settle_error(
-                            ctx, &platform, profile_id, run_id, owner, &lease, &state, err,
-                        )
-                        .await;
+                        return settle_error(ctx, &run, &state, err).await;
                     }
                 }
             }
@@ -553,7 +544,6 @@ enum JobStep {
     Retry,
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn discover(
     ctx: &mut Context,
     platform: &Platform,
@@ -880,19 +870,21 @@ enum CaptchaRecovery {
 
 /// 9010/标记 403 的统一严格恢复：记观测摘要、取图建/复用 challenge（失败不进空 waiting），
 /// 配置了自动 solver 时尝试作答；成功只返回可重试标记，由上层重新只读观测后再决定是否新请求。
-#[allow(clippy::too_many_arguments)]
 async fn recover_from_captcha(
     ctx: &mut Context,
-    platform: &Platform,
-    profile_id: i64,
-    run_id: &str,
-    owner: &str,
-    lease: &LeaseHeartbeat,
+    run: &RunHandle<'_>,
     state: &mut StudyState,
     index: usize,
     observation: String,
     options: &StudyOptions,
 ) -> Result<CaptchaRecovery, KernelError> {
+    let &RunHandle {
+        platform: _,
+        profile_id,
+        run_id,
+        owner,
+        lease: _,
+    } = run;
     let point = &mut state.task_points[index];
     if point.recoveries >= MAX_TASK_RECOVERIES {
         return Err(KernelError::new(
@@ -906,10 +898,7 @@ async fn recover_from_captcha(
     point.recoveries = point.recoveries.saturating_add(1);
     point.rejected_observation = Some(observation);
     let task_key = point.key.clone();
-    let status = pause_captcha(
-        ctx, platform, profile_id, run_id, owner, lease, state, &task_key,
-    )
-    .await?;
+    let status = pause_captcha(ctx, run, state, &task_key).await?;
     if options.auto_solve
         && status.state == xxt_core::contract::v2::RunState::Waiting
         && status.waiting_reason == Some(PauseKind::Captcha)
@@ -928,17 +917,19 @@ async fn recover_from_captcha(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn advance_media(
     ctx: &mut Context,
-    platform: &Platform,
-    profile_id: i64,
-    run_id: &str,
-    owner: &str,
-    lease: &LeaseHeartbeat,
+    run: &RunHandle<'_>,
     state: &mut StudyState,
     options: &StudyOptions,
 ) -> Result<MediaStep, KernelError> {
+    let &RunHandle {
+        platform,
+        profile_id,
+        run_id,
+        owner,
+        lease,
+    } = run;
     let index = state.current;
     let point = state.task_points[index].clone();
     let object_id = point.object_id.clone().ok_or_else(|| {
@@ -1088,20 +1079,7 @@ async fn advance_media(
             let baseline = point.playing_secs.min(duration);
             let observation = media_observation_digest(&dtoken, duration, &media.status, baseline);
             state.task_points[index] = point.clone();
-            return match recover_from_captcha(
-                ctx,
-                platform,
-                profile_id,
-                run_id,
-                owner,
-                lease,
-                state,
-                index,
-                observation,
-                options,
-            )
-            .await?
-            {
+            return match recover_from_captcha(ctx, run, state, index, observation, options).await? {
                 CaptchaRecovery::Solved => Ok(MediaStep::Retry),
                 CaptchaRecovery::Waiting(status) => Ok(MediaStep::Paused(status)),
             };
@@ -1186,17 +1164,19 @@ async fn advance_media(
 
 /// 文档/阅读任务点完成上报：只有平台响应明确确认才置 Passed；9010/标记 403
 /// 走与媒体相同的严格恢复，resume 后先只读卡片观测，未变化不重发旧请求。
-#[allow(clippy::too_many_arguments)]
 async fn advance_task_job(
     ctx: &mut Context,
-    platform: &Platform,
-    profile_id: i64,
-    run_id: &str,
-    owner: &str,
-    lease: &LeaseHeartbeat,
+    run: &RunHandle<'_>,
     state: &mut StudyState,
     options: &StudyOptions,
 ) -> Result<JobStep, KernelError> {
+    let &RunHandle {
+        platform,
+        profile_id,
+        run_id,
+        owner,
+        lease,
+    } = run;
     let index = state.current;
     let mut point = state.task_points[index].clone();
     if point.rejected_observation.is_some() {
@@ -1334,20 +1314,7 @@ async fn advance_task_job(
     };
     if is_captcha_rejection(&response) {
         let observation = job_observation_digest(&point);
-        return match recover_from_captcha(
-            ctx,
-            platform,
-            profile_id,
-            run_id,
-            owner,
-            lease,
-            state,
-            index,
-            observation,
-            options,
-        )
-        .await?
-        {
+        return match recover_from_captcha(ctx, run, state, index, observation, options).await? {
             CaptchaRecovery::Solved => Ok(JobStep::Retry),
             CaptchaRecovery::Waiting(status) => Ok(JobStep::Paused(status)),
         };
@@ -1418,16 +1385,18 @@ fn is_job_auth_failure(response: &Response) -> bool {
         })
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn advance_quiz(
     ctx: &mut Context,
-    platform: &Platform,
-    profile_id: i64,
-    run_id: &str,
-    owner: &str,
-    lease: &LeaseHeartbeat,
+    run: &RunHandle<'_>,
     state: &mut StudyState,
 ) -> Result<QuizStep, KernelError> {
+    let &RunHandle {
+        platform,
+        profile_id,
+        run_id,
+        owner,
+        lease,
+    } = run;
     let index = state.current;
     let point = state.task_points[index].clone();
     if state
@@ -1541,24 +1510,11 @@ async fn advance_quiz(
     state.phase = StudyPhase::QuizWait;
     let checkpoint = state.encode()?;
     let now = ctx.now();
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let secrets = Arc::clone(&services.secrets);
-    tx::wait_run(
-        &mut ctx.store,
-        &ctx.config.notify,
-        &secrets,
-        run_id,
-        owner,
-        &checkpoint,
-        PauseKind::Answer,
-        None,
-        None,
-        None,
-        &extra_events,
-        None,
-        false,
-        now,
-    )?;
+    let spec = tx::WaitRun::new(run_id, owner, &checkpoint, PauseKind::Answer, now)
+        .with_events(&extra_events);
+    tx::wait_run(&mut ctx.store, &ctx.config.notify, &secrets, spec)?;
     Ok(QuizStep::Wait(job_status(ctx, profile_id, run_id)?))
 }
 
@@ -1596,42 +1552,31 @@ fn pause_run(
     not_before: Option<i64>,
 ) -> Result<JobStatus, KernelError> {
     let checkpoint = state.encode()?;
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let secrets = Arc::clone(&services.secrets);
     let now = ctx.now();
-    let run = tx::wait_run(
-        &mut ctx.store,
-        &ctx.config.notify,
-        &secrets,
-        run_id,
-        owner,
-        &checkpoint,
-        reason,
-        not_before,
-        None,
-        None,
-        &[],
-        None,
-        false,
-        now,
-    )?;
+    let spec =
+        tx::WaitRun::new(run_id, owner, &checkpoint, reason, now).with_not_before(not_before);
+    let run = tx::wait_run(&mut ctx.store, &ctx.config.notify, &secrets, spec)?;
     job_status(ctx, run.profile_id, run_id)
 }
 
 /// 遇到 9010/antispider：取图入 CAS 并建/复用绑定该 run 的 challenge。取图/建
 /// challenge 失败或事务内无开放 challenge 时拒绝进入空 `waiting(captcha)`，把错误交给
 /// 上层失败关闭。
-#[allow(clippy::too_many_arguments)]
 async fn pause_captcha(
     ctx: &mut Context,
-    platform: &Platform,
-    profile_id: i64,
-    run_id: &str,
-    owner: &str,
-    lease: &LeaseHeartbeat,
+    run: &RunHandle<'_>,
     state: &StudyState,
     task_point_key: &str,
 ) -> Result<JobStatus, KernelError> {
+    let &RunHandle {
+        platform,
+        profile_id,
+        run_id,
+        owner,
+        lease,
+    } = run;
     let plan = match await_with_lease(
         lease,
         tx::plan_antispider_challenge(ctx, platform, profile_id, run_id, task_point_key),
@@ -1670,25 +1615,14 @@ async fn pause_captcha(
         }
     };
     let checkpoint = state.encode()?;
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let secrets = Arc::clone(&services.secrets);
     let now = ctx.now();
-    let run = tx::wait_run(
-        &mut ctx.store,
-        &ctx.config.notify,
-        &secrets,
-        run_id,
-        owner,
-        &checkpoint,
-        PauseKind::Captcha,
-        None,
-        None,
-        None,
-        &[],
-        plan.as_ref(),
-        true,
-        now,
-    )?;
+    let mut spec = tx::WaitRun::new(run_id, owner, &checkpoint, PauseKind::Captcha, now);
+    if let Some(plan) = plan.as_ref() {
+        spec = spec.with_challenge(plan, true);
+    }
+    let run = tx::wait_run(&mut ctx.store, &ctx.config.notify, &secrets, spec)?;
     job_status(ctx, run.profile_id, run_id)
 }
 
@@ -1876,25 +1810,12 @@ fn block_run(
     }
     let checkpoint = state.encode()?;
     let result = tx::result_json(&state.result_value())?;
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let secrets = Arc::clone(&services.secrets);
     let now = ctx.now();
-    tx::wait_run(
-        &mut ctx.store,
-        &ctx.config.notify,
-        &secrets,
-        run_id,
-        owner,
-        &checkpoint,
-        PauseKind::Manual,
-        None,
-        Some(&result),
-        None,
-        &[],
-        None,
-        false,
-        now,
-    )?;
+    let spec =
+        tx::WaitRun::new(run_id, owner, &checkpoint, PauseKind::Manual, now).with_result(&result);
+    tx::wait_run(&mut ctx.store, &ctx.config.notify, &secrets, spec)?;
     job_status(ctx, profile_id, run_id)
 }
 
@@ -1956,17 +1877,19 @@ fn fail_run(
 }
 
 /// 把 worker 内层错误归类成等待（captcha/rate/auth）或失败。等待返回 `Ok(job-status)`。
-#[allow(clippy::too_many_arguments)]
 async fn settle_error(
     ctx: &mut Context,
-    platform: &Platform,
-    profile_id: i64,
-    run_id: &str,
-    owner: &str,
-    lease: &LeaseHeartbeat,
+    run: &RunHandle<'_>,
     state: &StudyState,
     err: KernelError,
 ) -> Result<JobStatus, KernelError> {
+    let &RunHandle {
+        platform: _,
+        profile_id,
+        run_id,
+        owner,
+        lease: _,
+    } = run;
     if let Some(heartbeat) = err
         .details()
         .and_then(|details| details.get("lease_heartbeat"))
@@ -1992,10 +1915,7 @@ async fn settle_error(
                 .current_task()
                 .map(|point| point.key.clone())
                 .unwrap_or_else(|| "run".to_string());
-            pause_captcha(
-                ctx, platform, profile_id, run_id, owner, lease, &next, &task_key,
-            )
-            .await
+            pause_captcha(ctx, run, &next, &task_key).await
         }
         ErrorCode::RiskControl | ErrorCode::RateLimited => {
             let now = ctx.now();

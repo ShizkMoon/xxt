@@ -7,6 +7,10 @@ use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 use xxt::chaoxing::{encode_cookies, Platform, ReplayReply, ReplayTransport};
+use xxt::control::{
+    run_worker_with, spawn_detached_worker, KindExecutor, PackExecutor, WorkerOptions,
+    EVENTS_RETENTION_ROWS,
+};
 use xxt::kernel::cas::Cas;
 use xxt::kernel::challenge::{Challenges, NewChallenge};
 use xxt::kernel::command::BoxFuture;
@@ -19,7 +23,6 @@ use xxt::kernel::metrics::{metrics_for_path, RunStateCounts};
 use xxt::kernel::registry::Registry;
 use xxt::kernel::runs::{CreateRun, Runs};
 use xxt::kernel::secrets::Secrets;
-use xxt::kernel::services::RuntimeServices;
 use xxt::kernel::solver::SolverChain;
 use xxt::kernel::store::{
     CaptchaPurpose, NewCaptcha, NewProfile, NewRun, NewWriteIntent, Profile, Run, RunKind,
@@ -29,13 +32,10 @@ use xxt::kernel::temp::TempRoot;
 use xxt::kernel::waiter::{RecordingWaiter, TokioWaiter, Waiter};
 use xxt::kernel::FixedClock;
 use xxt::packs;
-use xxt::packs::control::{
-    run_worker_with, spawn_detached_worker, KindExecutor, PackExecutor, WorkerOptions,
-    EVENTS_RETENTION_ROWS,
-};
 use xxt::packs::library::{run_materialize, MaterializeTask};
 use xxt::proto::transport::{BinaryResponse, Method, Response};
 use xxt::proto::ProtoError;
+use xxt::services::RuntimeServices;
 use xxt_core::contract::v2::events::{RunEventData, RunWaitingData};
 use xxt_core::contract::v2::write::{WriteResult, WriteStatus};
 use xxt_core::contract::v2::{
@@ -109,7 +109,7 @@ static TEMP_CLEAN_LOCK: Mutex<()> = Mutex::new(());
 #[rustfmt::skip] async fn invoke_ctx(ctx: &mut Context, pid: Option<i64>, cmd: &str, args: Value) -> Result<Value, KernelError> {
     let mut req = CommandRequest::new(cmd, args, InvocationSource::Local);
     if let Some(id) = pid { req = req.with_profile(id); }
-    xxt::kernel::dispatcher::Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap()).invoke(ctx, req).await
+    xxt::kernel::dispatcher::Dispatcher::new(Registry::builtin_with(xxt::commands()).unwrap()).invoke(ctx, req).await
 }
 #[rustfmt::skip] async fn invoke_at(env: &Env, pid: Option<i64>, cmd: &str, args: Value, now: i64) -> Result<Value, KernelError> {
     let mut ctx = env.ctx(now);
@@ -906,10 +906,10 @@ static TEMP_CLEAN_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 #[rustfmt::skip] fn control_pack_registers_four_commands() {
-    let commands = packs::control::commands();
+    let commands = xxt::control::commands();
     let ids: Vec<&'static str> = commands.iter().map(|c| c.spec().id()).collect();
     assert_eq!(ids, ["events.wait", "run.resume", "run.status", "temp.clean"]);
-    let registry = Registry::builtin_with(packs::commands()).unwrap();
+    let registry = Registry::builtin_with(xxt::control::commands()).unwrap();
     let manifest = registry.manifest();
     for id in ["events.wait", "run.resume", "run.status", "temp.clean"] {
         assert!(manifest.commands.iter().any(|row| row.id == id), "manifest 缺 {id}");

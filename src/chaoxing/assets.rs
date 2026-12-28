@@ -156,7 +156,7 @@ impl Platform {
                         (url, None)
                     }
                 };
-                fetch_with_fallback(&binary, session, profile_id, &dest, url, referer, phone).await
+                fetch_with_fallback(&binary, session, &dest, url, referer, phone).await
             })
         })
         .await
@@ -213,16 +213,8 @@ impl Platform {
                         .into());
                     };
                     let url = resolve_location(&format!("{}/", DOWNLOAD.url), location);
-                    fetch_with_fallback(
-                        &binary,
-                        session,
-                        profile_id,
-                        &dest,
-                        url,
-                        Some(CDN_REFERER),
-                        phone,
-                    )
-                    .await
+                    fetch_with_fallback(&binary, session, &dest, url, Some(CDN_REFERER), phone)
+                        .await
                 })
             },
         )
@@ -251,53 +243,49 @@ fn normalize_direct_url(raw: &str) -> String {
 async fn fetch_with_fallback(
     platform: &GateTransport,
     session: &mut Session<GateTransport>,
-    profile_id: i64,
     dest: &Path,
     url: String,
     referer: Option<&'static str>,
     phone: &str,
 ) -> Result<FetchedMedia, MediaFetchError> {
-    match fetch_loop(
-        platform,
-        session,
-        profile_id,
-        dest,
-        url.clone(),
+    let retry = FetchRetry {
         referer,
-        false,
+        referer_retried: false,
         phone,
-    )
-    .await
-    {
+    };
+    match fetch_loop(platform, session, dest, url.clone(), retry).await {
         Err(Failure::Item(AssetError::Status { status: 403, .. })) if referer.is_none() => {
-            fetch_loop(
-                platform,
-                session,
-                profile_id,
-                dest,
-                url,
-                Some(CDN_REFERER),
-                true,
+            let retry = FetchRetry {
+                referer: Some(CDN_REFERER),
+                referer_retried: true,
                 phone,
-            )
-            .await
-            .map_err(MediaFetchError::from)
+            };
+            fetch_loop(platform, session, dest, url, retry)
+                .await
+                .map_err(MediaFetchError::from)
         }
         other => other.map_err(MediaFetchError::from),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct FetchRetry<'a> {
+    referer: Option<&'a str>,
+    referer_retried: bool,
+    phone: &'a str,
+}
+
 async fn fetch_loop(
     platform: &GateTransport,
     session: &mut Session<GateTransport>,
-    profile_id: i64,
     dest: &Path,
     initial_url: String,
-    referer: Option<&'static str>,
-    referer_retried: bool,
-    phone: &str,
+    retry: FetchRetry<'_>,
 ) -> Result<FetchedMedia, Failure> {
+    let FetchRetry {
+        referer,
+        referer_retried,
+        phone,
+    } = retry;
     let mut current = initial_url;
     let mut hops = 0usize;
     let mut packaging_retried = false;
@@ -311,10 +299,7 @@ async fn fetch_loop(
                 AssetError::ForeignHost(host)
             }));
         }
-        let mut response = fetch_once(
-            platform, session, profile_id, dest, &current, referer, phone,
-        )
-        .await?;
+        let mut response = fetch_once(platform, session, dest, &current, referer, phone).await?;
         if let Some(failure) = binary_response_failure(&response, phone) {
             return Err(failure);
         }
@@ -376,11 +361,9 @@ async fn fetch_loop(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn fetch_once(
     platform: &GateTransport,
     session: &mut Session<GateTransport>,
-    _profile_id: i64,
     dest: &Path,
     url: &str,
     referer: Option<&str>,

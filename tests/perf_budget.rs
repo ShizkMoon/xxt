@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
+use xxt::control::{wait_events_with, EventsWaitArgs};
 use xxt::kernel::config::{Config, NotifyConfig};
 use xxt::kernel::dispatcher::Context;
 use xxt::kernel::events::{append, EventPayload};
@@ -16,7 +17,6 @@ use xxt::kernel::store::{NewProfile, Store};
 use xxt::kernel::temp::TempRoot;
 use xxt::kernel::waiter::TokioWaiter;
 use xxt::kernel::FixedClock;
-use xxt::packs::control::{wait_events_with, EventsWaitArgs};
 use xxt_core::contract::v2::events::RunEventData;
 
 fn percentile(sorted: &[Duration], pct: usize) -> Duration {

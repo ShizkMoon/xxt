@@ -16,7 +16,6 @@ use sha2::{Digest, Sha256};
 use xxt::kernel::config::Locations;
 use xxt::kernel::registry::Registry;
 use xxt::kernel::store::{NewProfile, Store};
-use xxt::packs;
 const EXE: &str = env!("CARGO_BIN_EXE_xxt");
 const FAKE_KEY: &str = "xxt_test_fake_key_123456";
 const ASSET_BYTES: &[u8] = b"xxt-cli-surface-asset-bytes";
@@ -960,7 +959,7 @@ impl FakeServer {
         let addr = listener.local_addr().expect("读取 fake server 地址失败");
         let stop = Arc::new(AtomicBool::new(false));
         let log = Arc::new(Mutex::new(Vec::new()));
-        let registry = Registry::builtin_with(packs::commands()).expect("构造测试注册表失败");
+        let registry = Registry::builtin_with(xxt::commands()).expect("构造测试注册表失败");
         let manifest = serde_json::to_value(registry.manifest()).expect("序列化 manifest 失败");
         let stop_t = Arc::clone(&stop);
         let log_t = Arc::clone(&log);

@@ -14,12 +14,10 @@ use xxt::kernel::error::KernelError;
 use xxt::kernel::gate::{Budget, Gate};
 use xxt::kernel::registry::Registry;
 use xxt::kernel::secrets::Secrets;
-use xxt::kernel::services::RuntimeServices;
 use xxt::kernel::solver::SolverChain;
 use xxt::kernel::store::{NewProfile, NewRun, Profile, RunKind, Store};
 use xxt::kernel::temp::TempRoot;
 use xxt::kernel::FixedClock;
-use xxt::packs;
 use xxt::packs::study::state::{StudyPhase, StudyState, TaskKind, TaskPoint, TaskStatus};
 use xxt::packs::study::{run_study_with, RecordingSleeper, StudyOptions};
 use xxt::proto::model::{ChapterCompletion, Course};
@@ -27,6 +25,7 @@ use xxt::proto::parse::cards::parse_knowledge_cards;
 use xxt::proto::parse::chapters::parse_chapter_entries;
 use xxt::proto::transport::{BinaryResponse, Response};
 use xxt::proto::ProtoError;
+use xxt::services::RuntimeServices;
 use xxt_core::contract::v2::{
     AssetManifest, AssetRole, ErrorCode, JobStatus, PauseKind, RunState as ContractRunState,
     StudyStartOutput,
@@ -152,7 +151,7 @@ fn ok(body: &str) -> ReplayReply { reply(200, body) }
 async fn invoke(env: &Env, profile_id: i64, command: &str, args: Value) -> Result<Value, KernelError> {
     let mut ctx = env.context(NOW);
     let request = CommandRequest::new(command, args, InvocationSource::Local).with_profile(profile_id);
-    let dispatcher = Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap());
+    let dispatcher = Dispatcher::new(Registry::builtin_with(xxt::commands()).unwrap());
     dispatcher.invoke(&mut ctx, request).await
 }
 

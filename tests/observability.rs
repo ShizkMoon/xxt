@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 
+use xxt::control::{wait_events_with, EventsWaitArgs};
 use xxt::kernel::config::{Config, NotifyConfig, WebhookConfig};
 use xxt::kernel::error::KernelError;
 use xxt::kernel::events::{append, EventPayload};
@@ -23,7 +24,6 @@ use xxt::kernel::store::{NewProfile, OutboxState, Store};
 use xxt::kernel::temp::TempRoot;
 use xxt::kernel::waiter::TokioWaiter;
 use xxt::kernel::FixedClock;
-use xxt::packs::control::{wait_events_with, EventsWaitArgs};
 use xxt_core::contract::v2::events::{EventRecord, RunEventData, RunWaitingData};
 use xxt_core::contract::v2::manifest::PauseKind;
 use xxt_core::contract::v2::{EventsPage, RunKind};

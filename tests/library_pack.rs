@@ -25,7 +25,6 @@ use xxt::kernel::gate::{AuthorizedRequest, Budget, Gate};
 use xxt::kernel::registry::Registry;
 use xxt::kernel::runs::Runs;
 use xxt::kernel::secrets::Secrets;
-use xxt::kernel::services::RuntimeServices;
 use xxt::kernel::solver::SolverChain;
 use xxt::kernel::store::{CaptchaState, NewProfile, Profile, Store};
 use xxt::kernel::temp::TempRoot;
@@ -35,6 +34,7 @@ use xxt::packs::library::{run_materialize, MaterializeTask};
 use xxt::proto::session::CookieJar;
 use xxt::proto::transport::{BinaryRequest, BinaryResponse, Request as ProtoRequest, Response};
 use xxt::proto::ProtoError;
+use xxt::services::RuntimeServices;
 use xxt_core::contract::v2::{
     AssetManifest, AssetRole, AssetStatus, ChallengePayload, ChallengePurpose, CourseDetail,
     CourseList, CourseTaskPoint, HomeworkDetail, HomeworkList, HomeworkResult,
@@ -155,7 +155,7 @@ async fn invoke(env: &Env, profile_id: Option<i64>, source: InvocationSource, co
 async fn invoke_at(env: &Env, profile_id: Option<i64>, source: InvocationSource, command: &str, args: Value, now: i64) -> Result<Value, KernelError> {
     let mut ctx = env.context(now); let mut request = CommandRequest::new(command, args, source);
     if let Some(id) = profile_id { request = request.with_profile(id); }
-    let dispatcher = Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap()); dispatcher.invoke(&mut ctx, request).await
+    let dispatcher = Dispatcher::new(Registry::builtin_with(xxt::commands()).unwrap()); dispatcher.invoke(&mut ctx, request).await
 }
 fn sha256_hex(bytes: &[u8]) -> String { Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect() }
 const ANTISPIDER_9010: &str = "<html><body>错误码 9010：请完成验证码校验</body></html>";
@@ -2766,7 +2766,7 @@ async fn read_challenge_uses_post_fetch_clock_for_expiry() {
     let clock = Arc::new(StepClock { calls: AtomicU32::new(0) });
     let mut ctx = Context::new(env.open_store(), TempRoot::new(), clock, Config::default()).with_services(env.services.clone());
     let request = CommandRequest::new("course.list", json!({}), InvocationSource::Agent).with_profile(profile.id);
-    let dispatcher = Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap());
+    let dispatcher = Dispatcher::new(Registry::builtin_with(xxt::commands()).unwrap());
     let challenge = dispatcher.invoke(&mut ctx, request).await.unwrap();
     let id = challenge["id"].as_str().unwrap(); let row = env.open_store().captcha(id).unwrap().unwrap();
     assert_eq!(row.created_at, 1_760_000_100); assert_eq!(row.expires_at, 1_760_000_400);
@@ -2833,7 +2833,7 @@ async fn concurrent_read_requests_create_one_challenge_and_referenced_image() {
             .with_services(services);
             let request = CommandRequest::new("course.list", json!({}), InvocationSource::Agent)
                 .with_profile(profile.id);
-            let dispatcher = Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap());
+            let dispatcher = Dispatcher::new(Registry::builtin_with(xxt::commands()).unwrap());
             let result = dispatcher.invoke(&mut ctx, request).await;
             (result, replay)
         }));
@@ -3437,7 +3437,7 @@ async fn concurrent_course_list_auto_solver_runs_once_and_retries_once() {
             .with_services(services);
             let request = CommandRequest::new("course.list", json!({}), InvocationSource::Agent)
                 .with_profile(profile.id);
-            let dispatcher = Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap());
+            let dispatcher = Dispatcher::new(Registry::builtin_with(xxt::commands()).unwrap());
             let result = dispatcher.invoke(&mut ctx, request).await;
             (result, replay)
         }));

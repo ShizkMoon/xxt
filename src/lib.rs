@@ -9,8 +9,17 @@
 pub mod agent;
 pub mod chaoxing;
 pub mod cli;
+pub mod control;
 pub mod kernel;
 pub mod mcp;
 pub mod packs;
 pub mod proto;
 pub mod serve;
+pub mod services;
+
+/// 全部 manifest 命令：六个能力包与控制面。
+pub fn commands() -> Vec<Box<dyn kernel::command::Command>> {
+    let mut commands = packs::commands();
+    commands.extend(control::commands());
+    commands
+}

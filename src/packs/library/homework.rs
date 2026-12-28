@@ -1,19 +1,19 @@
 //! `homework.*` 五条命令：作业列表、详情、批阅结果、题目契约、题目资产物化。
 
 use super::assets::{create_materialize_run, materialize_sync, MaterializeTask};
-use super::common::{
-    course_keyword, format_deadline, is_pending, optional_clazzid, resolve_course, resolve_index,
-    resolve_work_item,
-};
 use super::course::{command, read_handler};
-use super::pagination::paginate;
-use super::question::build_question_set;
 use crate::chaoxing::Platform;
 use crate::kernel::command::{BoxFuture, Command, CommandMeta, TypedCommand};
 use crate::kernel::dispatcher::Context;
 use crate::kernel::error::{ErrorCode, KernelError, NextStep};
 use crate::kernel::registry::Registry;
 use crate::kernel::store::Store;
+use crate::packs::shared::course::{
+    course_keyword, format_deadline, is_pending, optional_clazzid, resolve_course, resolve_index,
+    resolve_work_item,
+};
+use crate::packs::shared::pagination::paginate;
+use crate::packs::shared::question::build_question_set;
 use crate::proto::model::Date;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -106,7 +106,7 @@ async fn list_async(
         .ok_or_else(|| KernelError::profile_required("homework.list"))?;
     let keyword = course_keyword(&args.course)?;
     let clazzid = optional_clazzid(args.clazzid);
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let course = resolve_course(
         &services.platform,
         &mut ctx.store,
@@ -253,7 +253,7 @@ async fn resolve_target(
     let keyword = course_keyword(course)?;
     let clazzid = optional_clazzid(clazzid);
     let index = resolve_index(index, n)?;
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let resolved = resolve_course(
         &services.platform,
         &mut ctx.store,
@@ -291,7 +291,7 @@ async fn show_async(
     args: HomeworkShowArgs,
 ) -> Result<HomeworkDetail, KernelError> {
     let (profile_id, course, item, index) = target!(ctx, "homework.show", args);
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     ensure_http_url(&item.url)?;
     let meta = services
         .platform
@@ -326,7 +326,7 @@ async fn result_async(
     args: HomeworkResultArgs,
 ) -> Result<HomeworkResult, KernelError> {
     let (profile_id, course, item, index) = target!(ctx, "homework.result", args);
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     if is_pending(&item.status) {
         fail! { KernelError::new(ErrorCode::Conflict, format!("作业 {index} 尚未提交，不能查看批阅结果"),) .with_next(NextStep::Fix {hint: "先用 xxt homework show 查看作业状态".to_string(),}) };
     }
@@ -399,7 +399,7 @@ async fn questions_async(
     args: HomeworkQuestionsArgs,
 ) -> Result<QuestionSet, KernelError> {
     let (profile_id, _, item, _) = target!(ctx, "homework.questions", args);
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     ensure_http_url(&item.url)?;
     let page = services
         .platform

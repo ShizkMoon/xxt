@@ -184,7 +184,7 @@ fn list_handler<'a>(
         let mut retry_allowed = true;
         loop {
             let result = list_async(ctx, args.clone()).await;
-            match crate::kernel::read_challenge::finish_read(
+            match crate::packs::shared::read_challenge::finish_read(
                 ctx,
                 "checkin.list",
                 result,
@@ -192,8 +192,10 @@ fn list_handler<'a>(
             )
             .await?
             {
-                crate::kernel::read_challenge::ReadFinish::Output(output) => return Ok(output),
-                crate::kernel::read_challenge::ReadFinish::Retry => retry_allowed = false,
+                crate::packs::shared::read_challenge::ReadFinish::Output(output) => {
+                    return Ok(output)
+                }
+                crate::packs::shared::read_challenge::ReadFinish::Retry => retry_allowed = false,
             }
         }
     })
@@ -206,7 +208,7 @@ async fn list_async(ctx: &mut Context, args: CheckinListArgs) -> Result<CheckinL
         .profile_id()
         .ok_or_else(|| KernelError::profile_required("checkin.list"))?;
     let now_ms = now_ms(ctx)?;
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let items = services
         .platform
         .checkin_activities(
@@ -247,7 +249,7 @@ fn answer_handler<'a>(
             .profile_id()
             .ok_or_else(|| KernelError::profile_required("checkin.answer"))?;
         let now_ms = now_ms(ctx)?;
-        let services = ctx.require_services()?;
+        let services = crate::services::require_services(ctx)?;
         let activities = services
             .platform
             .checkin_activities(
@@ -330,10 +332,12 @@ fn answer_handler<'a>(
                     .checkin_submit_location(
                         &mut ctx.store,
                         profile_id,
-                        &args.course_id,
-                        &args.class_id,
-                        &args.active_id,
-                        Arc::new(location),
+                        crate::chaoxing::LocationSubmission {
+                            course_id: &args.course_id,
+                            class_id: &args.class_id,
+                            active_id: &args.active_id,
+                            location: Arc::new(location),
+                        },
                     )
                     .await?
             }

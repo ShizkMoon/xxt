@@ -162,6 +162,14 @@ fn submit_response(response: Response, action: &str) -> Result<SignOutcome, Kern
     Err(write_unknown_failure(action, response.status))
 }
 
+/// 定位签到的目标与当前位置。
+pub struct LocationSubmission<'a> {
+    pub course_id: &'a str,
+    pub class_id: &'a str,
+    pub active_id: &'a str,
+    pub location: Arc<StoredCheckinLocation>,
+}
+
 impl Platform {
     pub async fn checkin_activities(
         &self,
@@ -340,16 +348,18 @@ impl Platform {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn checkin_submit_location(
         &self,
         store: &mut Store,
         profile_id: i64,
-        course_id: &str,
-        class_id: &str,
-        active_id: &str,
-        location: Arc<StoredCheckinLocation>,
+        target: LocationSubmission<'_>,
     ) -> Result<SignOutcome, KernelError> {
+        let LocationSubmission {
+            course_id,
+            class_id,
+            active_id,
+            location,
+        } = target;
         let profile = require_profile(store, profile_id)?;
         let (uid, fid, name) = (profile.uid, profile.fid, profile.name);
         let course_id = course_id.to_owned();

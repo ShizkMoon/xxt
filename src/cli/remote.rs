@@ -4,11 +4,11 @@
 
 use crate::cli::input::load_api_key;
 use crate::cli::Cli;
+use crate::control::{EventsWaitArgs, RunStatusArgs, EVENTS_WAIT_MAX_SECS};
 use crate::kernel::error::{ErrorCode, KernelError};
 use crate::kernel::runs::sha256_hex;
 use crate::kernel::temp::TempRoot;
-use crate::packs::answer::answer_error;
-use crate::packs::control::{EventsWaitArgs, RunStatusArgs, EVENTS_WAIT_MAX_SECS};
+use crate::packs::shared::validation::answer_error;
 use crate::serve::RemoteClient;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -152,8 +152,8 @@ fn run_status_args(args: &Value) -> Result<RunStatusArgs, KernelError> {
         }
         return Ok(parsed);
     }
-    crate::packs::library::pagination::page_limit(parsed.limit)?;
-    crate::packs::library::pagination::decode_cursor(parsed.cursor.as_deref())?;
+    crate::packs::shared::pagination::page_limit(parsed.limit)?;
+    crate::packs::shared::pagination::decode_cursor(parsed.cursor.as_deref())?;
     Ok(parsed)
 }
 pub async fn command(cli: &Cli, id: &str, args: Value) -> Result<Value, KernelError> {

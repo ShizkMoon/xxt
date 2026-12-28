@@ -61,8 +61,7 @@ pub(crate) async fn finish_read<T>(
         }
     };
     let auto_solve = retry_allowed
-        && ctx
-            .require_services()
+        && crate::services::require_services(ctx)
             .is_ok_and(|services| solver_can_auto_solve(&services.solvers));
 
     let challenge = match ensured {
@@ -106,7 +105,7 @@ fn solver_can_auto_solve(solvers: &SolverChain) -> bool {
 }
 
 async fn auto_solve_read_challenge(ctx: &mut Context, challenge: &Challenge) -> AutoSolveOutcome {
-    let services = match ctx.require_services() {
+    let services = match crate::services::require_services(ctx) {
         Ok(services) => services,
         Err(_) => return AutoSolveOutcome::Unavailable,
     };
@@ -254,7 +253,7 @@ async fn ensure_read_challenge(
     let profile_id = ctx
         .profile_id()
         .ok_or_else(|| KernelError::profile_required(command_id))?;
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let started = ctx.now();
     let scope = scope_for(command_id);
 

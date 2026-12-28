@@ -12,6 +12,10 @@ macro_rules! fail {
         return Err($e)
     };
 }
+use crate::control::{
+    EVENTS_PAGE_LIMIT, EVENTS_RETENTION_DAYS, EVENTS_RETENTION_ROWS, EVENTS_RETENTION_SECS,
+    EVENTS_WAIT_DEFAULT_SECS, EVENTS_WAIT_MAX_SECS,
+};
 use crate::kernel::cas::{Cas, CasLimits};
 use crate::kernel::config::Config;
 use crate::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
@@ -19,16 +23,12 @@ use crate::kernel::error::KernelError;
 use crate::kernel::events::{event_record, EventNotify};
 use crate::kernel::metrics::{Metrics, RunStateCounts};
 use crate::kernel::runs::Runs;
-use crate::kernel::services::RuntimeServices;
 use crate::kernel::store::{ApiKey, ApiScope, Store};
 use crate::kernel::temp::TempRoot;
 use crate::kernel::{random_hex, unix_now, SystemClock};
-use crate::packs::control::{
-    EVENTS_PAGE_LIMIT, EVENTS_RETENTION_DAYS, EVENTS_RETENTION_ROWS, EVENTS_RETENTION_SECS,
-    EVENTS_WAIT_DEFAULT_SECS, EVENTS_WAIT_MAX_SECS,
-};
 use crate::serve::body::{byte_channel, file_stream, ServeBody};
 use crate::serve::keys::{allows_scope, authenticate_key};
+use crate::services::RuntimeServices;
 use http_body_util::BodyExt as _;
 use hyper::body::Bytes;
 use hyper::service::service_fn;
@@ -141,19 +141,31 @@ pub(crate) struct HttpState {
     metrics: Arc<Metrics>,
     run_state_counts: Mutex<RunStateCounts>,
 }
+pub(crate) struct HttpStateParts {
+    pub(crate) db_path: PathBuf,
+    pub(crate) temp: TempRoot,
+    pub(crate) config: Config,
+    pub(crate) services: Arc<RuntimeServices>,
+    pub(crate) dispatcher: Arc<Dispatcher>,
+    pub(crate) cas_limits: CasLimits,
+    pub(crate) events: Arc<EventNotify>,
+    pub(crate) ready: Arc<AtomicBool>,
+    pub(crate) metrics_enabled: bool,
+}
+
 impl HttpState {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        db_path: PathBuf,
-        temp: TempRoot,
-        config: Config,
-        services: Arc<RuntimeServices>,
-        dispatcher: Arc<Dispatcher>,
-        cas_limits: CasLimits,
-        events: Arc<EventNotify>,
-        ready: Arc<AtomicBool>,
-        metrics_enabled: bool,
-    ) -> Self {
+    pub(crate) fn new(parts: HttpStateParts) -> Self {
+        let HttpStateParts {
+            db_path,
+            temp,
+            config,
+            services,
+            dispatcher,
+            cas_limits,
+            events,
+            ready,
+            metrics_enabled,
+        } = parts;
         let rate = RateLimiter::new(config.limits.api_rate_per_min);
         let cas = Cas::with_limits(temp.clone(), cas_limits);
         let metrics = services.gate.metrics();

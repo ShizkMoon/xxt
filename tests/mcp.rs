@@ -16,7 +16,6 @@ use xxt::kernel::config::Locations;
 use xxt::kernel::registry::Registry;
 use xxt::kernel::store::{ApiScope, NewProfile, Store};
 use xxt::kernel::unix_now;
-use xxt::packs;
 use xxt::serve::{create_key, start_serve, ServeOptions};
 
 const EXE: &str = env!("CARGO_BIN_EXE_xxt");
@@ -256,7 +255,7 @@ struct MockServer { addr: SocketAddr, stop: Arc<AtomicBool>, join: Option<JoinHa
 
 impl MockServer {
     fn start(options: MockOptions) -> Self {
-        let registry = Registry::builtin_with(packs::commands()).expect("registry");
+        let registry = Registry::builtin_with(xxt::commands()).expect("registry");
         let mut manifest = serde_json::to_value(registry.manifest()).expect("manifest");
         let mut extra = manifest["commands"][0].clone();
         extra["id"] = json!("remote.echo"); extra["cli"] = json!(["remote", "echo"]);

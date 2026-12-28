@@ -21,7 +21,6 @@ use xxt::kernel::error::KernelError;
 use xxt::kernel::gate::{Budget, Gate, GateClass};
 use xxt::kernel::registry::Registry;
 use xxt::kernel::secrets::Secrets;
-use xxt::kernel::services::RuntimeServices;
 use xxt::kernel::solver::SolverChain;
 use xxt::kernel::store::{
     Captcha, CaptchaState, Event, NewProfile, NewRun, Profile, Run, RunKind, RunState, Store,
@@ -37,6 +36,7 @@ use xxt::proto::endpoints::ANTISPIDER_IMAGE_MAX_BYTES;
 use xxt::proto::media::Report;
 use xxt::proto::transport::{BinaryResponse, Method, Response};
 use xxt::proto::ProtoError;
+use xxt::services::RuntimeServices;
 use xxt_core::contract::v2::{
     AgentClaim, Artifact, ArtifactKind, AssetManifest, BlockedReason, ErrorCode, JobStatus,
     PauseKind, QuestionResponse, RunState as ContractRunState, SolverAnswerVersion,
@@ -307,7 +307,7 @@ async fn invoke_at(
     if let Some(id) = profile_id {
         request = request.with_profile(id);
     }
-    let dispatcher = Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap());
+    let dispatcher = Dispatcher::new(Registry::builtin_with(xxt::commands()).unwrap());
     dispatcher.invoke(&mut ctx, request).await
 }
 
@@ -355,7 +355,7 @@ async fn invoke_with_clock(
         .with_services(services);
     let request =
         CommandRequest::new(command, args, InvocationSource::Local).with_profile(profile_id);
-    let dispatcher = Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap());
+    let dispatcher = Dispatcher::new(Registry::builtin_with(xxt::commands()).unwrap());
     dispatcher.invoke(&mut ctx, request).await
 }
 
@@ -874,7 +874,7 @@ fn registry_exposes_six_study_commands_and_versions() {
         assert!(ids.iter().any(|id| id == expected), "缺少命令 {expected}");
     }
     assert_eq!(ids.len(), 6);
-    let registry = Registry::builtin_with(packs::commands()).unwrap();
+    let registry = Registry::builtin_with(xxt::commands()).unwrap();
     let manifest = registry.manifest();
     let names: Vec<&str> = manifest.commands.iter().map(|c| c.id.as_str()).collect();
     for expected in IDS {
@@ -2243,9 +2243,7 @@ async fn waiting_answer_unknown_workers_and_control_reconcile_read_only() {
         assert_eq!(post_count(&env), 1);
         let mut ctx = env.context(1_760_000_010);
         let done: JobStatus = if mode == 2 {
-            xxt::packs::control::run_worker(&mut ctx, &run_id)
-                .await
-                .unwrap()
+            xxt::control::run_worker(&mut ctx, &run_id).await.unwrap()
         } else {
             let mut options = wait_options(Arc::new(RecordingSleeper::new()), None);
             if tag.contains("waiting-answer-unknown-worker") {

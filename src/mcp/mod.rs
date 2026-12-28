@@ -48,7 +48,7 @@ pub async fn run(cli: &Cli) -> Result<(), CliError> {
 struct Server {
     cli: Arc<Cli>,
     dispatcher: Arc<crate::kernel::dispatcher::Dispatcher>,
-    local_services: Option<Arc<crate::kernel::services::RuntimeServices>>,
+    local_services: Option<Arc<crate::services::RuntimeServices>>,
     catalog: tokio::sync::Mutex<Option<Arc<Catalog>>>,
 }
 

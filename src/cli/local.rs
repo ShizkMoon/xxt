@@ -1,30 +1,29 @@
-//! 本机命令执行：Locations + Store + RuntimeServices + Registry(packs::commands()+builtins)
+//! 本机命令执行：Locations + Store + RuntimeServices + Registry(crate::commands()+builtins)
 //! + Dispatcher；profile 在进入 pack 前经 Store 解析。
 
 use crate::cli::input::resolve_profile_id;
 use crate::cli::Cli;
+use crate::control::worker::{
+    detached_worker_target, is_detach_command, spawn_detached_worker_with,
+};
 use crate::kernel::config::Locations;
 use crate::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
 use crate::kernel::error::KernelError;
 use crate::kernel::gate::Gate;
 use crate::kernel::registry::Registry;
 use crate::kernel::secrets::Secrets;
-use crate::kernel::services::RuntimeServices;
 use crate::kernel::solver::SolverChain;
 use crate::kernel::store::Store;
 use crate::kernel::temp::TempRoot;
 use crate::kernel::SystemClock;
-use crate::packs;
-use crate::packs::control::worker::{
-    detached_worker_target, is_detach_command, spawn_detached_worker_with,
-};
+use crate::services::RuntimeServices;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 pub fn locations(cli: &Cli) -> Result<Locations, KernelError> {
     Locations::discover(cli.data_dir.as_deref(), cli.config.as_deref()).map_err(KernelError::from)
 }
 pub fn dispatcher() -> Result<Dispatcher, KernelError> {
-    let registry = Registry::builtin_with(packs::commands()).map_err(KernelError::from)?;
+    let registry = Registry::builtin_with(crate::commands()).map_err(KernelError::from)?;
     Ok(Dispatcher::new(registry))
 }
 /// 并发打开同一 SQLite 文件时依次完成 pragma/迁移，避免多个连接在锁上互相重试。
@@ -128,7 +127,7 @@ pub async fn worker(cli: &Cli, run_id: &str) -> Result<Value, KernelError> {
     let locations = locations(cli)?;
     let store = open_store(&locations.db_file())?;
     let mut ctx = context(&locations, store)?;
-    let status = crate::packs::control::run_worker(&mut ctx, run_id).await?;
+    let status = crate::control::run_worker(&mut ctx, run_id).await?;
     serde_json::to_value(status)
         .map_err(|err| KernelError::internal(format!("序列化 worker 结果失败：{err}")))
 }

@@ -21,8 +21,8 @@ use crate::kernel::command::{BoxFuture, Command, CommandMeta, TypedCommand};
 use crate::kernel::dispatcher::{Context, InvocationSource};
 use crate::kernel::error::KernelError;
 use crate::kernel::registry::Registry;
-use crate::kernel::services::RuntimeServices;
 use crate::kernel::store::{Profile, Run};
+use crate::services::RuntimeServices;
 
 /// `account.login` 的输入。`password` 只在内存里借用，Debug 打码，Schema 标 `sensitive`。
 #[derive(Clone, Deserialize, JsonSchema)]
@@ -120,7 +120,7 @@ async fn login_async(
     _registry: &Registry,
     args: LoginArgs,
 ) -> Result<AccountLoginOutput, KernelError> {
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let phone = args.phone.trim().to_string();
     if phone.is_empty() {
         return Err(KernelError::invalid_args("手机号不能为空"));
@@ -179,7 +179,7 @@ async fn status_async(
     _registry: &Registry,
     args: StatusArgs,
 ) -> Result<AccountStatus, KernelError> {
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let requested = ctx.profile_id();
     let profiles: Vec<Profile> = match requested {
         Some(id) => {
@@ -281,7 +281,7 @@ async fn doctor_async(
     _registry: &Registry,
     args: DoctorArgs,
 ) -> Result<Diagnostic, KernelError> {
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let now = ctx.now();
     let mut checks = Vec::with_capacity(4);
 

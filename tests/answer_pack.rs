@@ -17,16 +17,15 @@ use xxt::kernel::error::KernelError;
 use xxt::kernel::gate::{Budget, Gate};
 use xxt::kernel::registry::Registry;
 use xxt::kernel::secrets::Secrets;
-use xxt::kernel::services::RuntimeServices;
 use xxt::kernel::solver::SolverChain;
 use xxt::kernel::store::{NewProfile, Profile, RunState, Store, WriteIntentState};
 use xxt::kernel::temp::TempRoot;
 use xxt::kernel::{Clock, FixedClock};
-use xxt::packs;
 use xxt::packs::answer::resume_submit_run_for_profile;
 use xxt::packs::library::build_question_set;
 use xxt::proto::transport::Response;
 use xxt::proto::ProtoError;
+use xxt::services::RuntimeServices;
 use xxt_core::contract::v2::{
     Answer, AnswerResponse, AnswerSet, AnswerSetVersion, Artifact, ArtifactKind, BlankAnswer,
     ChoiceAnswer, CompositeAnswer, CompositeChildAnswer, ErrorCode, FillBlankAnswer, JudgeAnswer,
@@ -157,7 +156,7 @@ async fn invoke(env: &Env, profile_id: i64, command: &str, args: Value) -> Resul
 async fn invoke_with_source(env: &Env, profile_id: i64, command: &str, args: Value, source: InvocationSource) -> Result<Value, KernelError> {
     let mut ctx = env.context(1_760_000_000);
     let request = CommandRequest::new(command, args, source).with_profile(profile_id);
-    let dispatcher = Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap());
+    let dispatcher = Dispatcher::new(Registry::builtin_with(xxt::commands()).unwrap());
     dispatcher.invoke(&mut ctx, request).await
 }
 async fn invoke_with_clock(env: &Env, profile_id: i64, command: &str, args: Value, clock: Arc<dyn Clock>) -> Result<Value, KernelError> {
@@ -165,7 +164,7 @@ async fn invoke_with_clock(env: &Env, profile_id: i64, command: &str, args: Valu
     let services = Arc::new(RuntimeServices::new(env.services.gate.clone(), env.secrets.clone(), env.services.solvers.clone(), platform));
     let mut ctx = Context::new(env.open_store(), TempRoot::new(), clock, env.config.clone()).with_services(services);
     let request = CommandRequest::new(command, args, InvocationSource::Local).with_profile(profile_id);
-    Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap()).invoke(&mut ctx, request).await
+    Dispatcher::new(Registry::builtin_with(xxt::commands()).unwrap()).invoke(&mut ctx, request).await
 }
 struct PausedClock { base: i64, start: tokio::time::Instant }
 impl PausedClock { fn new(base: i64) -> Self { Self { base, start: tokio::time::Instant::now() } } }

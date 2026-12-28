@@ -5,7 +5,7 @@
 //! 配额 / 幂等复用）以及 `xxt.asset-manifest/v1` 组装。manifest 不含 objectid、签名 URL
 //! 或服务器路径；`path` 只在 `InvocationSource::Local` 时输出。
 
-use super::common::{resolve_course, resolve_work_item};
+use super::course::{resolve_course, resolve_work_item};
 use crate::chaoxing::{MediaFetchError, Platform};
 use crate::kernel::cas::{Cas, CasError};
 use crate::kernel::challenge::Challenges;
@@ -245,24 +245,12 @@ async fn pause_materialize_captcha(
         }
     };
     let now = ctx.now();
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let secrets = std::sync::Arc::clone(&services.secrets);
-    crate::packs::study::tx::wait_run(
-        &mut ctx.store,
-        &ctx.config.notify,
-        &secrets,
-        run_id,
-        owner,
-        checkpoint,
-        PauseKind::Captcha,
-        None,
-        None,
-        None,
-        &[],
-        Some(&plan),
-        true,
-        now,
-    )?;
+    let spec =
+        crate::packs::shared::tx::WaitRun::new(run_id, owner, checkpoint, PauseKind::Captcha, now)
+            .with_challenge(&plan, true);
+    crate::packs::shared::tx::wait_run(&mut ctx.store, &ctx.config.notify, &secrets, spec)?;
     let runs = Runs::new(&mut ctx.store, &ctx.config.notify);
     Ok(runs.job_status(profile_id, run_id)?)
 }
@@ -270,9 +258,9 @@ async fn plan_materialize_challenge(
     ctx: &mut Context,
     profile_id: i64,
     run_id: &str,
-) -> Result<crate::packs::study::tx::AntispiderPlan, KernelError> {
+) -> Result<crate::packs::shared::tx::AntispiderPlan, KernelError> {
     let scope = format!("materialize.antispider:{run_id}");
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let platform = std::sync::Arc::clone(&services.platform);
     let secrets = std::sync::Arc::clone(&services.secrets);
     let now = ctx.now();
@@ -282,7 +270,7 @@ async fn plan_materialize_challenge(
         challenges.list_open(Some(profile_id), Some(run_id), now)?
     };
     if !existing.is_empty() {
-        return Ok(crate::packs::study::tx::AntispiderPlan { scope, asset: None });
+        return Ok(crate::packs::shared::tx::AntispiderPlan { scope, asset: None });
     }
     let name = format!("antispider-{}.png", crate::kernel::random_hex(8));
     ctx.temp.staging_scope_dir(profile_id).map_err(temp_error)?;
@@ -299,7 +287,7 @@ async fn plan_materialize_challenge(
     if outcome.blob.mime != "image/png" {
         fail! { KernelError::new(ErrorCode::Captcha, format!("平台安全校验图片类型异常：{}", outcome.blob.mime),) .with_details(ojson! ("antispider": "captcha_image", "mime": outcome.blob.mime,)) };
     }
-    Ok(crate::packs::study::tx::AntispiderPlan {
+    Ok(crate::packs::shared::tx::AntispiderPlan {
         scope,
         asset: Some(ChallengeAsset {
             sha256: outcome.blob.sha256,
@@ -323,7 +311,7 @@ async fn materialize_task(
     task: &MaterializeTask,
     local: bool,
 ) -> Result<AssetManifest, KernelError> {
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let platform = &services.platform;
     match task {
         MaterializeTask::CourseDownload {

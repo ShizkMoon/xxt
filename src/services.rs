@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use crate::chaoxing::Platform;
+use crate::kernel::dispatcher::Context;
 use crate::kernel::error::KernelError;
 use crate::kernel::gate::Gate;
 use crate::kernel::secrets::Secrets;
@@ -49,4 +50,14 @@ impl RuntimeServices {
             platform: Arc::new(platform),
         })
     }
+}
+
+/// 取出类型化的运行时服务；缺少注入或类型不符时返回稳定内部错误。
+pub fn require_services(ctx: &Context) -> Result<Arc<RuntimeServices>, KernelError> {
+    let handle = ctx.services_handle().ok_or_else(|| {
+        KernelError::internal("该命令需要运行时服务：请通过 Context::with_services 注入")
+    })?;
+    handle
+        .downcast::<RuntimeServices>()
+        .map_err(|_| KernelError::internal("运行时服务类型不匹配"))
 }

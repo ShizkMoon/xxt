@@ -46,15 +46,14 @@ use crate::kernel::events::EventNotify;
 use crate::kernel::gate::Gate;
 use crate::kernel::registry::Registry;
 use crate::kernel::secrets::Secrets;
-use crate::kernel::services::RuntimeServices;
 use crate::kernel::solver::SolverChain;
 use crate::kernel::store::Store;
 use crate::kernel::temp::TempRoot;
 use crate::kernel::SystemClock;
-use crate::packs;
-use crate::serve::http::{run_http_server, HttpState};
+use crate::serve::http::{run_http_server, HttpState, HttpStateParts};
 use crate::serve::lock::ServeLock;
 use crate::serve::supervisor::{run_gc_loop, run_worker_supervisor};
+use crate::services::RuntimeServices;
 
 const SHUTDOWN_TASK_WAIT_SECS: u64 = 8;
 
@@ -190,7 +189,7 @@ pub async fn start_serve(options: ServeOptions) -> Result<ServeHandle, KernelErr
     let solvers = Arc::new(SolverChain::from_global_config(&config).map_err(KernelError::from)?);
     let services = Arc::new(RuntimeServices::with_http(gate, secrets, solvers)?);
 
-    let registry = Registry::builtin_with(packs::commands()).map_err(KernelError::from)?;
+    let registry = Registry::builtin_with(crate::commands()).map_err(KernelError::from)?;
     let dispatcher = Arc::new(Dispatcher::new(registry));
 
     // 内嵌 Agent：配置/profile/driver 预检在建监听前 fail fast；runner 本体在 run_all 常驻。
@@ -213,17 +212,17 @@ pub async fn start_serve(options: ServeOptions) -> Result<ServeHandle, KernelErr
 
     let events = Arc::new(EventNotify::new());
     let ready = Arc::new(AtomicBool::new(true));
-    let http_state = Arc::new(HttpState::new(
-        db_path.clone(),
-        temp.clone(),
-        config.clone(),
-        Arc::clone(&services),
+    let http_state = Arc::new(HttpState::new(HttpStateParts {
+        db_path: db_path.clone(),
+        temp: temp.clone(),
+        config: config.clone(),
+        services: Arc::clone(&services),
         dispatcher,
-        options.cas_limits,
-        Arc::clone(&events),
-        Arc::clone(&ready),
-        options.metrics,
-    ));
+        cas_limits: options.cas_limits,
+        events: Arc::clone(&events),
+        ready: Arc::clone(&ready),
+        metrics_enabled: options.metrics,
+    }));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let runner = tokio::spawn(run_all(RunAllInput {
@@ -521,7 +520,7 @@ fn build_embedded_agent_runner(
         config.clone(),
     )
     .with_services(services);
-    let registry = Registry::builtin_with(packs::commands()).map_err(KernelError::from)?;
+    let registry = Registry::builtin_with(crate::commands()).map_err(KernelError::from)?;
     let dispatcher = Dispatcher::new(registry);
     let port = agent::local_port(dispatcher, ctx, profile_id);
     Ok(AgentRunner::new(options, port))

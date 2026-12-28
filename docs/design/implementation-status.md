@@ -4,6 +4,8 @@
 
 2026-12-28 修复：`temp.clean` 保护集匹配改为哈希路径祖先查找，消除 profile 级清理在大量 scope 目录下的平方耗时（`serve` / MCP 的 `temp.clean` 曾因此超时）；`homework.submit` 新增 `--clazzid`，预览 next 与重跑命令保留班号，只读回查按目标课程 / 班号定位，重复 `courseid` 下不再返回 `AmbiguousTarget`。
 
+2026-12-28 结构优化：`control` 从 `packs` 移到顶层 `src/control/`，`RuntimeServices` 移到 `src/services.rs`，能力包共享代码集中在 `src/packs/shared/`；新增 `tests/architecture_boundaries.rs` 固定 kernel 与 packs 的依赖边界；用参数对象与句柄收掉全部 `#[allow(clippy::too_many_arguments)]`（25 → 0）。
+
 ## 总状态
 
 - 工作树已含 v2：2 个 package（`crates/xxt-core` + 根 package `xxt`）、1 个 bin `xxt`、30 条 Agent 命令 + 隐藏 `__worker`、本机 / 远程 CLI、`xxt agent run`、`xxt serve`、`xxt mcp`、部署制品与运维文档。
@@ -11,7 +13,7 @@
 - 唯一契约源位于 `crates/xxt-core/src/contract/v2`；旧 v1 contract 与 `schemas/`（11 个 JSON）已删除，JSON Schema 由 `schemars` 从契约类型派生，经 `xxt schema <id>` 或 manifest 获取，不再维护手写文件。
 - R3 旧模块（`src/app`、`src/run`、`src/engine`、`src/store` 等）已清理；`src/proto` 保留为学习通协议层（端点、模型、解析器、会话与 transport）。
 - 验证以离线 fixture、fake / replay transport 与脚本化 HTTP mock 为主；真实账号做了有限验证（见下表）；目标课程 20/20 完成，其他课程验证受阻。
-- 质量门禁以协调者全量门禁结果为准：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --no-fail-fast` 与 `cargo build --bin xxt`；**当前测试总数、逐目标通过数与 doc-test 套件待协调者全量门禁后回填（占位）**。
+- 质量门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --no-fail-fast` 与 `cargo build --bin xxt` 本轮全部通过；41 个测试目标，745 passed / 0 failed / 1 ignored（`perf_budget` 显式忽略），含 2 个 doc-test 目标。
 - CLI / 运行时补齐：非 TTY 密码只读 stdin 首行，TTY 隐藏输入并在中断时恢复终端；远程 `agent run` 先做 manifest 预检；`base_url` 拒绝 userinfo 且 Debug 脱敏；blob 覆盖改为原子替换；asset 写入校验 `bytes`；事件提交唤醒 `events.wait`（同进程毫秒级，事务后通知，100 ms 兜底）；`/metrics` 增加固定标签指标；JSON 行日志只写 stderr，`XXT_LOG` 控级并过滤敏感字段。
 
 ## 模块完成情况
@@ -23,6 +25,8 @@
 | `kernel/{config,secrets}` | 已实现 | TOML 配置校验、密钥引用（`secret_file` 0600 / `secret_env`）、AES-256-GCM 主密钥与加解密 |
 | `kernel/{gate,runs,challenge,solver}` | 已实现 | 六类预算与退避、Permit；runs 租约 / checkpoint / 活跃唯一索引；challenge 生命周期（antispider context、materialize / quiz 绑定 run challenge、`open_challenge_for_run`；profile 级无 run 读挑战去重，`read.antispider:<command_id>` TTL 300 s 且不写 `challenge.pending` 事件）；Solver 链（默认人工交码；首个策略为 `http` / `command` 时自动认领→求解→校验→消费并最多重放原读一次） |
 | `kernel/{cas,temp,events,notify}` | 已实现 | 200 MiB / 2 GiB CAS、固定 TempRoot 与保护集清理；answer-set blob 仅当前 profile CAS 解析（缺失 `InputMissing`、损坏 `ValidationFailed`）；事件与 outbox 同事务；Webhook 签名、重试、死信 |
+| `services` | 已实现 | 组合根构造 `RuntimeServices`（Gate / Secrets / SolverChain / Platform），经 `Context` 的 `Arc<dyn Any + Send + Sync>` 槽位注入，pack 用 `require_services(ctx)` 取用；kernel 不依赖 `services` |
+| `packs/shared` | 已实现 | 跨能力包共享 course / pagination / question / artifact / form / media / tx / validation / read_challenge；只依赖 kernel / proto / chaoxing / xxt-core，不引用任何 pack；边界由 `tests/architecture_boundaries.rs` 校验 |
 | `proto` | 已实现（部分协议未验证） | 学习通端点常量、模型、解析器、登录加密与会话传输；通用 antispider 端点与错误注册表；章节完成状态解析（`icon_yiwanc` / `catalog_points_yi` / `未完成` 文本，冲突 Unknown）；「章节未开放」`ParseDrift` fail-closed；页面 fixture 覆盖解析分支 |
 | `chaoxing` | 已实现（部分协议未验证） | Platform 会话池、加密 cookie、GateTransport、作答页 / 任务卡 / 资产 / 结果页解析、签到提交与通用 antispider 取图 / 交码；资产下载错误分级；登录二次校验未取证；本地 cookie 导入（Netscape `cookies.txt` 解析、探测 `i.chaoxing.com/base` 并核对 uid、复用加密 cookie 存储、轮换 CAS 写回） |
 | `packs/account` | 已实现 | `account.login` / `account.status` / `account.doctor`；密码只在内存；`login --cookie-file` 仅本机导入 Netscape `cookies.txt`，`--server` 拒绝，无新增 Agent 命令 |
@@ -31,7 +35,7 @@
 | `packs/study` | 已实现（部分协议未验证） | `study start/pending/claim/answer/files/pause`、视频 / 音频上报（认服务端 `isPassed`）、`[study.video]` 默认 fast 与 instant 探针回退、discovery 固定全量 7 页扫描 / 256 溢出 Conflict / 去重 / 心跳、只跳过明确 `Completed` 章节、quiz 认领 / 提交（启用 raw `0..=10`、`14`、`15`、`16`、`18`、`19`；组合题 children 仅 `0..=4`；单题空位上限 128；缺 `jtoken` / 回查先目标页再整章；确认通过单事务 `commit_pass` 原子推进 intent/checkpoint/run/事件，事务失败转只读对账恢复（不置 `failed`，不重发 POST）；quiz 附件每次上传成功写 checkpoint 并复用 `objectid`，上传失败返回 `waiting(answer)`；旧 checkpoint 题干迁移 CAS）、`study.files` 同 `objectid` 复用、连续 Passed 合并持久化、媒体 403/9010 严格恢复（最多 2 次）、全程租约心跳；document / reading 完成上报并严格确认响应（`ParseDrift` fail-closed）；Reading 仅离线 fixture |
 | `packs/captcha` | 已实现（部分协议未验证） | `captcha pending/answer` 与 Solver 链；通用 antispider 302 / 202 判定；登录二次校验返回 `Unsupported` |
 | `packs/checkin` | 已实现（真实写未验证） | `checkin.list` 实时 `activelist`、`checkin.answer` 仅无需拍照的点击（`otherId=0` 且 `ifphoto=0`）与已保存位置的定位签到（`otherId=4`）、`checkin.location` 按 profile 读写位置；手机专属类型返回 `PhoneOnly`，未保存位置返回 `LocationRequired`；不写 events / outbox |
-| `packs/control` | 已实现 | `run status/resume`、`events wait`、`temp clean`、隐藏 `__worker`；本机 `--detach` 成功后仅对 `running` 或 `waiting(captcha\|rate\|window)` 拉起 `__worker <run-id>`，`waiting(answer\|manual\|auth)` 不拉起；`run resume` 对 `waiting(captcha)` 用 `open_challenge_for_run`，开放 challenge 未解除返回 409 且不自唤醒 |
+| `control` | 已实现 | 顶层 `src/control/`：`run status/resume`、`events wait`、`temp clean`、隐藏 `__worker`；本机 `--detach` 成功后仅对 `running` 或 `waiting(captcha\|rate\|window)` 拉起 `__worker <run-id>`，`waiting(answer\|manual\|auth)` 不拉起；`run resume` 对 `waiting(captcha)` 用 `open_challenge_for_run`，开放 challenge 未解除返回 409 且不自唤醒 |
 | `agent` | 已实现（真机 driver 与外部转写未验证） | runner、本机 / 远程端口、TempRoot 工作区、Pi / Codex / command driver、env 白名单与进程树清理；`audio_mode=transcribe` 默认，`native` 当前对所有驱动预检拒绝；`[agent.transcribe]` 支持 `none` / `http` / `command`（HTTP 3 路并发、sha256 去重、整批绝对 deadline；command 超时杀进程树），转写文本只写当前 attempt 工作区 `transcripts/<sha256>.txt`；`Submitted` 立即重查、失败 / 瞬时退避 200 ms 起；driver 探测按路径 / 大小 / mtime 缓存，失败清缓存；工作区原子覆写；提交作答前经 port `put_blob` 上传本地附件并改写为 `blob:<sha>`（默认 port 返回 Unsupported；本地 dispatcher 写当前 profile CAS，远程 HTTP PUT） |
 | `mcp` | 已实现（真实客户端 / 远程外网未验证） | `xxt mcp` stdio JSON-RPC 2.0 服务端；30 个 `xxt_<id>` 工具；协议版本 2025-11-25 / 2025-06-18 / 2025-03-26 / 2024-11-05；在途 `tools/call` 16、待调度 256、EOF 宽限 200 ms；复用 dispatcher / RemoteClient |
 | `serve` | 已实现 | HTTP `/v1`、鉴权 / 作用域 / 限流、worker supervisor、outbox dispatcher、GC、`serve.lock`、内嵌 agent 预检；命令 body 读取前完成 profile 解析；`/readyz` 轻量只读 DB 探测；事件 / outbox 即时唤醒 + 200 ms 兜底；supervisor 跳过仍有开放 challenge 的 waiting / stale-running run，challenge 消费 / 过期后恢复，等待 challenge 的 409 不自唤醒；`PUT /v1/blobs/{sha}` 入当前 profile CAS；管理命令不在 manifest |
@@ -81,14 +85,14 @@
 | `cargo fmt --all -- --check` | 通过 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 通过 |
 | `cargo build --bin xxt` | 通过 |
-| `cargo test --workspace --no-fail-fast` | 通过：40 个测试目标，743 passed / 0 failed / 1 ignored（`perf_budget` 显式忽略）；含 2 个 doc-test 目标 |
+| `cargo test --workspace --no-fail-fast` | 通过：41 个测试目标，745 passed / 0 failed / 1 ignored（`perf_budget` 显式忽略）；含 2 个 doc-test 目标 |
 | `cargo check --quiet --bin xxt`、`cargo metadata --locked --no-deps --format-version 1` | 通过（`Cargo.lock` 与 `Cargo.toml` 一致） |
 | `XXT_HOME=<临时目录> xxt --config deploy/xxt.toml.example doctor` | 通过（退出码 0，db / temp / key 三项） |
 | `xxt manifest` / `xxt <子命令> --help` | 通过；30 条命令的 id、CLI 词、scope、effect、durable、pauses 已核对；`study pause <run> --reason manual` 为位置参数 |
 | `key create` / `key list` / `serve` + `/healthz` / `/readyz` / `/metrics` | 通过；输出 `xxt.key-list/v1` 不含明文与哈希；`serve` 输出 `xxt.serve/v1` 就绪对象；缺 profile 返回 `ProfileRequired`（退出码 2）；全局选项在子命令后可用 |
 | `deploy/Dockerfile` 实机验证 | 通过；`rust:1.89-bookworm` 构建、`debian:bookworm-slim` 非 root（uid 10001）、`/data` 持久化、health / readyz / metrics 正常、`SIGTERM` 优雅停机；`Dockerfile.dockerignore` 生效 |
 
-测试目标与通过数：40 个测试目标，743 passed / 0 failed / 1 ignored（`perf_budget` 性能基线显式忽略）。逐目标：
+测试目标与通过数：41 个测试目标，745 passed / 0 failed / 1 ignored（`perf_budget` 性能基线显式忽略）。逐目标（结构指标：`src` + `crates/xxt-core/src` 共 165 个 `.rs` 文件、55,180 行，含内联测试；`tests` 共 26,791 行；`#[allow(clippy::too_many_arguments)]` 0 处）：
 
 | 目标 | passed | failed | ignored |
 |---|---:|---:|---:|
@@ -98,6 +102,7 @@
 | `tests\agent_runner.rs` | 38 | 0 | 0 |
 | `tests\answer_pack.rs` | 37 | 0 | 0 |
 | `tests\answer_types.rs` | 21 | 0 | 0 |
+| `tests\architecture_boundaries.rs` | 2 | 0 | 0 |
 | `tests\binary_serve_e2e.rs` | 6 | 0 | 0 |
 | `tests\checkin_pack.rs` | 17 | 0 | 0 |
 | `tests\cli_surface.rs` | 24 | 0 | 0 |

@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use xxt::control::EVENTS_RETENTION_SECS;
 use xxt::kernel::cas::CasLimits;
 use xxt::kernel::challenge::{Challenges, NewChallenge};
 use xxt::kernel::config::{AgentDriver, Config, Locations, NotifyConfig, WebhookConfig};
@@ -27,7 +28,6 @@ use xxt::kernel::store::{
 };
 use xxt::kernel::temp::TempRoot;
 use xxt::kernel::unix_now;
-use xxt::packs::control::EVENTS_RETENTION_SECS;
 use xxt::serve::{
     authenticate_key, create_key, list_keys, parse_scopes, revoke_key, serve_with_shutdown,
     start_serve, RemoteClient, ServeHandle, ServeOptions,
@@ -662,6 +662,15 @@ async fn http_commands_runs_and_error_mapping() {
     let op = env.seed_profile("13800000022", "bob");
     let ps = pp.to_string();
     let run = env.run(pp, RunKind::Materialize, "serve-test-run-digest");
+    {
+        // 避免后台 worker supervisor 在两次请求之间推进该 run，保证状态对比稳定。
+        let conn = rusqlite::Connection::open(env.locations.data_dir.join("xxt.db")).unwrap();
+        conn.execute(
+            "UPDATE runs SET state = 'waiting', waiting_reason = 'answer' WHERE id = ?1",
+            rusqlite::params![run.id],
+        )
+        .unwrap();
+    }
     let handle = env.start().await;
     let api = Api::new(&handle);
     let rb = env.issue_key("read-bound", &[ApiScope::Read], Some(pp));

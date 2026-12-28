@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -5,7 +6,6 @@ use serde_json::{json, Value};
 use crate::kernel::config::Config;
 use crate::kernel::error::KernelError;
 use crate::kernel::registry::{Registry, RegistryError};
-use crate::kernel::services::RuntimeServices;
 use crate::kernel::store::Store;
 use crate::kernel::temp::TempRoot;
 use crate::kernel::waiter::{TokioWaiter, Waiter};
@@ -16,7 +16,7 @@ pub struct Context {
     pub temp: TempRoot,
     pub clock: Arc<dyn Clock>,
     pub config: Config,
-    pub services: Option<Arc<RuntimeServices>>,
+    services: Option<Arc<dyn Any + Send + Sync>>,
     profile_id: Option<i64>,
     source: InvocationSource,
     waiter: Option<Arc<dyn Waiter>>,
@@ -36,9 +36,13 @@ impl Context {
         }
     }
 
-    pub fn with_services(mut self, services: Arc<RuntimeServices>) -> Self {
+    pub fn with_services<S: Any + Send + Sync + 'static>(mut self, services: Arc<S>) -> Self {
         self.services = Some(services);
         self
+    }
+
+    pub(crate) fn services_handle(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.services.clone()
     }
 
     pub fn with_waiter(mut self, waiter: Arc<dyn Waiter>) -> Self {
@@ -60,12 +64,6 @@ impl Context {
 
     pub fn source(&self) -> InvocationSource {
         self.source
-    }
-
-    pub fn require_services(&self) -> Result<Arc<RuntimeServices>, KernelError> {
-        self.services.clone().ok_or_else(|| {
-            KernelError::internal("该命令需要运行时服务：请通过 Context::with_services 注入")
-        })
     }
 }
 

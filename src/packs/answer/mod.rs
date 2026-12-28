@@ -31,22 +31,18 @@ macro_rules! bail {
     ($($tt:tt)*) => { return Err(kerr!{ $($tt)* }) };
 }
 
-mod artifact;
 mod submit;
-
-pub(crate) use artifact::ArtifactAccess;
 pub use submit::{reconcile_submit_run, resume_submit_run, resume_submit_run_for_profile};
 
-use std::collections::BTreeMap;
 use std::fmt;
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use xxt_core::contract::v2::manifest::{Effect, PauseKind, Scope};
 use xxt_core::contract::v2::{
-    answer_set_digest, AnswerError, AnswerSet, ArtifactKind, CompositeChildAnswer, ErrorCode,
-    NextStep, Question, QuestionSet, ValidatedAnswer, ValidatedArtifact, WriteMode, WriteOutput,
-    WritePreview, WritePreviewVersion, WriteQuestionSummary, WriteRequestSummary, WriteTarget,
+    answer_set_digest, AnswerSet, ErrorCode, NextStep, QuestionSet, ValidatedAnswer, WriteMode,
+    WriteOutput, WritePreview, WritePreviewVersion, WriteQuestionSummary, WriteRequestSummary,
+    WriteTarget,
 };
 
 use crate::chaoxing::Platform;
@@ -54,15 +50,17 @@ use crate::kernel::command::{BoxFuture, Command, CommandMeta, TypedCommand};
 use crate::kernel::dispatcher::Context;
 use crate::kernel::error::KernelError;
 use crate::kernel::registry::Registry;
-use crate::kernel::runs::sha256_hex;
 use crate::kernel::store::Store;
-use crate::proto::model::{Course, HomeworkItem, SubmitForm, UploadContext};
+use crate::proto::model::{Course, HomeworkItem, SubmitForm};
 
-use super::library::common::{
+use crate::packs::shared::artifact::ArtifactAccess;
+use crate::packs::shared::course::{
     course_keyword, is_pending, resolve_course, resolve_course_selector, resolve_index,
     resolve_work_item,
 };
-use super::library::question::build_question_set;
+use crate::packs::shared::form::fill_form;
+use crate::packs::shared::question::build_question_set;
+use crate::packs::shared::validation::answer_error;
 
 /// `homework.submit` 的参数。`answers` 全文敏感，Debug 永不回显。
 #[derive(Clone, Deserialize, JsonSchema)]
@@ -135,7 +133,7 @@ async fn submit_async(
             "dry_run 与 yes 互斥：只预览用 --dry-run，确认提交用 --yes",
         ));
     }
-    let services = ctx.require_services()?;
+    let services = crate::services::require_services(ctx)?;
     let index = resolve_index(args.index, args.n)?;
     let keyword = course_keyword(&args.course)?;
     let course = resolve_course(
@@ -161,10 +159,6 @@ async fn submit_async(
                     &services.platform,
                     profile_id,
                     &keyword,
-                    &course,
-                    index,
-                    &business_key,
-                    &answer_digest,
                     intent,
                 )
                 .await
@@ -186,16 +180,16 @@ async fn submit_async(
         index,
     )
     .await?;
-    let prepared = prepare_submit(
-        &services.platform,
-        &mut ctx.store,
+    let prepared = prepare_submit(PrepareSubmit {
+        platform: &services.platform,
+        store: &mut ctx.store,
         profile_id,
-        &course,
-        &item,
+        course: &course,
+        item: &item,
         index,
-        &args.answers,
-        &access,
-    )
+        answers: &args.answers,
+        access: &access,
+    })
     .await?;
 
     if !args.yes {
@@ -223,10 +217,6 @@ async fn submit_async(
             &services.platform,
             profile_id,
             &keyword,
-            &course,
-            index,
-            &prepared.business_key,
-            &prepared.answer_set_digest,
             intent,
         )
         .await
@@ -237,11 +227,13 @@ async fn submit_async(
         ctx,
         &services.platform,
         profile_id,
-        &keyword,
-        &course,
-        &item,
+        submit::SubmitTarget {
+            course_keyword: &keyword,
+            course: &course,
+            item: &item,
+            args: &args,
+        },
         prepared,
-        &args,
     )
     .await
     .map(WriteOutput::Result)
@@ -341,17 +333,28 @@ pub(super) fn business_key(course_id: &str, index: u32, answer_digest: &str) -> 
     format!("homework:{}:{index}:{answer_digest}", course_id.trim())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn prepare_submit(
-    platform: &Platform,
-    store: &mut Store,
-    profile_id: i64,
-    course: &Course,
-    item: &HomeworkItem,
-    index: u32,
-    answers: &AnswerSet,
-    access: &ArtifactAccess,
-) -> Result<Prepared, KernelError> {
+pub(super) struct PrepareSubmit<'a> {
+    pub platform: &'a Platform,
+    pub store: &'a mut Store,
+    pub profile_id: i64,
+    pub course: &'a Course,
+    pub item: &'a HomeworkItem,
+    pub index: u32,
+    pub answers: &'a AnswerSet,
+    pub access: &'a ArtifactAccess,
+}
+
+pub(super) async fn prepare_submit(req: PrepareSubmit<'_>) -> Result<Prepared, KernelError> {
+    let PrepareSubmit {
+        platform,
+        store,
+        profile_id,
+        course,
+        item,
+        index,
+        answers,
+        access,
+    } = req;
     let work_page = platform
         .homework_work_page(store, profile_id, item.url.clone())
         .await?
@@ -405,326 +408,6 @@ fn pick_id(primary: &str, fallback: &str) -> String {
     }
 }
 
-pub(crate) fn fill_form(
-    form: &SubmitForm,
-    validated: &[ValidatedAnswer],
-    question_set: &QuestionSet,
-) -> Result<(SubmitForm, Vec<WriteQuestionSummary>), KernelError> {
-    fill_form_inner(form, validated, question_set, &BTreeMap::new(), false)
-}
-
-/// 提交前填入答案并附加已完成上传的附件嵌入 HTML；缺少任一附件嵌入时失败关闭。
-pub(crate) fn fill_form_with_embeds(
-    form: &SubmitForm,
-    validated: &[ValidatedAnswer],
-    question_set: &QuestionSet,
-    embeds: &BTreeMap<(String, u32), String>,
-) -> Result<(SubmitForm, Vec<WriteQuestionSummary>), KernelError> {
-    fill_form_inner(form, validated, question_set, embeds, true)
-}
-
-fn fill_form_inner(
-    form: &SubmitForm,
-    validated: &[ValidatedAnswer],
-    question_set: &QuestionSet,
-    embeds: &BTreeMap<(String, u32), String>,
-    require_embeds: bool,
-) -> Result<(SubmitForm, Vec<WriteQuestionSummary>), KernelError> {
-    let mut form = form.clone();
-    let mut summaries = Vec::with_capacity(validated.len());
-    for answer in validated {
-        let qid = answer.qid();
-        let slot = form
-            .slots
-            .iter()
-            .find(|slot| slot.qid == qid)
-            .cloned()
-            .ok_or_else(|| {
-                KernelError::new(
-                    ErrorCode::ParseDrift,
-                    format!("作答页缺少题 {qid} 的提交槽位"),
-                )
-            })?;
-        let mut fields = Vec::new();
-        match answer {
-            ValidatedAnswer::Choice { option_keys, .. } => {
-                let key = option_keys.first().ok_or_else(|| {
-                    KernelError::new(
-                        ErrorCode::ValidationFailed,
-                        format!("题 {qid} 的单选题答案为空"),
-                    )
-                })?;
-                let field = require_answer_field(&slot, qid)?;
-                set_field(&mut form, &field, key)?;
-                fields.push(field);
-            }
-            ValidatedAnswer::MultiChoice { option_keys, .. } => {
-                let field = require_answer_field(&slot, qid)?;
-                let mut keys = option_keys.clone();
-                keys.sort();
-                set_field(&mut form, &field, &keys.concat())?;
-                fields.push(field);
-            }
-            ValidatedAnswer::Judge { value, .. } => {
-                let field = require_answer_field(&slot, qid)?;
-                set_field(&mut form, &field, if *value { "true" } else { "false" })?;
-                fields.push(field);
-            }
-            ValidatedAnswer::Text {
-                text, artifacts, ..
-            } => {
-                let field = require_answer_field(&slot, qid)?;
-                let html =
-                    render_text_with_artifacts(text, artifacts.len(), qid, embeds, require_embeds)?;
-                set_field(&mut form, &field, &html)?;
-                fields.push(field);
-            }
-            ValidatedAnswer::FillBlank { blanks, .. } => {
-                let mut blanks = blanks.clone();
-                blanks.sort_by_key(|blank| blank.index);
-                if slot.editor_fields.is_empty() {
-                    let raw = question_set
-                        .questions
-                        .iter()
-                        .find(|question| question.qid == qid)
-                        .map(|question| question.raw_answer_type);
-                    if matches!(raw, Some(9 | 10)) {
-                        return Err(KernelError::new(
-                            ErrorCode::ParseDrift,
-                            format!("作答页缺少题 {qid} 的多空编辑器字段"),
-                        ));
-                    }
-                    let joined = blanks
-                        .iter()
-                        .map(|blank| blank.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let field = require_answer_field(&slot, qid)?;
-                    set_field(&mut form, &field, &render_text_html(&joined))?;
-                    fields.push(field);
-                } else {
-                    for blank in &blanks {
-                        let expected = format!("answerEditor{}{}", qid, blank.index);
-                        let field = if slot.editor_fields.iter().any(|name| name == &expected) {
-                            expected
-                        } else {
-                            return Err(KernelError::new(
-                                ErrorCode::ParseDrift,
-                                format!("作答页缺少题 {qid} 第 {} 空的提交字段", blank.index),
-                            ));
-                        };
-                        set_field(&mut form, &field, &blank.text)?;
-                        fields.push(field);
-                    }
-                }
-            }
-            ValidatedAnswer::Composite { answers, .. } => {
-                let question = question_set
-                    .questions
-                    .iter()
-                    .find(|question| question.qid == qid)
-                    .ok_or_else(|| {
-                        KernelError::new(
-                            ErrorCode::ValidationFailed,
-                            format!("题 {qid} 不在题目集中"),
-                        )
-                    })?;
-                let encoded = encode_composite_answer(question, answers, embeds, require_embeds)?;
-                let field = require_answer_field(&slot, qid)?;
-                set_field(&mut form, &field, &encoded)?;
-                fields.push(field);
-            }
-        }
-        let number = question_set
-            .questions
-            .iter()
-            .find(|question| question.qid == qid)
-            .map(|question| question.number)
-            .unwrap_or(1);
-        summaries.push(WriteQuestionSummary {
-            qid: qid.to_string(),
-            number,
-            kind: answer.kind().to_string(),
-            fields,
-        });
-    }
-    Ok((form, summaries))
-}
-
-/// 组合题 14/15/16/19：生成 `answer{父qid}` 的原生 JSON 字符串。
-///
-/// 形状与页面 `setReadComprehensionAnswer`（`biz-final-quiz.html:1873-1935`）一致：
-/// 单个数组、单个对象，对象按页面子题顺序插入子题 qid，每项为
-/// `{"type":<子题原码>,"answer":<编码>}`；0 为提交值字符串、1 为按字母序拼接的字符串、
-/// 2 为 `[{"content":"<p>…</p>","name":"1"},…]`、3 为 JSON bool、4 为富文本 HTML
-/// 字符串。JSON 由本函数按插入顺序拼装，不依赖 `serde_json::Map` 的键顺序；qid 与
-/// 字符串值用 JSON 转义，表单 URL 编码交给提交层。
-fn encode_composite_answer(
-    question: &Question,
-    answers: &std::collections::BTreeMap<String, CompositeChildAnswer>,
-    embeds: &BTreeMap<(String, u32), String>,
-    require_embeds: bool,
-) -> Result<String, KernelError> {
-    let mut out = String::from("[{");
-    for (index, child) in question.children.iter().enumerate() {
-        let value = answers.get(&child.qid).ok_or_else(|| {
-            KernelError::new(
-                ErrorCode::ValidationFailed,
-                format!("组合题 {} 缺少子题 {} 的答案", question.qid, child.qid),
-            )
-        })?;
-        if index > 0 {
-            out.push(',');
-        }
-        let key = serde_json::to_string(&child.qid)
-            .map_err(|err| KernelError::internal(format!("组合题子题 qid JSON 编码失败：{err}")))?;
-        out.push_str(&key);
-        out.push_str(":{\"type\":");
-        out.push_str(&child.raw_answer_type.to_string());
-        out.push_str(",\"answer\":");
-        match (child.raw_answer_type, value) {
-            (0, CompositeChildAnswer::Choice(option_key)) => {
-                let encoded = serde_json::to_string(option_key).map_err(|err| {
-                    KernelError::internal(format!("组合题选项 JSON 编码失败：{err}"))
-                })?;
-                out.push_str(&encoded);
-            }
-            (1, CompositeChildAnswer::MultiChoice(option_keys)) => {
-                let mut keys = option_keys.clone();
-                keys.sort();
-                let joined = keys.concat();
-                let encoded = serde_json::to_string(&joined).map_err(|err| {
-                    KernelError::internal(format!("组合题多选 JSON 编码失败：{err}"))
-                })?;
-                out.push_str(&encoded);
-            }
-            (2, CompositeChildAnswer::FillBlank(answer)) => {
-                let blanks: Vec<serde_json::Value> = answer
-                    .blanks
-                    .iter()
-                    .map(|blank| {
-                        serde_json::json!({
-                            "content": render_text_html(&blank.text),
-                            "name": blank.index.to_string(),
-                        })
-                    })
-                    .collect();
-                let encoded = serde_json::to_string(&blanks).map_err(|err| {
-                    KernelError::internal(format!("组合题填空 JSON 编码失败：{err}"))
-                })?;
-                out.push_str(&encoded);
-            }
-            (3, CompositeChildAnswer::Judge(value)) => {
-                out.push_str(if *value { "true" } else { "false" });
-            }
-            (4, CompositeChildAnswer::Text(answer)) => {
-                let artifact_count = answer.artifacts.as_deref().map_or(0, <[_]>::len);
-                let owner = format!("{}/{}", question.qid, child.qid);
-                let html = render_text_with_artifacts(
-                    &answer.text,
-                    artifact_count,
-                    &owner,
-                    embeds,
-                    require_embeds,
-                )?;
-                let encoded = serde_json::to_string(&html).map_err(|err| {
-                    KernelError::internal(format!("组合题文本 JSON 编码失败：{err}"))
-                })?;
-                out.push_str(&encoded);
-            }
-            _ => {
-                return Err(KernelError::new(
-                    ErrorCode::ValidationFailed,
-                    format!(
-                        "组合题 {} 子题 {} 的答案类型与原码 {} 不匹配",
-                        question.qid, child.qid, child.raw_answer_type
-                    ),
-                ));
-            }
-        }
-        out.push('}');
-    }
-    out.push_str("}]");
-    Ok(out)
-}
-
-/// 文本答案按编辑器的 HTML 形状提交：每行一个 `<p>`，HTML 特殊字符转义。
-/// 与参考 `wrap_text_answer` 一致；契约层仍只接受纯文本。
-fn render_text_with_artifacts(
-    text: &str,
-    artifact_count: usize,
-    owner: &str,
-    embeds: &BTreeMap<(String, u32), String>,
-    require_embeds: bool,
-) -> Result<String, KernelError> {
-    let mut out = render_text_html(text);
-    for slot in 0..artifact_count {
-        let key = (owner.to_string(), u32::try_from(slot).unwrap_or(u32::MAX));
-        match embeds.get(&key) {
-            Some(embed) => out.push_str(embed),
-            None if require_embeds => {
-                return Err(KernelError::new(
-                    ErrorCode::Internal,
-                    format!("题 {owner} 的附件 {slot} 缺少上传嵌入结果"),
-                ));
-            }
-            None => {}
-        }
-    }
-    Ok(out)
-}
-
-fn render_text_html(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for line in text.split(['\n', '\r']) {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        out.push_str("<p>");
-        escape_html_into(line, &mut out);
-        out.push_str("</p>");
-    }
-    out
-}
-
-fn escape_html_into(text: &str, out: &mut String) {
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#x27;"),
-            _ => out.push(ch),
-        }
-    }
-}
-
-fn require_answer_field(
-    slot: &crate::proto::model::AnswerSlot,
-    qid: &str,
-) -> Result<String, KernelError> {
-    slot.answer_field.clone().ok_or_else(|| {
-        KernelError::new(
-            ErrorCode::ParseDrift,
-            format!("作答页缺少题 {qid} 的 answer 字段"),
-        )
-    })
-}
-
-fn set_field(form: &mut SubmitForm, name: &str, value: &str) -> Result<(), KernelError> {
-    let field = form
-        .fields
-        .iter_mut()
-        .find(|field| field.name == name)
-        .ok_or_else(|| {
-            KernelError::new(ErrorCode::ParseDrift, format!("作答页表单缺少字段 {name}"))
-        })?;
-    field.value = value.to_string();
-    Ok(())
-}
-
 fn request_summary(form: &SubmitForm) -> WriteRequestSummary {
     request_summary_from_path(
         &endpoint_path(&form.action_url),
@@ -758,208 +441,6 @@ fn endpoint_path(action_url: &str) -> String {
     } else {
         without_query.to_string()
     }
-}
-
-/// 已上传附件在 checkpoint 中的最小记录；不包含本地路径、文件名或答案内容。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct UploadedArtifactRecord {
-    pub owner: String,
-    pub slot: u32,
-    pub kind: ArtifactKind,
-    pub sha256: String,
-    pub objectid: String,
-    pub embed_digest: String,
-}
-
-/// 待上传附件：`owner` 为顶层题 qid 或组合题 `父qid/子qid`，`slot` 为该答案内序号。
-#[derive(Debug, Clone)]
-pub(crate) struct PendingArtifact {
-    pub qid: String,
-    pub owner: String,
-    pub slot: u32,
-    pub artifact: ValidatedArtifact,
-}
-
-pub(crate) fn pending_artifacts(
-    validated: &[ValidatedAnswer],
-    access: &ArtifactAccess,
-) -> Result<Vec<PendingArtifact>, KernelError> {
-    let mut pending = Vec::new();
-    for answer in validated {
-        match answer {
-            ValidatedAnswer::Text { qid, artifacts, .. } => {
-                for (slot, artifact) in artifacts.iter().enumerate() {
-                    pending.push(PendingArtifact {
-                        qid: qid.clone(),
-                        owner: qid.clone(),
-                        slot: u32::try_from(slot)
-                            .map_err(|_| KernelError::internal("附件数量超出上限"))?,
-                        artifact: artifact.clone(),
-                    });
-                }
-            }
-            ValidatedAnswer::Composite { qid, answers } => {
-                for (child_qid, child) in answers {
-                    let CompositeChildAnswer::Text(text) = child else {
-                        continue;
-                    };
-                    let Some(artifacts) = &text.artifacts else {
-                        continue;
-                    };
-                    for (slot, artifact) in artifacts.iter().enumerate() {
-                        let validated = access
-                            .validate_artifact(child_qid, artifact)
-                            .map_err(answer_error)?;
-                        pending.push(PendingArtifact {
-                            qid: child_qid.clone(),
-                            owner: format!("{qid}/{child_qid}"),
-                            slot: u32::try_from(slot)
-                                .map_err(|_| KernelError::internal("附件数量超出上限"))?,
-                            artifact: validated,
-                        });
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    pending.sort_by(|left, right| {
-        left.owner
-            .cmp(&right.owner)
-            .then(left.slot.cmp(&right.slot))
-    });
-    Ok(pending)
-}
-
-/// 与 D60 一致的附件嵌入 HTML：图片进 `<img>`，非图片进 `<a>`（文件名转义）。
-pub(crate) fn embed_html(artifact: &ValidatedArtifact, objectid: &str) -> String {
-    if artifact.kind == ArtifactKind::Image {
-        format!(
-            r#"<img class="ans-ued-img" src="https://p.ananas.chaoxing.com/star4/{objectid}/origin.png">"#
-        )
-    } else {
-        let mut out = String::from(r#"<a href="/mooc-ans/ueditorupload/read?objectId="#);
-        out.push_str(objectid);
-        out.push_str("\">");
-        escape_html_into(&artifact.filename, &mut out);
-        out.push_str("</a>");
-        out
-    }
-}
-
-/// objectid 会被直接拼入嵌入 HTML/URL；只允许安全字符，避免属性或路径注入。
-pub(crate) fn valid_objectid(objectid: &str) -> bool {
-    !objectid.is_empty()
-        && objectid.len() <= 128
-        && objectid != "."
-        && objectid != ".."
-        && objectid
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-}
-
-/// 复用已有上传记录；没有匹配记录时先重新校验本地文件再上传一次。
-///
-/// 上传前复核可缩小 TOCTOU 窗口，但复核与上传打开文件之间仍有竞态；
-/// 相同内容出现在不同 owner/slot 时按各自槽位独立上传（不做跨槽位去重）。
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn resolve_or_upload_artifact(
-    platform: &Platform,
-    store: &mut Store,
-    profile_id: i64,
-    upload: &UploadContext,
-    referer: &str,
-    item: &PendingArtifact,
-    records: &mut Vec<UploadedArtifactRecord>,
-    access: &ArtifactAccess,
-) -> Result<String, KernelError> {
-    if let Some(record) = records.iter().rev().find(|record| {
-        record.owner == item.owner
-            && record.slot == item.slot
-            && record.kind == item.artifact.kind
-            && record.sha256 == item.artifact.sha256
-            && valid_objectid(&record.objectid)
-            && record.embed_digest
-                == sha256_hex(embed_html(&item.artifact, &record.objectid).as_bytes())
-    }) {
-        return Ok(embed_html(&item.artifact, &record.objectid));
-    }
-    let path = access
-        .recheck_for_upload(&item.qid, &item.artifact)
-        .map_err(answer_error)?;
-    let objectid = platform
-        .homework_upload_attachment(store, profile_id, upload, referer, &item.artifact, &path)
-        .await?;
-    if !valid_objectid(&objectid) {
-        return Err(KernelError::new(
-            ErrorCode::ParseDrift,
-            "附件上传返回的 objectid 非法",
-        ));
-    }
-    let embed = embed_html(&item.artifact, &objectid);
-    let embed_digest = sha256_hex(embed.as_bytes());
-    records.retain(|record| !(record.owner == item.owner && record.slot == item.slot));
-    records.push(UploadedArtifactRecord {
-        owner: item.owner.clone(),
-        slot: item.slot,
-        kind: item.artifact.kind,
-        sha256: item.artifact.sha256.clone(),
-        objectid,
-        embed_digest,
-    });
-    Ok(embed)
-}
-
-pub(crate) fn answer_error(err: AnswerError) -> KernelError {
-    let code = err.code();
-    let message = err.to_string();
-    let details = match &err {
-        AnswerError::DuplicateQid { qid }
-        | AnswerError::UnknownQid { qid }
-        | AnswerError::MissingQid { qid } => {
-            serde_json::json!({ "qid": qid })
-        }
-        AnswerError::QuestionUnsupported {
-            unsupported_count,
-            raw_types,
-            qids,
-            truncated,
-        } => serde_json::json!({
-            "unsupported_count": unsupported_count,
-            "raw_types": raw_types,
-            "qids": qids,
-            "truncated": truncated,
-        }),
-        AnswerError::InvalidQuestion { qid, reason } => {
-            serde_json::json!({ "qid": qid, "reason": reason })
-        }
-        AnswerError::KindMismatch {
-            qid,
-            expected,
-            actual,
-        } => serde_json::json!({
-            "qid": qid,
-            "expected": expected,
-            "actual": actual,
-        }),
-        AnswerError::InvalidAnswer { qid, field, reason } => {
-            serde_json::json!({ "qid": qid, "field": field, "reason": reason })
-        }
-        AnswerError::ArtifactMissing { qid, field } => {
-            serde_json::json!({ "qid": qid, "field": field })
-        }
-    };
-    let hint = if code == ErrorCode::Unsupported {
-        "题集含 v1 未支持的题型；不支持题无法提交，请移除后重试或等待后续版本"
-    } else {
-        "按 answer-set 契约修正 answers.json 中的缺失、重复、越界或非法项后重试"
-    };
-    KernelError::new(code, message)
-        .with_details(details)
-        .with_next(NextStep::Fix {
-            hint: hint.to_string(),
-        })
 }
 
 /// 只读回查的稳定结果；`state` 为 `Pending` 表示平台回查未发现已提交。

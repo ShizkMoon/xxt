@@ -6,7 +6,6 @@
 
 use rusqlite::{params, Connection, Transaction};
 use serde_json::Value;
-use xxt_core::contract::v2::events::WaitingCause;
 use xxt_core::contract::v2::{
     ChallengeAsset, ChallengePayload, ChallengePurpose, NextStep, PauseKind,
 };
@@ -93,25 +92,88 @@ pub(crate) fn reason_to_store(reason: PauseKind) -> WaitingReason {
     }
 }
 
-/// `running -> waiting`：在单个 `BEGIN IMMEDIATE` 事务里更新 run（可选 result）、清租约、
-/// 追加 `run.waiting` 与额外事件。调用方必须持有有效租约。
-#[allow(clippy::too_many_arguments)]
+/// `running -> waiting` 的参数。`cause` 在现有调用路径全部为空，不再暴露。
+pub(crate) struct WaitRun<'a> {
+    pub run_id: &'a str,
+    pub owner: &'a str,
+    pub checkpoint: &'a str,
+    pub reason: PauseKind,
+    pub now: i64,
+    pub not_before: Option<i64>,
+    pub result: Option<&'a str>,
+    pub extra_events: &'a [EventPayload],
+    pub challenge: Option<&'a AntispiderPlan>,
+    pub require_challenge: bool,
+}
+
+impl<'a> WaitRun<'a> {
+    pub fn new(
+        run_id: &'a str,
+        owner: &'a str,
+        checkpoint: &'a str,
+        reason: PauseKind,
+        now: i64,
+    ) -> Self {
+        Self {
+            run_id,
+            owner,
+            checkpoint,
+            reason,
+            now,
+            not_before: None,
+            result: None,
+            extra_events: &[],
+            challenge: None,
+            require_challenge: false,
+        }
+    }
+
+    pub fn with_not_before(mut self, not_before: Option<i64>) -> Self {
+        self.not_before = not_before;
+        self
+    }
+
+    pub fn with_result(mut self, result: &'a str) -> Self {
+        self.result = Some(result);
+        self
+    }
+
+    pub fn with_events(mut self, extra_events: &'a [EventPayload]) -> Self {
+        self.extra_events = extra_events;
+        self
+    }
+
+    pub fn with_challenge(
+        mut self,
+        challenge: &'a AntispiderPlan,
+        require_challenge: bool,
+    ) -> Self {
+        self.challenge = Some(challenge);
+        self.require_challenge = require_challenge;
+        self
+    }
+}
+
+/// 在单个 `BEGIN IMMEDIATE` 事务里更新 run、清租约，追加 `run.waiting` 与额外事件。
+/// 调用方必须持有有效租约。
 pub(crate) fn wait_run(
     store: &mut Store,
     notify: &NotifyConfig,
     secrets: &Secrets,
-    run_id: &str,
-    owner: &str,
-    checkpoint: &str,
-    reason: PauseKind,
-    not_before: Option<i64>,
-    result: Option<&str>,
-    cause: Option<WaitingCause>,
-    extra_events: &[EventPayload],
-    challenge: Option<&AntispiderPlan>,
-    require_challenge: bool,
-    now: i64,
+    spec: WaitRun<'_>,
 ) -> Result<Run, KernelError> {
+    let WaitRun {
+        run_id,
+        owner,
+        checkpoint,
+        reason,
+        now,
+        not_before,
+        result,
+        extra_events,
+        challenge,
+        require_challenge,
+    } = spec;
     crate::kernel::runs::validate_checkpoint(checkpoint)?;
     let tx = store.begin_immediate()?;
     let run = load_run(&tx, run_id)?;
@@ -156,7 +218,10 @@ pub(crate) fn wait_run(
             format!("run {run_id} 的租约已失效"),
         ));
     }
-    let waiting = EventPayload::RunWaiting(RunWaitingData { reason, cause });
+    let waiting = EventPayload::RunWaiting(RunWaitingData {
+        reason,
+        cause: None,
+    });
     append_in_tx(&tx, run.profile_id, Some(run_id), &waiting, notify, now)?;
     for payload in extra_events {
         append_in_tx(&tx, run.profile_id, Some(run_id), payload, notify, now)?;
@@ -241,7 +306,7 @@ pub(crate) async fn plan_antispider_challenge(
     let scope = antispider_scope(run_id, task_point_key);
     let now = ctx.now();
     let existing = {
-        let services = ctx.require_services()?;
+        let services = crate::services::require_services(ctx)?;
         let mut challenges = Challenges::new(&mut ctx.store, &services.secrets);
         challenges.reap(now)?;
         challenges.list_open(Some(profile_id), Some(run_id), now)?
@@ -446,7 +511,11 @@ pub(crate) fn prefix_intents_in_tx(
     let mut out = Vec::new();
     for row in rows {
         let (key, state, digest) = row.map_err(db_err)?;
-        let Some(gen) = crate::packs::study::state::parse_gen(&key) else {
+        let Some(gen) = key
+            .rsplit(':')
+            .next()
+            .and_then(|part| part.parse::<u32>().ok())
+        else {
             continue;
         };
         let state = WriteIntentState::parse(&state)

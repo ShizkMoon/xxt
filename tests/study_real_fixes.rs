@@ -16,16 +16,15 @@ use xxt::kernel::error::KernelError;
 use xxt::kernel::gate::{Budget, Gate};
 use xxt::kernel::registry::Registry;
 use xxt::kernel::secrets::Secrets;
-use xxt::kernel::services::RuntimeServices;
 use xxt::kernel::solver::SolverChain;
 use xxt::kernel::store::{NewProfile, Profile, Store};
 use xxt::kernel::temp::TempRoot;
 use xxt::kernel::FixedClock;
-use xxt::packs;
 use xxt::packs::study::state::{StudyState, TaskKind, TaskPoint};
 use xxt::proto::parse::cards::parse_knowledge_cards;
 use xxt::proto::parse::chapters::parse_chapters;
 use xxt::proto::transport::{Method, Response};
+use xxt::services::RuntimeServices;
 use xxt_core::contract::v2::{CourseDetail, ErrorCode, JobStatus, RunState as ContractRunState};
 
 static NEXT_CASE: AtomicU32 = AtomicU32::new(0);
@@ -101,7 +100,7 @@ impl Env {
 async fn invoke(env: &Env, profile_id: i64, command: &str, args: Value) -> Result<Value, KernelError> {
     let mut ctx = env.context(1_760_000_000);
     let request = CommandRequest::new(command, args, InvocationSource::Local).with_profile(profile_id);
-    let dispatcher = Dispatcher::new(Registry::builtin_with(packs::commands()).unwrap());
+    let dispatcher = Dispatcher::new(Registry::builtin_with(xxt::commands()).unwrap());
     dispatcher.invoke(&mut ctx, request).await
 }
 
