@@ -22,6 +22,10 @@
 | 报 | `events` 日志 + 事务 outbox + Webhook（HMAC-SHA256、指数退避、死信）；`events wait` 长轮询 |
 | 接 | HTTP `/v1`：manifest / schema / commands / events / runs / blobs（GET/PUT）；健康与 Prometheus 指标；`xxt mcp` stdio 服务端（30 个 `xxt_<id>` 工具） |
 
+## 手机端
+
+原生 Android 客户端位于 [android/](android/README.md)，设计与服务端接力方案见 [docs/design/mobile.md](docs/design/mobile.md)。v1 直接复用本仓库的 HTTP 命令面，覆盖签到、位置选择、任务派发与验证处理。
+
 ## 构建与安装
 
 需要 Rust 1.89+（`Cargo.lock` 的 `rusqlite 0.43` 要求；`Cargo.toml` 声明 `rust-version = 1.88`）与 C 编译器（bundled SQLite、rustls/ring）。
