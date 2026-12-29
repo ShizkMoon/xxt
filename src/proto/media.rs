@@ -255,7 +255,7 @@ mod tests {
             course_id: "300000001",
             job_id: "1700000000000001",
             object_id: "a0b1c2d3e4f5061728394a5b6c7d8e9f",
-            // 真实 uid：enc 向量要对得上服务端原文，不能替换；勿再复制到 fixture、文档或日志。
+            // 合成 uid：与 enc 向量一起固定，勿替换成真实账号。
             user_id: "100000001",
             playing_secs: 58,
             duration_secs: 2901,
