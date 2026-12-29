@@ -140,3 +140,91 @@ fn packs_do_not_import_each_other_directly() {
         violations.join("\n")
     );
 }
+
+#[test]
+fn source_modules_start_with_module_documentation() {
+    let mut violations = Vec::new();
+    for base in [root().join("src"), root().join("crates/xxt-core/src")] {
+        for file in rust_files(&base) {
+            let rel = file.strip_prefix(root()).unwrap_or(&file);
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if rel_str.contains("/tests/") || file.file_name().is_some_and(|n| n == "tests.rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&file).expect("读取源码");
+            if !source.trim_start().starts_with("//!") {
+                violations.push(rel_str);
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "以下源码模块缺少文件级文档（//!）：\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn core_contract_stays_pure() {
+    let forbidden = [
+        "tokio::",
+        "reqwest::",
+        "rusqlite::",
+        "clap::",
+        "std::fs",
+        "std::net",
+    ];
+    let mut violations = Vec::new();
+    for file in rust_files(&root().join("crates/xxt-core/src")) {
+        for (line_no, line) in code_lines(&file) {
+            for needle in forbidden {
+                if line.contains(needle) {
+                    violations.push(format!(
+                        "{}:{} 出现 IO 依赖 {needle}",
+                        file.strip_prefix(root()).unwrap_or(&file).display(),
+                        line_no
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "xxt-core 必须保持纯契约：\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn unsafe_code_is_confined_to_platform_boundaries() {
+    let allowed = [
+        "src/agent/driver.rs",
+        "src/agent/workspace.rs",
+        "src/cli/input.rs",
+        "src/serve/lock.rs",
+    ];
+    let mut violations = Vec::new();
+    for base in [root().join("src"), root().join("crates/xxt-core/src")] {
+        for file in rust_files(&base) {
+            let rel = file.strip_prefix(root()).unwrap_or(&file);
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if allowed.contains(&rel_str.as_str()) {
+                continue;
+            }
+            for (line_no, line) in code_lines(&file) {
+                if line.contains("unsafe {")
+                    || line.contains("unsafe fn")
+                    || line.contains("unsafe extern")
+                    || line.contains("unsafe impl")
+                {
+                    violations.push(format!("{rel_str}:{line_no} 使用了 unsafe"));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "unsafe 只能出现在平台 FFI 白名单文件：\n{}",
+        violations.join("\n")
+    );
+}

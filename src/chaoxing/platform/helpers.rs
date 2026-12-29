@@ -134,16 +134,16 @@ pub fn mask_phone(phone: &str) -> String {
 }
 pub(super) fn sanitize_text(text: &str, phone: Option<&str>, password: Option<&str>) -> String {
     let mut out = text.to_string();
-    if let Some(password) = password {
-        if !password.is_empty() {
-            out = out.replace(password, "***");
-        }
+    if let Some(password) = password
+        && !password.is_empty()
+    {
+        out = out.replace(password, "***");
     }
-    if let Some(phone) = phone {
-        if !phone.is_empty() {
-            let masked = mask_phone(phone);
-            out = out.replace(phone, &masked);
-        }
+    if let Some(phone) = phone
+        && !phone.is_empty()
+    {
+        let masked = mask_phone(phone);
+        out = out.replace(phone, &masked);
     }
     out
 }

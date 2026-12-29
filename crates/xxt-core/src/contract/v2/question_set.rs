@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::{wire_enum, QuestionSetVersion};
+use super::{QuestionSetVersion, wire_enum};
 
 /// 页面隐藏 `answertype` 键存在但值为空时调用方使用的哨兵值；保留为未知码处理。
 /// 键完全缺失时：有 `reading_answer` 子题结构推断为 19，否则按 ParseDrift 失败关闭。

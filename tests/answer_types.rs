@@ -1,15 +1,15 @@
 //! `answer` 题型契约与解析的离线测试：raw 6 论述、文本 HTML 约束、多空与判断边界。
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use xxt::chaoxing::dowork::parse_dowork;
+use xxt::kernel::artifact::{recheck_validated_artifact, validate_answers};
 use xxt::packs::library::build_question_set;
 use xxt::proto::model::Response;
 use xxt::proto::parse::dowork as proto_dowork;
 use xxt_core::contract::v2::{
-    answer_schema, answer_set_digest, question_set_digest, recheck_validated_artifact,
-    validate_answers, AnswerError, AnswerSet, ErrorCode, QuestionResponse, QuestionSet, TextMode,
-    ValidatedAnswer,
+    AnswerError, AnswerSet, ErrorCode, QuestionResponse, QuestionSet, TextMode, ValidatedAnswer,
+    answer_schema, answer_set_digest, question_set_digest,
 };
 
 const SYNTHETIC: &str = r#"<!DOCTYPE html>

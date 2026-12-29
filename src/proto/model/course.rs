@@ -1,3 +1,5 @@
+//! 课程模型：课程字段与课程列表分页键。
+
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -7,40 +7,40 @@ use std::time::Duration;
 use serde_json::json;
 use xxt_core::contract::v2::events::{ChallengePendingData, RunEventData};
 use xxt_core::contract::v2::{
-    question_set_digest, ChallengePayload, ChallengePurpose, ErrorCode, NextStep,
-    WriteIntentStateView, WriteResult, WriteResultVersion, WriteStatus, WriteTarget,
-    WriteVerification, WriteVerificationState,
+    ChallengePayload, ChallengePurpose, ErrorCode, NextStep, WriteIntentStateView, WriteResult,
+    WriteResultVersion, WriteStatus, WriteTarget, WriteVerification, WriteVerificationState,
+    question_set_digest,
 };
 
 use crate::chaoxing::Platform;
+use crate::kernel::Clock;
 use crate::kernel::cas::Cas;
-use crate::kernel::challenge::{Challenge, Challenges, NewChallenge, DEFAULT_MAX_ATTEMPTS};
+use crate::kernel::challenge::{Challenge, Challenges, DEFAULT_MAX_ATTEMPTS, NewChallenge};
 use crate::kernel::config::NotifyConfig;
 use crate::kernel::dispatcher::Context;
 use crate::kernel::error::KernelError;
 use crate::kernel::events::{self, EventPayload};
-use crate::kernel::runs::{input_digest, sha256_hex, RunError, Runs};
+use crate::kernel::runs::{RunError, Runs, input_digest, sha256_hex};
 use crate::kernel::store::runs::{
-    acquire_lease_in, find_active_run_in, insert_run_in, renew_lease_in, run_for_profile_in,
-    run_in, update_run_if_leased_in, update_run_if_state_in, RunUpdate,
+    RunUpdate, acquire_lease_in, find_active_run_in, insert_run_in, renew_lease_in,
+    run_for_profile_in, run_in, update_run_if_leased_in, update_run_if_state_in,
 };
 use crate::kernel::store::write_intents::{insert_in, load_in, resolve_reconcile_in};
 use crate::kernel::store::{
     NewRun, NewWriteIntent, Run, RunKind, RunState, Store, WriteIntent, WriteIntentState,
 };
-use crate::kernel::Clock;
 use crate::proto::model::{Course, HomeworkItem, SubmitOutcome, ValidationStatus};
 
 use crate::packs::shared::artifact::{
-    pending_artifacts, resolve_or_upload_artifact, ArtifactAccess, UploadTarget,
-    UploadedArtifactRecord,
+    ArtifactAccess, UploadTarget, UploadedArtifactRecord, pending_artifacts,
+    resolve_or_upload_artifact,
 };
 use crate::packs::shared::form::fill_form_with_embeds;
 use crate::packs::shared::question::build_question_set;
 
 use super::{
-    prepare_submit, readonly_verify, request_summary_from_path, serialize_result,
-    HomeworkSubmitArgs, PrepareSubmit, Prepared, ReadonlyVerdict,
+    HomeworkSubmitArgs, PrepareSubmit, Prepared, ReadonlyVerdict, prepare_submit, readonly_verify,
+    request_summary_from_path, serialize_result,
 };
 
 macro_rules! fin {

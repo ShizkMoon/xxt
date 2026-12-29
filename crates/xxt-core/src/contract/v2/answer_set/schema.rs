@@ -274,7 +274,7 @@ pub(super) fn blocked_answer_schema(reason: &str) -> Value {
 ///
 /// 题集含 unsupported 题或题型与 raw code 不一致时，schema 明确拒绝所有答案；否则按
 /// qid 逐题限定：单选恰好一个、多选非空唯一、填空按槽位顺序、判断为 bool、简答为纯文本，
-/// 并拒绝缺失、重复、未知 qid。与 [`validate_answers`] 使用同一套边界。
+/// 并拒绝缺失、重复、未知 qid。与 [`validate_answers_with`] 使用同一套边界。
 pub fn answer_schema(question_set: &QuestionSet) -> Value {
     if let Some(summary) = unsupported_summary(question_set) {
         return blocked_answer_schema(&format!(

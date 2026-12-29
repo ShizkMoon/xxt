@@ -5,11 +5,12 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use serde_json::{json, Value};
-use xxt::chaoxing::{encode_cookies, Platform, ReplayReply, ReplayTransport};
+use serde_json::{Value, json};
+use xxt::chaoxing::{Platform, ReplayReply, ReplayTransport, encode_cookies};
+use xxt::kernel::FixedClock;
 use xxt::kernel::config::{Config, VideoMode};
 use xxt::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
 use xxt::kernel::error::KernelError;
@@ -19,7 +20,6 @@ use xxt::kernel::secrets::Secrets;
 use xxt::kernel::solver::SolverChain;
 use xxt::kernel::store::{NewProfile, Profile, Store};
 use xxt::kernel::temp::TempRoot;
-use xxt::kernel::FixedClock;
 use xxt::packs::study::state::{StudyState, TaskKind, TaskPoint};
 use xxt::proto::parse::cards::parse_knowledge_cards;
 use xxt::proto::parse::chapters::parse_chapters;

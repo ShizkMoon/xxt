@@ -1,6 +1,6 @@
 //! `homework.*` 五条命令：作业列表、详情、批阅结果、题目契约、题目资产物化。
 
-use super::assets::{create_materialize_run, materialize_sync, MaterializeTask};
+use super::assets::{MaterializeTask, create_materialize_run, materialize_sync};
 use super::course::{command, read_handler};
 use crate::chaoxing::Platform;
 use crate::kernel::command::{BoxFuture, Command, CommandMeta, TypedCommand};

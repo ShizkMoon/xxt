@@ -1,6 +1,8 @@
+//! 运行事件模型：事件类型、载荷、追加与订阅唤醒。
+
 use std::sync::{Arc, OnceLock};
 
-use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::watch;
@@ -201,12 +203,11 @@ fn find_sensitive_key(value: &Value) -> Option<String> {
     match value {
         Value::Object(map) => {
             for (key, child) in map {
-                if key == "raw_types" {
-                    if let Value::Object(entries) = child {
-                        if entries.values().all(Value::is_u64) {
-                            continue;
-                        }
-                    }
+                if key == "raw_types"
+                    && let Value::Object(entries) = child
+                    && entries.values().all(Value::is_u64)
+                {
+                    continue;
                 }
                 let lowered = key.to_ascii_lowercase();
                 if SENSITIVE.contains(&lowered.as_str()) {
@@ -395,11 +396,13 @@ mod tests {
         assert!(
             validate_payload(EventType::QuestionUnsupported, &raw_type_codes.to_string()).is_ok()
         );
-        assert!(EventPayload::RunWaiting(RunWaitingData {
-            reason: PauseKind::Captcha,
-            cause: Some(WaitingCause::Rejected),
-        })
-        .data_value()
-        .is_ok());
+        assert!(
+            EventPayload::RunWaiting(RunWaitingData {
+                reason: PauseKind::Captcha,
+                cause: Some(WaitingCause::Rejected),
+            })
+            .data_value()
+            .is_ok()
+        );
     }
 }

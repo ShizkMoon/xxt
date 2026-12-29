@@ -4,6 +4,8 @@
 //! 持有句柄期间其他进程打开失败，句柄随进程结束关闭。文件保留在数据目录，不删除，
 //! 避免删除与另一个等待打开者之间的竞态。
 
+#![allow(unsafe_code)] // 平台 FFI 边界，已收敛在本文件最小范围。
+
 #[cfg(unix)]
 mod imp {
     use std::fs::{File, OpenOptions};
@@ -14,7 +16,7 @@ mod imp {
 
     use crate::kernel::error::{ErrorCode, KernelError};
 
-    extern "C" {
+    unsafe extern "C" {
         fn flock(fd: i32, operation: i32) -> i32;
     }
 
@@ -115,7 +117,7 @@ mod imp {
                 Err(err) => {
                     return Err(KernelError::internal(format!(
                         "打开 serve.lock 失败：{err}"
-                    )))
+                    )));
                 }
             };
             let _ = file.set_len(0);

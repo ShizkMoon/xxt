@@ -1,3 +1,5 @@
+//! 媒体播放进度上报编码：enc 签名与请求串拼接。
+
 use serde::Deserialize;
 
 use crate::proto::error::ProtoError;

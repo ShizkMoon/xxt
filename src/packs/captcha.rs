@@ -13,7 +13,7 @@ use xxt_core::contract::v2::{
     ErrorCode, NextStep, SolverAnswer,
 };
 
-use crate::chaoxing::{VerifyDecision, VerifyRequest, LOGIN_GATE_PROFILE_ID};
+use crate::chaoxing::{LOGIN_GATE_PROFILE_ID, VerifyDecision, VerifyRequest};
 use crate::kernel::challenge::{Challenge, Challenges, DEFAULT_MAX_ATTEMPTS};
 use crate::kernel::command::{BoxFuture, Command, CommandMeta, TypedCommand};
 use crate::kernel::dispatcher::{Context, InvocationSource};
@@ -94,18 +94,18 @@ async fn pending_async(
     if caller.is_none() && ctx.source() != InvocationSource::Local {
         return Err(KernelError::profile_required("captcha.pending"));
     }
-    if let Some(profile_id) = caller {
-        if ctx.store.profile(profile_id)?.is_none() {
-            return Err(KernelError::new(
-                ErrorCode::NotFound,
-                format!("找不到 profile：{profile_id}"),
-            ));
-        }
+    if let Some(profile_id) = caller
+        && ctx.store.profile(profile_id)?.is_none()
+    {
+        return Err(KernelError::new(
+            ErrorCode::NotFound,
+            format!("找不到 profile：{profile_id}"),
+        ));
     }
-    if let Some(run) = &args.run {
-        if run.trim().is_empty() {
-            return Err(KernelError::invalid_args("run 不能为空"));
-        }
+    if let Some(run) = &args.run
+        && run.trim().is_empty()
+    {
+        return Err(KernelError::invalid_args("run 不能为空"));
     }
 
     let mut challenges = Challenges::new(&mut ctx.store, &services.secrets);

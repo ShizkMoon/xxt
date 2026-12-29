@@ -12,10 +12,10 @@ use super::{
 use crate::proto::endpoints;
 use crate::proto::error::ProtoError;
 use crate::proto::model::{
-    kind_name, AssetRef, AssetRole, AssetSource, Attachment, DoworkPage, OptionItem, Question,
-    Response,
+    AssetRef, AssetRole, AssetSource, Attachment, DoworkPage, OptionItem, Question, Response,
+    kind_name,
 };
-use xxt_core::contract::v2::{max_blank_marker, MAX_BLANK_SLOTS};
+use xxt_core::contract::v2::{MAX_BLANK_SLOTS, max_blank_marker};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SkippedQuestion {

@@ -1,3 +1,5 @@
+//! 素材与附件下载：请求、重试、登录态拦截检测与响应解析。
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,16 +9,16 @@ use serde_json::json;
 
 use crate::kernel::error::{ErrorCode, KernelError, NextStep};
 use crate::proto::class::{canonical_endpoint_id, scope_for};
-use crate::proto::endpoints::{media_status_url, DOWNLOAD};
+use crate::proto::endpoints::{DOWNLOAD, media_status_url};
 use crate::proto::error::ProtoError;
 use crate::proto::model::{AssetSource, Course};
-use crate::proto::session::{params, Session};
+use crate::proto::session::{Session, params};
 use crate::proto::transport::{
-    is_antispider_response, is_login_location, is_login_page, BinaryRequest, BinaryResponse,
-    Method, Response,
+    BinaryRequest, BinaryResponse, Method, Response, is_antispider_response, is_login_location,
+    is_login_page,
 };
 
-use super::platform::{proto_error_to_kernel, Platform};
+use super::platform::{Platform, proto_error_to_kernel};
 use super::transport::GateTransport;
 
 const CDN_REFERER: &str = "https://pan-yz.chaoxing.com/";

@@ -3,7 +3,10 @@
 //! 工作区在 `TempRoot/agent/<profile>/<run>/<attempt-id>/`，目录 0700、文件 0600；
 //! 只写任务包需要的字段，不写 claim_token、cookie、API key、objectid 或签名 URL。
 
+#![allow(unsafe_code)] // 平台 FFI 边界，已收敛在本文件最小范围。
+
 use super::error::AgentError;
+use crate::kernel::artifact::validate_answers;
 use crate::kernel::temp::TempRoot;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,9 +15,7 @@ use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use xxt_core::contract::v2::{
-    validate_answers, AnswerSet, AssetRole, AssetStatus, ManifestAsset, QuestionSet,
-};
+use xxt_core::contract::v2::{AnswerSet, AssetRole, AssetStatus, ManifestAsset, QuestionSet};
 pub const AGENT_TASK_VERSION: &str = "xxt.agent-task/v1";
 pub const MAX_ANSWERS_BYTES: u64 = 8 * 1024 * 1024;
 pub const ASSETS_DIR: &str = "assets";
@@ -73,13 +74,13 @@ impl WorkspaceGuard {
 }
 impl Drop for WorkspaceGuard {
     fn drop(&mut self) {
-        if !self.cleaned {
-            if let Err(err) = cleanup_workspace_sync(&self.path) {
-                tracing::error!(
-                    error_code = %err.error_code(),
-                    "工作区兜底清理失败"
-                );
-            }
+        if !self.cleaned
+            && let Err(err) = cleanup_workspace_sync(&self.path)
+        {
+            tracing::error!(
+                error_code = %err.error_code(),
+                "工作区兜底清理失败"
+            );
         }
     }
 }
@@ -226,10 +227,10 @@ pub fn write_asset(
         return Err(AgentError::asset("资产超过 200 MiB 上限"));
     }
     let (sha256, ext) = asset_target(asset)?;
-    if let Some(expected) = asset.bytes {
-        if expected != bytes.len() as u64 {
-            return Err(AgentError::asset("资产字节数与 asset-manifest 不一致"));
-        }
+    if let Some(expected) = asset.bytes
+        && expected != bytes.len() as u64
+    {
+        return Err(AgentError::asset("资产字节数与 asset-manifest 不一致"));
     }
     let actual = sha256_hex(bytes);
     if actual != sha256 {
@@ -382,12 +383,11 @@ fn extension_for(asset: &ManifestAsset) -> String {
             return ext.to_string();
         }
     }
-    if let Some(path) = &asset.path {
-        if let Some(ext) = Path::new(path).extension().and_then(|ext| ext.to_str()) {
-            if is_safe_ext(ext) {
-                return ext.to_ascii_lowercase();
-            }
-        }
+    if let Some(path) = &asset.path
+        && let Some(ext) = Path::new(path).extension().and_then(|ext| ext.to_str())
+        && is_safe_ext(ext)
+    {
+        return ext.to_ascii_lowercase();
     }
     "bin".to_string()
 }
@@ -530,12 +530,12 @@ mod win_acl {
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
     const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn GetCurrentProcess() -> Handle;
         fn CloseHandle(handle: Handle) -> i32;
     }
     #[link(name = "advapi32")]
-    extern "system" {
+    unsafe extern "system" {
         fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
         fn GetTokenInformation(t: Handle, c: u32, i: *mut c_void, l: u32, r: *mut u32) -> i32;
         fn GetLengthSid(sid: *mut c_void) -> u32;
@@ -569,59 +569,61 @@ mod win_acl {
         }
     }
     unsafe fn restrict_with_token(token: Handle, path: &Path) -> Result<(), AgentError> {
-        let mut needed: u32 = 0;
-        let _ = GetTokenInformation(token, TOKEN_USER_CLASS, ptr::null_mut(), 0, &mut needed);
-        if needed == 0 {
-            return Err(err_from_last("读取当前用户 SID 长度失败"));
+        unsafe {
+            let mut needed: u32 = 0;
+            let _ = GetTokenInformation(token, TOKEN_USER_CLASS, ptr::null_mut(), 0, &mut needed);
+            if needed == 0 {
+                return Err(err_from_last("读取当前用户 SID 长度失败"));
+            }
+            let words = round_words(needed as usize);
+            let mut token_buffer = vec![0usize; words];
+            if GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                token_buffer.as_mut_ptr() as *mut c_void,
+                (words * std::mem::size_of::<usize>()) as u32,
+                &mut needed,
+            ) == 0
+            {
+                return Err(err_from_last("读取当前用户 SID 失败"));
+            }
+            let sid_source = ptr::read_unaligned(token_buffer.as_ptr() as *const *mut c_void);
+            if sid_source.is_null() {
+                return Err(AgentError::workspace("当前用户 SID 为空"));
+            }
+            let sid_len = GetLengthSid(sid_source) as usize;
+            if sid_len == 0 {
+                return Err(AgentError::workspace("当前用户 SID 长度无效"));
+            }
+            let acl_words = round_words(16 + sid_len + 8);
+            let mut acl_buffer = vec![0usize; acl_words];
+            let acl = acl_buffer.as_mut_ptr() as *mut c_void;
+            let acl_len = (acl_words * std::mem::size_of::<usize>()) as u32;
+            if InitializeAcl(acl, acl_len, ACL_REVISION) == 0 {
+                return Err(err_from_last("初始化工作区 ACL 失败"));
+            }
+            if AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS, sid_source) == 0 {
+                return Err(err_from_last("写入工作区 ACL 失败"));
+            }
+            let wide: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let code = SetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                acl,
+                ptr::null_mut(),
+            );
+            if code != 0 {
+                fail! { AgentError::workspace(format! ("限制工作区访问权限失败：{}", std::io::Error::from_raw_os_error(code as i32)),) };
+            }
+            Ok(())
         }
-        let words = round_words(needed as usize);
-        let mut token_buffer = vec![0usize; words];
-        if GetTokenInformation(
-            token,
-            TOKEN_USER_CLASS,
-            token_buffer.as_mut_ptr() as *mut c_void,
-            (words * std::mem::size_of::<usize>()) as u32,
-            &mut needed,
-        ) == 0
-        {
-            return Err(err_from_last("读取当前用户 SID 失败"));
-        }
-        let sid_source = ptr::read_unaligned(token_buffer.as_ptr() as *const *mut c_void);
-        if sid_source.is_null() {
-            return Err(AgentError::workspace("当前用户 SID 为空"));
-        }
-        let sid_len = GetLengthSid(sid_source) as usize;
-        if sid_len == 0 {
-            return Err(AgentError::workspace("当前用户 SID 长度无效"));
-        }
-        let acl_words = round_words(16 + sid_len + 8);
-        let mut acl_buffer = vec![0usize; acl_words];
-        let acl = acl_buffer.as_mut_ptr() as *mut c_void;
-        let acl_len = (acl_words * std::mem::size_of::<usize>()) as u32;
-        if InitializeAcl(acl, acl_len, ACL_REVISION) == 0 {
-            return Err(err_from_last("初始化工作区 ACL 失败"));
-        }
-        if AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS, sid_source) == 0 {
-            return Err(err_from_last("写入工作区 ACL 失败"));
-        }
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let code = SetNamedSecurityInfoW(
-            wide.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            acl,
-            ptr::null_mut(),
-        );
-        if code != 0 {
-            fail! { AgentError::workspace(format! ("限制工作区访问权限失败：{}", std::io::Error::from_raw_os_error(code as i32)),) };
-        }
-        Ok(())
     }
 }
 

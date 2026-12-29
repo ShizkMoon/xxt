@@ -1,3 +1,5 @@
+//! 签到能力包：查询、定位提交与签到答案。
+
 use std::sync::Arc;
 
 use schemars::JsonSchema;
@@ -193,7 +195,7 @@ fn list_handler<'a>(
             .await?
             {
                 crate::packs::shared::read_challenge::ReadFinish::Output(output) => {
-                    return Ok(output)
+                    return Ok(output);
                 }
                 crate::packs::shared::read_challenge::ReadFinish::Retry => retry_allowed = false,
             }

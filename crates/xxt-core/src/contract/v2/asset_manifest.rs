@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::job::JobStatus;
 use super::question_set::AssetRole;
-use super::{wire_enum, AssetManifestVersion};
+use super::{AssetManifestVersion, wire_enum};
 
 wire_enum!(plain
     /// 素材来源种类（只给种类，不给 objectid 或 URL）。

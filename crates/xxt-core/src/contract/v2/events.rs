@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::manifest::PauseKind;
-use super::{wire_enum, ChallengePurpose, EventVersion, EventsVersion, NextStep};
+use super::{ChallengePurpose, EventVersion, EventsVersion, NextStep, wire_enum};
 
 wire_enum!(all_parse
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]

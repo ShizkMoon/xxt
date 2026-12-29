@@ -1,3 +1,5 @@
+//! 课程资料模型：资料条目字段。
+
 use serde::Serialize;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

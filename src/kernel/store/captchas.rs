@@ -1,8 +1,10 @@
-use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
+//! 验证码表访问：创建、开放行去重、租约与消费。
+
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use super::{
-    ensure_json, map_write_error, Captcha, CaptchaPurpose, CaptchaState, NewCaptcha, Store,
-    StoreError,
+    Captcha, CaptchaPurpose, CaptchaState, NewCaptcha, Store, StoreError, ensure_json,
+    map_write_error,
 };
 
 pub const CAPTCHA_LEASE_SECS: i64 = 30;

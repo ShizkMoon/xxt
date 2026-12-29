@@ -10,7 +10,7 @@ pub mod homework;
 use crate::kernel::command::Command;
 pub use crate::packs::shared::media as assets;
 pub use crate::packs::shared::media::{
-    create_materialize_run, materialize_sync, run_materialize, MaterializeTask,
+    MaterializeTask, create_materialize_run, materialize_sync, run_materialize,
 };
 pub use crate::packs::shared::question::build_question_set;
 pub fn commands() -> Vec<Box<dyn Command>> {

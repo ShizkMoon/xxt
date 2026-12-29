@@ -1,3 +1,5 @@
+//! 协议传输：请求、响应、重试退避与上传抽象。
+
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -191,12 +193,12 @@ async fn write_body(
             e.without_url()
         ))
     })? {
-        if let Some(limit) = max_bytes {
-            if written.saturating_add(chunk.len() as u64) > limit {
-                return Err(ProtoError::Transport(format!(
-                    "下载响应超过大小上限 {limit} 字节（已写 {written} 字节），已中止"
-                )));
-            }
+        if let Some(limit) = max_bytes
+            && written.saturating_add(chunk.len() as u64) > limit
+        {
+            return Err(ProtoError::Transport(format!(
+                "下载响应超过大小上限 {limit} 字节（已写 {written} 字节），已中止"
+            )));
         }
         sink.write_all(&chunk)
             .map_err(|e| ProtoError::Transport(format!("写下载文件失败：{e}")))?;
@@ -324,12 +326,12 @@ impl Transport for HttpTransport {
                 bytes: 0,
             });
         }
-        if let (Some(limit), Some(length)) = (request.max_bytes, resp.content_length()) {
-            if length > limit {
-                return Err(ProtoError::Transport(format!(
-                    "下载响应 Content-Length {length} 超过大小上限 {limit} 字节"
-                )));
-            }
+        if let (Some(limit), Some(length)) = (request.max_bytes, resp.content_length())
+            && length > limit
+        {
+            return Err(ProtoError::Transport(format!(
+                "下载响应 Content-Length {length} 超过大小上限 {limit} 字节"
+            )));
         }
         let mut file = std::fs::File::create(&request.path).map_err(|err| {
             ProtoError::Transport(format!("建不了下载文件 {}：{err}", request.path.display()))
@@ -409,10 +411,10 @@ fn retry_delay(method: Method, attempt: usize) -> Option<u64> {
 }
 
 pub(crate) fn is_antispider(location: Option<&str>, body: &str) -> bool {
-    if let Some(loc) = location {
-        if loc.to_ascii_lowercase().contains("antispider") {
-            return true;
-        }
+    if let Some(loc) = location
+        && loc.to_ascii_lowercase().contains("antispider")
+    {
+        return true;
     }
     body.contains("9010") && body.contains("验证码")
 }

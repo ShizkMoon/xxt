@@ -30,9 +30,9 @@ pub use material::Material;
 pub use notice::{Notice, NoticePage};
 pub use pan::{PanItem, PanListing};
 pub use progress::Progress;
-pub use question::{kind_name, Attachment, OptionItem, Question, Response};
+pub use question::{Attachment, OptionItem, Question, Response, kind_name};
 pub use schedule::{Curriculum, Lesson, Occurrence, Schedule, SectionTime};
 pub use work_form::{
-    AnswerSlot, FormField, PromptPage, SubmitForm, SubmitOutcome, UploadContext, ValidationStatus,
-    VerifyCodeOutcome, SUBMIT_FIXED_FIELDS,
+    AnswerSlot, FormField, PromptPage, SUBMIT_FIXED_FIELDS, SubmitForm, SubmitOutcome,
+    UploadContext, ValidationStatus, VerifyCodeOutcome,
 };

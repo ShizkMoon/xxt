@@ -3,9 +3,9 @@
 //! key 形如 `xxt_<prefix>_<secret>`，明文只在创建时返回一次；库里只存 `key_prefix` 与
 //! `sha256(明文 key)`。`scopes` 列存逗号分隔的规范顺序（`read,act,admin`），读出时解析回枚举。
 
-use super::{map_write_error, ApiKey, ApiScope, IssuedApiKey, NewApiKey, Store, StoreError};
+use super::{ApiKey, ApiScope, IssuedApiKey, NewApiKey, Store, StoreError, map_write_error};
 use crate::kernel::random_hex;
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{OptionalExtension, Row, params};
 use subtle::ConstantTimeEq as _;
 const COLUMNS: &str = "id, label, key_prefix, key_hash, profile_id, scopes, created_at, \
                        last_used_at, revoked_at";

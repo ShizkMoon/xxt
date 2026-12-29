@@ -1,6 +1,6 @@
 //! `course.*` 四条命令：列表、合并详情、资料列表、资料物化。
 
-use super::assets::{create_materialize_run, materialize_sync, MaterializeTask};
+use super::assets::{MaterializeTask, create_materialize_run, materialize_sync};
 use crate::kernel::command::{BoxFuture, Command, CommandMeta, TypedCommand};
 use crate::kernel::dispatcher::Context;
 use crate::kernel::error::KernelError;

@@ -7,8 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 use xxt_core::contract::v2::{
-    question_set_digest, unsupported_summary, ArtifactKind, AssetRole, BlockedReason, Question,
-    QuestionSet,
+    ArtifactKind, AssetRole, BlockedReason, Question, QuestionSet, question_set_digest,
+    unsupported_summary,
 };
 
 use crate::kernel::cas::Cas;
@@ -693,14 +693,19 @@ pub fn has_valid_claim(run: &Run, now: i64) -> bool {
 }
 
 /// 供 `study.answer` 校验用的题目集摘要 + 生成号：`request_digest` 不含答案字节。
-pub fn request_digest(question_set_digest: &str, gen: u32) -> String {
-    let source = format!("study-quiz:{question_set_digest}:{gen}");
+pub fn request_digest(question_set_digest: &str, generation: u32) -> String {
+    let source = format!("study-quiz:{question_set_digest}:{generation}");
     crate::kernel::runs::sha256_hex(source.as_bytes())
 }
 
 /// 业务键：`study:<course_id>:<task_point_key>:<gen>`（设计 §5.3）。
-pub fn business_key(course_id: &str, task_point_key: &str, gen: u32) -> String {
-    format!("study:{}:{}:{}", course_id.trim(), task_point_key, gen)
+pub fn business_key(course_id: &str, task_point_key: &str, generation: u32) -> String {
+    format!(
+        "study:{}:{}:{}",
+        course_id.trim(),
+        task_point_key,
+        generation
+    )
 }
 
 /// 业务键前缀（不含 gen），用于查已有最大 gen。

@@ -153,10 +153,11 @@ impl Platform {
             Some(profile) => Some(require_profile(store, profile.id)?),
             None => None,
         };
-        if let Some(profile) = &current {
-            if !profile.cookie_blob_enc.is_empty() && !input.replace {
-                fail! { err_fix(ErrorCode::Conflict, format! ("profile {} 已有会话 cookie，覆盖需要显式 --replace", profile.id), "确认要替换该 profile 的会话后重新执行并加 --replace",) };
-            }
+        if let Some(profile) = &current
+            && !profile.cookie_blob_enc.is_empty()
+            && !input.replace
+        {
+            fail! { err_fix(ErrorCode::Conflict, format! ("profile {} 已有会话 cookie，覆盖需要显式 --replace", profile.id), "确认要替换该 profile 的会话后重新执行并加 --replace",) };
         }
         let session = self.new_session(slot_key, jar);
         *guard = SessionSlot::Ready {
@@ -184,11 +185,12 @@ impl Platform {
                 fail! { err_fix(ErrorCode::Auth, "导入的 cookie 未登录或已失效", "在浏览器重新登录学习通，导出 chaoxing 域 cookies.txt 后再导入",) .with_details(json!({"logged_in": false})) };
             }
         };
-        if let Some(profile) = &current {
-            if !profile.uid.is_empty() && profile.uid != proto_profile.uid {
-                *guard = SessionSlot::Empty;
-                fail! { err_fix(ErrorCode::Forbidden, "导入 cookie 的账号 uid 与目标 profile 不一致，未写入", "确认导出的是目标账号的 cookie，或用 --profile 指定正确账号",) };
-            }
+        if let Some(profile) = &current
+            && !profile.uid.is_empty()
+            && profile.uid != proto_profile.uid
+        {
+            *guard = SessionSlot::Empty;
+            fail! { err_fix(ErrorCode::Forbidden, "导入 cookie 的账号 uid 与目标 profile 不一致，未写入", "确认导出的是目标账号的 cookie，或用 --profile 指定正确账号",) };
         }
         let blob = self.encode_session_blob(&mut guard, phone)?;
         match current {

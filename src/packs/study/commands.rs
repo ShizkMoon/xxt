@@ -9,28 +9,28 @@ use serde_json::json;
 use xxt_core::contract::v2::events::{RunWaitingData, StudyClaimExhaustedData};
 use xxt_core::contract::v2::manifest::{Effect, Scope};
 use xxt_core::contract::v2::{
-    answer_schema, AgentClaim, AgentClaimVersion, AssetManifest, AssetManifestVersion, AssetRole,
-    AssetStats, AssetStatus, Claim, JobStatus, ManifestAsset, ManifestSource, PauseKind,
-    PendingQuiz, StudyPause, StudyPauseOutput, StudyPauseReason, StudyPauseVersion, StudyPending,
-    StudyPendingVersion, StudyStartOutput,
+    AgentClaim, AgentClaimVersion, AssetManifest, AssetManifestVersion, AssetRole, AssetStats,
+    AssetStatus, Claim, JobStatus, ManifestAsset, ManifestSource, PauseKind, PendingQuiz,
+    StudyPause, StudyPauseOutput, StudyPauseReason, StudyPauseVersion, StudyPending,
+    StudyPendingVersion, StudyStartOutput, answer_schema,
 };
 
 use crate::kernel::cas::Cas;
 use crate::kernel::command::{BoxFuture, Command, CommandMeta, TypedCommand};
 use crate::kernel::dispatcher::{Context, InvocationSource};
 use crate::kernel::error::{ErrorCode, KernelError};
-use crate::kernel::events::{append_in_tx, EventPayload};
+use crate::kernel::events::{EventPayload, append_in_tx};
 use crate::kernel::registry::Registry;
-use crate::kernel::runs::{input_digest, sha256_hex, CreateRun, Runs};
-use crate::kernel::store::runs::{run_for_profile_in, run_in, update_run_if_state_in, RunUpdate};
+use crate::kernel::runs::{CreateRun, Runs, input_digest, sha256_hex};
+use crate::kernel::store::runs::{RunUpdate, run_for_profile_in, run_in, update_run_if_state_in};
 use crate::kernel::store::{
     Run, RunKind as StoreRunKind, RunState as StoreRunState, WaitingReason,
 };
 use crate::packs::shared::course::resolve_course_selector;
 
 use super::quiz::{resume_study_run, submit_study_answer};
-use super::state::{has_valid_claim, quiz_policy, random_token_hex, QuizAssetSource, StudyState};
-use super::worker::{job_status, map_run_error, run_study_with, StudyOptions};
+use super::state::{QuizAssetSource, StudyState, has_valid_claim, quiz_policy, random_token_hex};
+use super::worker::{StudyOptions, job_status, map_run_error, run_study_with};
 use crate::packs::shared::tx as study_tx;
 
 /// `xxt study start [course] [--course-id id] [--clazzid id] [--input answers.json|--detach]` 的参数。

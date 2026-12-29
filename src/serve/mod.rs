@@ -22,22 +22,23 @@ mod supervisor;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-pub use crate::kernel::notify::{notify_test, sign_webhook, DispatchReport, NotifyTestResult};
-pub use client::{RemoteClient, BLOB_SCHEMA_VERSION};
+pub use crate::kernel::notify::{DispatchReport, NotifyTestResult, notify_test, sign_webhook};
+pub use client::{BLOB_SCHEMA_VERSION, RemoteClient};
 pub use keys::{
-    allows_scope, api_scope_for, authenticate_key, create_key, list_keys, parse_scopes, revoke_key,
-    CreatedKey, KeySummary, KEY_PREFIX,
+    CreatedKey, KEY_PREFIX, KeySummary, allows_scope, api_scope_for, authenticate_key, create_key,
+    list_keys, parse_scopes, revoke_key,
 };
 
 use crate::agent::{self, AgentError, AgentOptions, AgentRunner};
+use crate::kernel::SystemClock;
 use crate::kernel::cas::CasLimits;
 use crate::kernel::config::{AgentDriver, Config, Locations};
 use crate::kernel::dispatcher::{Context, Dispatcher};
@@ -49,8 +50,7 @@ use crate::kernel::secrets::Secrets;
 use crate::kernel::solver::SolverChain;
 use crate::kernel::store::Store;
 use crate::kernel::temp::TempRoot;
-use crate::kernel::SystemClock;
-use crate::serve::http::{run_http_server, HttpState, HttpStateParts};
+use crate::serve::http::{HttpState, HttpStateParts, run_http_server};
 use crate::serve::lock::ServeLock;
 use crate::serve::supervisor::{run_gc_loop, run_worker_supervisor};
 use crate::services::RuntimeServices;
@@ -422,10 +422,10 @@ async fn run_all(input: RunAllInput) -> Result<(), KernelError> {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(remaining, &mut handle).await {
             Ok(res) => {
-                if let Some(err) = role_exit_error(name, res, true) {
-                    if first_error.is_none() {
-                        first_error = Some(err);
-                    }
+                if let Some(err) = role_exit_error(name, res, true)
+                    && first_error.is_none()
+                {
+                    first_error = Some(err);
                 }
             }
             Err(_) => {

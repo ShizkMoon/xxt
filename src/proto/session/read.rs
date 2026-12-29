@@ -7,10 +7,10 @@
 //! 课程页缓存挂在 `Session` 上，所以一个进程里同一门课只打一次 `stucoursemiddle`
 //! （`hw list` 一部课一次列表 + 一次详情也只用一次签名）。
 
+use super::Session;
 use super::cache::CourseKey;
 use super::download::{self, Download};
 use super::params;
-use super::Session;
 use crate::proto::endpoints::{
     CHAPTER, COURSE_PAGE, DATALIST, DOWNLOAD, EXAM_LIST, NOTICE_LIST, PAN_INDEX, PAN_LIST,
     SCHEDULE, WORK_LIST,
@@ -188,10 +188,11 @@ impl<T: Transport> Session<T> {
                 if query.unread_only && !notice.unread {
                     continue;
                 }
-                if let Some(keyword) = &query.keyword {
-                    if !notice.title.contains(keyword) && !notice.content.contains(keyword) {
-                        continue;
-                    }
+                if let Some(keyword) = &query.keyword
+                    && !notice.title.contains(keyword)
+                    && !notice.content.contains(keyword)
+                {
+                    continue;
                 }
                 out.push(notice);
                 if out.len() >= query.limit {

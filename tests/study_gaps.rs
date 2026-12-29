@@ -13,8 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use serde_json::{json, Value};
-use xxt::chaoxing::{encode_cookies, Platform, ReplayReply, ReplayTransport};
+use serde_json::{Value, json};
+use xxt::chaoxing::{Platform, ReplayReply, ReplayTransport, encode_cookies};
+use xxt::kernel::FixedClock;
 use xxt::kernel::config::{Config, HttpSolverConfig, VideoMode};
 use xxt::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
 use xxt::kernel::error::KernelError;
@@ -24,8 +25,7 @@ use xxt::kernel::secrets::Secrets;
 use xxt::kernel::solver::SolverChain;
 use xxt::kernel::store::{NewProfile, Profile, RunState, Store};
 use xxt::kernel::temp::TempRoot;
-use xxt::kernel::FixedClock;
-use xxt::packs::study::state::{QuizAssetSource, MAX_TASK_RECOVERIES};
+use xxt::packs::study::state::{MAX_TASK_RECOVERIES, QuizAssetSource};
 use xxt::proto::transport::{BinaryResponse, Response};
 use xxt::services::RuntimeServices;
 use xxt_core::contract::v2::{

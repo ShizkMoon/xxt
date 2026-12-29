@@ -4,6 +4,8 @@
 //! TempRoot；`proto` 与 `chaoxing` 是学习通协议层与平台适配；`packs` 实现能力包命令；
 //! `cli` / `serve` / `agent` 是命令面与本地服务面。
 
+#![deny(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
 #![allow(clippy::nonstandard_macro_braces)]
 
 pub mod agent;

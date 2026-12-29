@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{json, Value};
-use xxt::chaoxing::{encode_cookies, AuthorizedTransport, Platform, ReplayReply, ReplayTransport};
+use serde_json::{Value, json};
+use xxt::chaoxing::{AuthorizedTransport, Platform, ReplayReply, ReplayTransport, encode_cookies};
 use xxt::kernel::command::BoxFuture;
 use xxt::kernel::config::{Config, VideoMode};
 use xxt::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
@@ -22,15 +22,15 @@ use xxt::services::RuntimeServices;
 #[rustfmt::skip]
 use xxt::kernel::store::{NewProfile, Profile, RunState as StoreRunState, Store, WaitingReason as StoreWaiting};
 use xxt::control::run_worker;
-use xxt::kernel::temp::TempRoot;
 use xxt::kernel::Clock;
+use xxt::kernel::temp::TempRoot;
 #[rustfmt::skip]
 use xxt::packs::study::state::{StudyPhase, StudyState, TaskBlockReason::TaskKindUnsupported as Unsupported, TaskKind, TaskKind::*, TaskPoint, TaskStatus, TaskStatus::{Passed, Pending}};
-use xxt::packs::study::{run_study_with, Sleeper, StudyOptions};
+use xxt::packs::study::{Sleeper, StudyOptions, run_study_with};
+use xxt::proto::ProtoError;
 use xxt::proto::parse::cards::parse_knowledge_cards;
 use xxt::proto::session::CookieJar;
 use xxt::proto::transport::{Request, Response};
-use xxt::proto::ProtoError;
 #[rustfmt::skip]
 use xxt_core::contract::v2::{ErrorCode, JobStatus, PauseKind::{Manual, Rate}, RunState as ContractRunState};
 

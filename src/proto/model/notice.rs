@@ -1,3 +1,5 @@
+//! 通知模型：通知条目与通知分页。
+
 use serde::Serialize;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

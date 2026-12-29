@@ -109,9 +109,9 @@ pub(super) fn prepare_answer(
     let set_digest = question_set_digest(&question_set);
     let prefix = business_key_prefix(&state.course.course_id, &quiz.task_point_key);
     let existing = study_tx::prefix_intents_in_tx(&tx, profile_id, &prefix)?;
-    let gen = allocate_generation(&existing, run_id)?;
-    let key = business_key(&state.course.course_id, &quiz.task_point_key, gen);
-    let digest = request_digest(&set_digest, gen);
+    let generation = allocate_generation(&existing, run_id)?;
+    let key = business_key(&state.course.course_id, &quiz.task_point_key, generation);
+    let digest = request_digest(&set_digest, generation);
     let owner = format!(
         "study-answer:{}",
         crate::packs::study::state::random_token_hex()
@@ -157,7 +157,7 @@ pub(super) fn allocate_generation(
     existing: &[(u32, String, StoreIntentState, String)],
     run_id: &str,
 ) -> Result<u32, KernelError> {
-    let Some((gen, _key, state, _digest)) = existing.last() else {
+    let Some((generation, _key, state, _digest)) = existing.last() else {
         return Ok(1);
     };
     match state {
@@ -172,11 +172,11 @@ pub(super) fn allocate_generation(
             ErrorCode::Conflict,
             "该任务点最近一次写已确认，先只读回查，不重复提交",
         )
-        .with_details(json!({ "gen": gen }))
+        .with_details(json!({ "gen": generation }))
         .with_next(NextStep::Command {
             command: vec!["run".to_string(), "resume".to_string(), run_id.to_string()],
         })),
-        StoreIntentState::Failed => gen
+        StoreIntentState::Failed => generation
             .checked_add(1)
             .ok_or_else(|| KernelError::internal("写意图生成号溢出")),
     }

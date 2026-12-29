@@ -20,13 +20,13 @@ use crate::kernel::cas::{Cas, CasLimits};
 use crate::kernel::config::Config;
 use crate::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
 use crate::kernel::error::KernelError;
-use crate::kernel::events::{event_record, EventNotify};
+use crate::kernel::events::{EventNotify, event_record};
 use crate::kernel::metrics::{Metrics, RunStateCounts};
 use crate::kernel::runs::Runs;
 use crate::kernel::store::{ApiKey, ApiScope, Store};
 use crate::kernel::temp::TempRoot;
-use crate::kernel::{random_hex, unix_now, SystemClock};
-use crate::serve::body::{byte_channel, file_stream, ServeBody};
+use crate::kernel::{SystemClock, random_hex, unix_now};
+use crate::serve::body::{ServeBody, byte_channel, file_stream};
 use crate::serve::keys::{allows_scope, authenticate_key};
 use crate::services::RuntimeServices;
 use http_body_util::BodyExt as _;
@@ -34,7 +34,7 @@ use hyper::body::Bytes;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -43,7 +43,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{Semaphore, watch};
 use xxt_core::contract::v2::manifest::{Manifest, ManifestCommand, Scope};
 use xxt_core::contract::v2::{ErrorCode, EventsPage, EventsVersion, ManifestVersion, NextStep};
 mod blobs;
@@ -311,7 +311,11 @@ fn overload_http_response() -> String {
     let err = KernelError::new(ErrorCode::Interrupted, "HTTP 连接数已达上限")
         .with_next(NextStep::Retry { after_s: 1 });
     let body = serde_json::to_vec(&err.envelope()).unwrap_or_else(|_| b"{}".to_vec());
-    let mut out = format! ( "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: 1\r\nX-XXT-Request-Id: {}\r\nConnection: close\r\n\r\n", body.len(), random_hex(16) );
+    let mut out = format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: 1\r\nX-XXT-Request-Id: {}\r\nConnection: close\r\n\r\n",
+        body.len(),
+        random_hex(16)
+    );
     out.push_str(&String::from_utf8_lossy(&body));
     out
 }

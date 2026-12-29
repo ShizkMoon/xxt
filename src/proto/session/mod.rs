@@ -16,12 +16,12 @@ pub mod download;
 pub mod login;
 pub mod read;
 pub mod write;
-use crate::proto::endpoints::{Endpoint, BASE, COURSE_LIST, LOGIN};
+use crate::proto::endpoints::{BASE, COURSE_LIST, Endpoint, LOGIN};
 use crate::proto::error::ProtoError;
 use crate::proto::model::Course;
 use crate::proto::parse;
 use crate::proto::transport::{
-    classify, is_login_page, Method, Request, Response, Transport, Verdict,
+    Method, Request, Response, Transport, Verdict, classify, is_login_page,
 };
 pub use read::{NoticeQuery, PanIndex};
 use std::collections::BTreeMap;

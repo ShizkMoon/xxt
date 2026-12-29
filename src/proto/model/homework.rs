@@ -1,3 +1,5 @@
+//! 作业模型：作业页、成绩页、分节与结果题目。
+
 use serde::Serialize;
 
 use super::asset::AssetRef;

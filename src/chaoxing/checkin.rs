@@ -1,3 +1,5 @@
+//! 签到平台调用：活动列表、预签到、签到信息与定位提交。
+
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -14,7 +16,7 @@ use crate::proto::model::checkin::{
 use crate::proto::parse::checkin::{
     classify_pre_sign, classify_sign_response, parse_activelist, parse_sign_info,
 };
-use crate::proto::transport::{is_antispider_response, is_login_page, Method, Request, Response};
+use crate::proto::transport::{Method, Request, Response, is_antispider_response, is_login_page};
 
 use super::platform::Platform;
 use super::require_profile;

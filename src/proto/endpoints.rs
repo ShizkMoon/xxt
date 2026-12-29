@@ -1,3 +1,5 @@
+//! 学习通端点表：路径、方法、速率类别与媒体日志前缀。
+
 use crate::proto::transport::Method;
 
 macro_rules! endpoint {
@@ -183,7 +185,7 @@ pub fn antispider_captcha_url(host: &str, stamp_ms: u128) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MediaLogPrefix, ALL, MEDIA_LOG_PREFIXES};
+    use super::{ALL, MEDIA_LOG_PREFIXES, MediaLogPrefix};
 
     #[test]
     fn all_has_expected_len_and_unique_ids() {

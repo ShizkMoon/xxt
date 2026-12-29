@@ -1,6 +1,8 @@
-use rusqlite::{params, OptionalExtension, Row};
+//! profile 表访问：创建、查询、列表与登录状态更新。
 
-use super::{map_write_error, NewProfile, Profile, Store, StoreError};
+use rusqlite::{OptionalExtension, Row, params};
+
+use super::{NewProfile, Profile, Store, StoreError, map_write_error};
 
 const COLUMNS: &str = "id, phone, name, uid, fid, cookie_blob_enc, created_at, last_login_at";
 

@@ -1,3 +1,5 @@
+//! 作业页解析：把平台 HTML 转成作业题目与作答页模型。
+
 use scraper::Html;
 use serde::Serialize;
 

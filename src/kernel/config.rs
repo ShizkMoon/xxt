@@ -606,11 +606,12 @@ impl TranscribeConfig {
             }
             _ => {}
         }
-        if let Some(language) = &self.language {
-            if language.is_empty() || language.len() > 64 || language.chars().any(char::is_control)
-            {
-                push_error! { fields, "agent.transcribe.language", "必须是非空、≤64 字节且不含控制字符的语言代码" };
-            }
+        if let Some(language) = &self.language
+            && (language.is_empty()
+                || language.len() > 64
+                || language.chars().any(char::is_control))
+        {
+            push_error! { fields, "agent.transcribe.language", "必须是非空、≤64 字节且不含控制字符的语言代码" };
         }
         match self.provider {
             TranscribeProvider::None => {}

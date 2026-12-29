@@ -2,9 +2,10 @@
 //! 再走 GET /v1/manifest、/v1/schema、/v1/runs/{id}、/v1/events 或 POST /v1/commands/{id}。
 //! `xxt.asset-manifest/v1` 输出自动把 blob 下载到本机 TempRoot 并本地化 `path`。
 
-use crate::cli::input::load_api_key;
 use crate::cli::Cli;
-use crate::control::{EventsWaitArgs, RunStatusArgs, EVENTS_WAIT_MAX_SECS};
+use crate::cli::input::load_api_key;
+use crate::control::{EVENTS_WAIT_MAX_SECS, EventsWaitArgs, RunStatusArgs};
+use crate::kernel::artifact::validate_artifact;
 use crate::kernel::error::{ErrorCode, KernelError};
 use crate::kernel::runs::sha256_hex;
 use crate::kernel::temp::TempRoot;
@@ -14,8 +15,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use xxt_core::contract::v2::{
-    parse_artifact_source, validate_artifact, AnswerError, AnswerResponse, AnswerSet, Artifact,
-    ArtifactSource, AssetManifest, AssetStatus, CompositeChildAnswer, ValidatedArtifact,
+    AnswerError, AnswerResponse, AnswerSet, Artifact, ArtifactSource, AssetManifest, AssetStatus,
+    CompositeChildAnswer, ValidatedArtifact, parse_artifact_source,
 };
 pub const COMMAND_IDS: &[&str] = &[
     "account.login",
@@ -392,10 +393,10 @@ async fn localize_manifest(
                     KernelError::new(ErrorCode::ParseDrift, "远程资产清单缺少 sha256")
                 })?;
                 let sha = normalize_sha(sha)?;
-                if let Some(bytes) = asset.bytes {
-                    if bytes > MAX_REMOTE_ASSET_BYTES {
-                        fail! { KernelError::new(ErrorCode::BlobTooLarge, format!("远程资产超过大小上限（{MAX_REMOTE_ASSET_BYTES} 字节）"),) };
-                    }
+                if let Some(bytes) = asset.bytes
+                    && bytes > MAX_REMOTE_ASSET_BYTES
+                {
+                    fail! { KernelError::new(ErrorCode::BlobTooLarge, format!("远程资产超过大小上限（{MAX_REMOTE_ASSET_BYTES} 字节）"),) };
                 }
                 let path = if let Some(path) = downloaded.get(&sha) {
                     path.clone()
@@ -407,11 +408,11 @@ async fn localize_manifest(
                     let actual = client
                         .get_blob_limited(&sha, &dest, MAX_REMOTE_ASSET_BYTES)
                         .await?;
-                    if let Some(expected) = asset.bytes {
-                        if actual != expected {
-                            let _ = std::fs::remove_file(&dest);
-                            fail! { KernelError::new(ErrorCode::ParseDrift, format!("远程资产字节数不一致：期望 {expected}，实际 {actual}"),) };
-                        }
+                    if let Some(expected) = asset.bytes
+                        && actual != expected
+                    {
+                        let _ = std::fs::remove_file(&dest);
+                        fail! { KernelError::new(ErrorCode::ParseDrift, format!("远程资产字节数不一致：期望 {expected}，实际 {actual}"),) };
                     }
                     restrict_file(&dest);
                     downloaded.insert(sha.clone(), absolute.clone());

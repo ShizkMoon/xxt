@@ -4,8 +4,8 @@
 //! `brief` / `full` 的字段差别由各列表行类型的可选字段控制，分页口径一致。
 
 use crate::kernel::error::KernelError;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 pub const DEFAULT_LIMIT: u32 = 50;
 pub const MAX_LIMIT: u32 = 50;
 const CURSOR_PREFIX: &str = "v1:";

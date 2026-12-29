@@ -10,7 +10,7 @@ use crate::kernel::command::{BoxFuture, Command, CommandMeta, TypedCommand};
 use crate::kernel::dispatcher::Context;
 use crate::kernel::error::KernelError;
 use crate::kernel::registry::Registry;
-use crate::kernel::runs::{job_status_from_run, Runs};
+use crate::kernel::runs::{Runs, job_status_from_run};
 use crate::packs::shared::pagination::paginate;
 
 /// `xxt run status [<run>]` 的参数。带 `run` 时忽略分页字段（给了即报参数错误）。
@@ -30,8 +30,7 @@ pub fn command() -> Box<dyn Command> {
         CommandMeta {
             id: "run.status",
             cli: &["run", "status"],
-            summary:
-                "读取 run 状态（xxt.job-status/v1）或该 profile 的 run 列表（xxt.run-list/v1）",
+            summary: "读取 run 状态（xxt.job-status/v1）或该 profile 的 run 列表（xxt.run-list/v1）",
             scope: Scope::Read,
             requires_profile: true,
             effect: Effect::Read,

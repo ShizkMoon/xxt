@@ -1,3 +1,5 @@
+//! 资源模型：素材引用、角色与来源。
+
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

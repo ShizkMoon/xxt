@@ -12,14 +12,14 @@ use std::time::Duration;
 use hmac::{Hmac, Mac};
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::Sha256;
 use tokio::sync::watch;
 use xxt_core::contract::v2::EventType;
 
 use crate::kernel::config::{NotifyConfig, SecretRef, WebhookConfig};
 use crate::kernel::error::{ErrorCode, KernelError};
-use crate::kernel::events::{event_record, WEBHOOK_CHANNEL_PREFIX};
+use crate::kernel::events::{WEBHOOK_CHANNEL_PREFIX, event_record};
 use crate::kernel::store::{OutboxEntry, OutboxOutcome, OutboxState, Store};
 use crate::kernel::unix_now;
 
@@ -486,13 +486,13 @@ pub async fn notify_test(
                     return Err(KernelError::new(
                         ErrorCode::InvalidArgs,
                         "未配置任何 webhook 通道",
-                    ))
+                    ));
                 }
                 _ => {
                     return Err(KernelError::new(
                         ErrorCode::InvalidArgs,
                         "配置了多个 webhook 通道，请指定 channel",
-                    ))
+                    ));
                 }
             }
         }
@@ -528,7 +528,7 @@ pub async fn notify_test(
                 delivered: false,
                 status: None,
                 error: Some(sanitize_error(&error)),
-            })
+            });
         }
     };
     let client = match shared_webhook_client() {
@@ -541,7 +541,7 @@ pub async fn notify_test(
                 delivered: false,
                 status: None,
                 error: Some(sanitize_error(err.message())),
-            })
+            });
         }
     };
     let reply = post_webhook(

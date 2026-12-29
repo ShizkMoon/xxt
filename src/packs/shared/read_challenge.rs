@@ -1,3 +1,5 @@
+//! 只读命令的共享验证码处理：无 run 挑战、CAS 回退与重放决策。
+
 use rusqlite::Transaction;
 use serde_json::json;
 use xxt_core::contract::v2::{
@@ -5,11 +7,11 @@ use xxt_core::contract::v2::{
     ErrorCode, NextStep, ReadOutput,
 };
 
-use crate::chaoxing::{VerifyDecision, VerifyRequest, LOGIN_GATE_PROFILE_ID};
+use crate::chaoxing::{LOGIN_GATE_PROFILE_ID, VerifyDecision, VerifyRequest};
 use crate::kernel::cas::{Blob, Cas};
 use crate::kernel::challenge::{
-    self, Challenge, ChallengeError, Challenges, NewChallenge, ANTISPIDER_KIND,
-    ANTISPIDER_TTL_SECS, ANTISPIDER_VERIFIER_CONTEXT, DEFAULT_MAX_ATTEMPTS,
+    self, ANTISPIDER_KIND, ANTISPIDER_TTL_SECS, ANTISPIDER_VERIFIER_CONTEXT, Challenge,
+    ChallengeError, Challenges, DEFAULT_MAX_ATTEMPTS, NewChallenge,
 };
 use crate::kernel::dispatcher::Context;
 use crate::kernel::error::KernelError;
@@ -472,9 +474,11 @@ mod tests {
             error.details(),
             Some(&json!({ "antispider": "captcha_image", "mime": "image/jpeg" }))
         );
-        assert!(error
-            .message()
-            .contains("平台安全校验图片类型异常：image/jpeg"));
+        assert!(
+            error
+                .message()
+                .contains("平台安全校验图片类型异常：image/jpeg")
+        );
         let asset = captcha_asset_from_blob(blob_with_mime("image/png")).unwrap();
         assert_eq!(
             (

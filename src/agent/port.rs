@@ -4,11 +4,12 @@
 //! 命令 id 与参数形状沿用现有 `study.*` 实现。端口不记录参数或返回值，秘密只留在内存。
 
 use super::error::{AgentError, PortError};
-use super::workspace::{is_sha256_hex, sha256_hex as digest_hex, MAX_ASSET_BYTES};
+use super::workspace::{MAX_ASSET_BYTES, is_sha256_hex, sha256_hex as digest_hex};
+use crate::kernel::artifact::validate_artifact;
 use crate::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
 use crate::kernel::temp::TempRoot;
 use serde::de::DeserializeOwned;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fmt;
 use std::future::Future;
 use std::path::Path as FsPath;
@@ -16,8 +17,8 @@ use std::pin::Pin;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use xxt_core::contract::v2::{
-    parse_artifact_source, validate_artifact, AgentClaim, AnswerResponse, AnswerSet, Artifact,
-    ArtifactSource, AssetManifest, CompositeChildAnswer, JobStatus, ManifestAsset, StudyPending,
+    AgentClaim, AnswerResponse, AnswerSet, Artifact, ArtifactSource, AssetManifest,
+    CompositeChildAnswer, JobStatus, ManifestAsset, StudyPending, parse_artifact_source,
 };
 const MAX_COMMAND_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 256 * 1024;
@@ -163,11 +164,11 @@ impl<P: CommandPort> AgentPort for CommandPortAgent<P> {
             if expected > MAX_ASSET_BYTES {
                 return Err(AgentError::asset("资产超过 200 MiB 上限"));
             }
-            if self.port.trusts_local_asset_paths() {
-                if let Some(path) = asset.path.as_deref() {
-                    let bytes = read_local_asset(path, &sha256, expected).await?;
-                    return Ok(bytes);
-                }
+            if self.port.trusts_local_asset_paths()
+                && let Some(path) = asset.path.as_deref()
+            {
+                let bytes = read_local_asset(path, &sha256, expected).await?;
+                return Ok(bytes);
             }
             let bytes = self
                 .port

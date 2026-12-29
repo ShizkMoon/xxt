@@ -1,7 +1,7 @@
 //! `xxt serve` 核心集成测试：API key、HTTP API、events / blobs / runs、outbox / webhook、锁与停机、远程客户端；全部 loopback 临时目录与 127.0.0.1:0。
 use hmac::{Hmac, Mac};
 use reqwest::{Client, Method, Response};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -17,7 +17,7 @@ use xxt::kernel::cas::CasLimits;
 use xxt::kernel::challenge::{Challenges, NewChallenge};
 use xxt::kernel::config::{AgentDriver, Config, Locations, NotifyConfig, WebhookConfig};
 use xxt::kernel::error::{ErrorCode, KernelError};
-use xxt::kernel::events::{append, EventPayload};
+use xxt::kernel::events::{EventPayload, append};
 use xxt::kernel::notify::{
     dispatch_due, notify_test, retry_delay_secs, sanitize_error, sign_webhook,
 };
@@ -29,8 +29,8 @@ use xxt::kernel::store::{
 use xxt::kernel::temp::TempRoot;
 use xxt::kernel::unix_now;
 use xxt::serve::{
-    authenticate_key, create_key, list_keys, parse_scopes, revoke_key, serve_with_shutdown,
-    start_serve, RemoteClient, ServeHandle, ServeOptions,
+    RemoteClient, ServeHandle, ServeOptions, authenticate_key, create_key, list_keys, parse_scopes,
+    revoke_key, serve_with_shutdown, start_serve,
 };
 use xxt_core::contract::v2::events::{ChallengePendingData, RunEventData, RunWaitingData};
 use xxt_core::contract::v2::manifest::{PauseKind, Scope};

@@ -129,14 +129,14 @@ impl<'a> Runs<'a> {
                 action: "resume_waiting",
             });
         }
-        if let Some(not_before) = run.not_before {
-            if not_before > now {
-                return Err(RunError::NotDue {
-                    run_id: run_id.to_string(),
-                    not_before,
-                    now,
-                });
-            }
+        if let Some(not_before) = run.not_before
+            && not_before > now
+        {
+            return Err(RunError::NotDue {
+                run_id: run_id.to_string(),
+                not_before,
+                now,
+            });
         }
         if !lease_is_free(&run, now) {
             return Err(RunError::LeaseHeld {
@@ -163,14 +163,14 @@ impl<'a> Runs<'a> {
                     action: "resume_waiting",
                 });
             }
-            if let Some(not_before) = current.not_before {
-                if not_before > now {
-                    return Err(RunError::NotDue {
-                        run_id: run_id.to_string(),
-                        not_before,
-                        now,
-                    });
-                }
+            if let Some(not_before) = current.not_before
+                && not_before > now
+            {
+                return Err(RunError::NotDue {
+                    run_id: run_id.to_string(),
+                    not_before,
+                    now,
+                });
             }
             return Err(RunError::LeaseHeld {
                 run_id: run_id.to_string(),
@@ -398,12 +398,12 @@ impl<'a> Runs<'a> {
                 action: "cancel",
             });
         }
-        if let Some(owner) = owner {
-            if !has_valid_lease(&run, owner, now) {
-                return Err(RunError::LeaseLost {
-                    run_id: run_id.to_string(),
-                });
-            }
+        if let Some(owner) = owner
+            && !has_valid_lease(&run, owner, now)
+        {
+            return Err(RunError::LeaseLost {
+                run_id: run_id.to_string(),
+            });
         }
         let expected = run.state;
         let mut values = RunUpdate::from_run(&run);

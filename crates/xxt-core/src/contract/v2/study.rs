@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::job::JobStatus;
 use super::question_set::QuestionSet;
-use super::{wire_enum, AgentClaimVersion, StudyPauseVersion, StudyPendingVersion};
+use super::{AgentClaimVersion, StudyPauseVersion, StudyPendingVersion, wire_enum};
 
 wire_enum!(str
     /// 自动认领被拦住的原因；`None` 表示当前可自动认领。

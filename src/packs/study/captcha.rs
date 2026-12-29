@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use xxt_core::contract::v2::{ChallengeState, JobStatus};
 
-use crate::chaoxing::{Platform, VerifyDecision, VerifyRequest, LOGIN_GATE_PROFILE_ID};
+use crate::chaoxing::{LOGIN_GATE_PROFILE_ID, Platform, VerifyDecision, VerifyRequest};
 use crate::kernel::cas::Cas;
 use crate::kernel::challenge::{Challenge, ChallengeError, Challenges};
 use crate::kernel::dispatcher::Context;
@@ -17,7 +17,7 @@ use crate::kernel::runs::{RunError, Runs, WORKER_LEASE_SECS};
 use crate::kernel::secrets::Secrets;
 use crate::kernel::solver::SolveOutcome;
 
-use super::worker::{await_with_lease, job_status, map_run_error, LeaseHeartbeat, StudyOptions};
+use super::worker::{LeaseHeartbeat, StudyOptions, await_with_lease, job_status, map_run_error};
 use crate::packs::shared::tx;
 
 /// 自动作答写入 challenge `solver`/租约归属的稳定标签。

@@ -7,21 +7,20 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fmt::Write as _;
-use std::fs;
-use std::io::{ErrorKind, Read};
 use std::path::Path;
 
-use schemars::generate::SchemaSettings;
 use schemars::JsonSchema;
+use schemars::generate::SchemaSettings;
 use serde::de::{Error as DeError, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::question_set::{
-    composite_children_supported, is_enabled_raw_answer_type, response_kind_for_raw_answer_type,
-    response_matches_raw_answer_type, unsupported_summary, valid_blank_slots, BlankSlot, Question,
-    QuestionOption, QuestionResponse, QuestionSet, UnsupportedSummary, MAX_BLANK_SLOTS,
+    BlankSlot, MAX_BLANK_SLOTS, Question, QuestionOption, QuestionResponse, QuestionSet,
+    UnsupportedSummary, composite_children_supported, is_enabled_raw_answer_type,
+    response_kind_for_raw_answer_type, response_matches_raw_answer_type, unsupported_summary,
+    valid_blank_slots,
 };
 use super::{AnswerSetVersion, ErrorCode};
 
@@ -443,23 +442,6 @@ pub trait ArtifactResolver {
     }
 }
 
-/// 默认解析器：只解析本机绝对路径（流式读取并复算 sha256）；blob 需 CAS 解析器。
-#[derive(Debug, Clone, Copy, Default)]
-pub struct LocalArtifactResolver;
-
-impl ArtifactResolver for LocalArtifactResolver {
-    fn resolve(&self, source: &ArtifactSource) -> Result<ArtifactContent, ArtifactResolveError> {
-        match source {
-            ArtifactSource::Local(path) => read_artifact_bytes(path)
-                .map(|(bytes, sha256)| ArtifactContent { bytes, sha256 })
-                .map_err(|err| ArtifactResolveError::Invalid(err.reason())),
-            ArtifactSource::Blob(_) => Err(ArtifactResolveError::Invalid(
-                "blob artifact requires a CAS resolver",
-            )),
-        }
-    }
-}
-
 /// 校验并读取字节摘要后的附件；`Debug` 隐藏本地路径。
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -493,10 +475,7 @@ mod tests;
 use artifact_validation::*;
 use validation::*;
 
-pub use artifact_validation::{
-    recheck_validated_artifact, recheck_validated_artifact_with, validate_artifact,
-    validate_artifact_with,
-};
+pub use artifact_validation::{recheck_validated_artifact_with, validate_artifact_with};
 pub use model::*;
 pub use schema::answer_schema;
-pub use validation::{answer_set_digest, validate_answers, validate_answers_with};
+pub use validation::{answer_set_digest, validate_answers_with};

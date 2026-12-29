@@ -6,17 +6,17 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use xxt::kernel::config::Locations;
 use xxt::kernel::registry::Registry;
 use xxt::kernel::store::{ApiScope, NewProfile, Store};
 use xxt::kernel::unix_now;
-use xxt::serve::{create_key, start_serve, ServeOptions};
+use xxt::serve::{ServeOptions, create_key, start_serve};
 
 const EXE: &str = env!("CARGO_BIN_EXE_xxt");
 static NEXT_CASE: AtomicU32 = AtomicU32::new(0);
@@ -315,9 +315,8 @@ fn read_mock_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
     loop {
         line.clear(); reader.read_line(&mut line).ok()?;
         if line == "\r\n" || line.is_empty() { break; }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") { len = v.trim().parse().ok()?; }
-        }
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length") { len = v.trim().parse().ok()?; }
     }
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body).ok()?;

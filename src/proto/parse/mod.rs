@@ -128,10 +128,10 @@ pub(crate) fn clean_stem(raw: &str) -> String {
             s = rest.trim_start();
         }
     }
-    if s.starts_with('(') {
-        if let Some(end) = s.find(')') {
-            s = s[end + 1..].trim_start();
-        }
+    if s.starts_with('(')
+        && let Some(end) = s.find(')')
+    {
+        s = s[end + 1..].trim_start();
     }
     s.trim().to_owned()
 }
@@ -249,15 +249,15 @@ pub(crate) fn percent_decode(text: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Some(byte) = std::str::from_utf8(&bytes[i + 1..i + 3])
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Some(byte) = std::str::from_utf8(&bytes[i + 1..i + 3])
                 .ok()
                 .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-            {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
+        {
+            out.push(byte);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;

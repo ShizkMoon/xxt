@@ -12,7 +12,7 @@ use crate::kernel::challenge::Challenges;
 use crate::kernel::dispatcher::{Context, InvocationSource};
 use crate::kernel::error::KernelError;
 use crate::kernel::runs::{
-    has_valid_lease, input_digest, CreateRun, RunError, Runs, WaitRequest, WORKER_LEASE_SECS,
+    CreateRun, RunError, Runs, WORKER_LEASE_SECS, WaitRequest, has_valid_lease, input_digest,
 };
 use crate::kernel::store::{
     RunKind as StoreRunKind, RunState as StoreRunState, Store, WaitingReason,
@@ -167,11 +167,10 @@ pub async fn run_materialize(
         (task, checkpoint_text)
     };
     let result = materialize_task(ctx, profile_id, &task, local).await;
-    if let Err(err) = &result {
-        if err.code() == ErrorCode::Captcha {
-            return pause_materialize_captcha(ctx, profile_id, run_id, owner, &checkpoint_text)
-                .await;
-        }
+    if let Err(err) = &result
+        && err.code() == ErrorCode::Captcha
+    {
+        return pause_materialize_captcha(ctx, profile_id, run_id, owner, &checkpoint_text).await;
     }
     let finished_at = ctx.now();
     let mut runs = Runs::new(&mut ctx.store, &ctx.config.notify);
@@ -407,10 +406,10 @@ async fn collect_materials(
     course: &Course,
     target: Option<i64>,
 ) -> Result<Vec<Material>, KernelError> {
-    if let Some(id) = target {
-        if id <= 0 {
-            return Err(KernelError::invalid_args("material 必须是正整数"));
-        }
+    if let Some(id) = target
+        && id <= 0
+    {
+        return Err(KernelError::invalid_args("material 必须是正整数"));
     }
     struct Frame {
         folder: Option<Material>,

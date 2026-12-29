@@ -1,3 +1,5 @@
+//! 考试模型：考试列表页与行项目。
+
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

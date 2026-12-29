@@ -1068,11 +1068,10 @@ fn route(registry: &Registry, manifest: &Value, request: &Request, mode: FakeMod
     match (request.method.as_str(), path) {
         ("GET", "/v1/manifest") => {
             let mut filtered = manifest.clone();
-            if mode == FakeMode::ManifestWithoutAccountStatus {
-                if let Some(commands) = filtered["commands"].as_array_mut() {
+            if mode == FakeMode::ManifestWithoutAccountStatus
+                && let Some(commands) = filtered["commands"].as_array_mut() {
                     commands.retain(|c| c["id"] != "account.status");
                 }
-            }
             json_response(200, &filtered)
         }
         ("GET", "/v1/events") => ok_json!({"schema_version": "xxt.events/v1", "events": [], "next_cursor": 0}),

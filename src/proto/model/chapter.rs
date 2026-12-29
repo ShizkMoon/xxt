@@ -1,3 +1,5 @@
+//! 章节模型：章节树、节点、完成状态与条目。
+
 use serde::Serialize;
 
 use super::Progress;

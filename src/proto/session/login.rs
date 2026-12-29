@@ -2,7 +2,7 @@
 //!
 //! 出处 `xuexitong_mcp/client.py:41`（常量）与 `client.py:470-500`（表单字段与顺序）。
 
-use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
 use base64::Engine;
 const AES_KEY: &[u8; 16] = b"u2oh6Vu^HWe4_AES";
 const AES_IV: &[u8; 16] = b"u2oh6Vu^HWe4_AES";

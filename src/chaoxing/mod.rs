@@ -1,3 +1,5 @@
+//! 学习通平台适配入口：登录与会话、挑战校验、业务命令与素材下载。
+
 macro_rules! pairs {
     ($($key:literal => $value:expr),* $(,)?) => {
         vec![$( ($key.to_string(), ($value).to_string()) ),*]
@@ -40,16 +42,17 @@ pub mod transport;
 pub use assets::{FetchedMedia, MediaFetchError};
 pub use checkin::LocationSubmission;
 pub use cookies::{
-    parse_netscape_cookies, CookieFileError, ParsedCookieFile, MAX_COOKIE_FILE_BYTES,
-    MAX_COOKIE_LINES,
+    CookieFileError, MAX_COOKIE_FILE_BYTES, MAX_COOKIE_LINES, ParsedCookieFile,
+    parse_netscape_cookies,
 };
 pub use platform::{
-    decode_cookies, encode_cookies, mask_phone, ChallengeVerifier, CookieImportInput,
-    CookieImportOutcome, LoginInput, Platform, PlatformLogin, ProbeOutcome, ProtoChallengeVerifier,
-    VerifyDecision, VerifyRequest, WorkPage, COOKIE_AAD_PREFIX, LOGIN_GATE_PROFILE_ID,
+    COOKIE_AAD_PREFIX, ChallengeVerifier, CookieImportInput, CookieImportOutcome,
+    LOGIN_GATE_PROFILE_ID, LoginInput, Platform, PlatformLogin, ProbeOutcome,
+    ProtoChallengeVerifier, VerifyDecision, VerifyRequest, WorkPage, decode_cookies,
+    encode_cookies, mask_phone,
 };
-pub use study::{knowledge_cards_url, MediaReportRequest};
+pub use study::{MediaReportRequest, knowledge_cards_url};
 pub use transport::{
-    AuthorizedTransport, GateTransport, HttpAuthorizedTransport, RecordedCall, ReplayReply,
-    ReplayTransport, MAX_INLINE_GATE_WAIT_MS,
+    AuthorizedTransport, GateTransport, HttpAuthorizedTransport, MAX_INLINE_GATE_WAIT_MS,
+    RecordedCall, ReplayReply, ReplayTransport,
 };

@@ -9,13 +9,13 @@
 use crate::chaoxing::dowork::{DoworkPage, SkippedQuestion};
 use crate::kernel::error::{ErrorCode, KernelError, NextStep};
 use crate::proto::model::{
-    kind_name, AssetRef as ProtoAsset, AssetRole as ProtoRole, OptionItem,
-    Question as ProtoQuestion, Response as ProtoResponse,
+    AssetRef as ProtoAsset, AssetRole as ProtoRole, OptionItem, Question as ProtoQuestion,
+    Response as ProtoResponse, kind_name,
 };
 use xxt_core::contract::v2::{
-    candidate_for_raw_answer_type, max_blank_marker, normalize_response, AssetRole, ContentFormat,
-    Question, QuestionAsset, QuestionOption, QuestionResponse, QuestionSet, QuestionSetVersion,
-    MAX_BLANK_SLOTS, RAW_ANSWER_TYPE_MISSING,
+    AssetRole, ContentFormat, MAX_BLANK_SLOTS, Question, QuestionAsset, QuestionOption,
+    QuestionResponse, QuestionSet, QuestionSetVersion, RAW_ANSWER_TYPE_MISSING,
+    candidate_for_raw_answer_type, max_blank_marker, normalize_response,
 };
 pub fn build_question_set(page: Option<&DoworkPage>) -> Result<QuestionSet, KernelError> {
     let Some(page) = page else {

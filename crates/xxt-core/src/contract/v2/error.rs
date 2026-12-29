@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{wire_enum, ErrorVersion};
+use super::{ErrorVersion, wire_enum};
 
 wire_enum!(all
     /// 旧表的十三个错误类别（architecture.md §11）：退出码经 [`exit_code`] 映射。

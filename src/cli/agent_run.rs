@@ -2,20 +2,20 @@
 //! stdout 只输出 `xxt.agent-pass/v1` NDJSON；诊断与错误只写 stderr。
 
 use crate::agent::{
-    local_port, remote_port, AgentDriver, AgentError, AgentOptions, AgentPort, AgentRunner,
+    AgentDriver, AgentError, AgentOptions, AgentPort, AgentRunner, local_port, remote_port,
 };
 use crate::cli::input::{load_api_key, resolve_profile};
 use crate::cli::remote::validate_server_url;
 use crate::cli::{AgentCommand, AgentDriverArg, Cli, CliError};
+use crate::kernel::SystemClock;
 use crate::kernel::dispatcher::Context;
 use crate::kernel::error::{ErrorCode, KernelError};
 use crate::kernel::store::Store;
 use crate::kernel::temp::TempRoot;
-use crate::kernel::SystemClock;
 use crate::serve::RemoteClient;
 use serde_json::json;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use xxt_core::contract::v2::AccountStatus;
 pub async fn run(cli: &Cli, command: &AgentCommand) -> Result<(), CliError> {
     let AgentCommand::Run {
@@ -162,11 +162,11 @@ async fn run_agent<P: AgentPort>(
         let on_pass_failed = Arc::clone(&write_failed);
         let result = runner
             .run(cancel, move |pass| {
-                if let Err(err) = pass.write_ndjson(&mut std::io::stdout()) {
-                    if !on_pass_failed.swap(true, Ordering::SeqCst) {
-                        eprintln!("xxt agent: 写 stdout 失败：{err}");
-                        on_pass_notify.notify_one();
-                    }
+                if let Err(err) = pass.write_ndjson(&mut std::io::stdout())
+                    && !on_pass_failed.swap(true, Ordering::SeqCst)
+                {
+                    eprintln!("xxt agent: 写 stdout 失败：{err}");
+                    on_pass_notify.notify_one();
                 }
             })
             .await;

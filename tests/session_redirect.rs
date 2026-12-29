@@ -58,19 +58,23 @@ async fn course_page_follows_redirect_with_referer_and_updates_cookies() {
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].url, COURSE_PAGE.url);
     assert_eq!(requests[0].referer.as_deref(), Some(COURSE_PAGE_REFERER));
-    assert!(requests[0]
-        .query
-        .iter()
-        .any(|(key, value)| key == "courseid" && value == "23456789"));
+    assert!(
+        requests[0]
+            .query
+            .iter()
+            .any(|(key, value)| key == "courseid" && value == "23456789")
+    );
     assert_eq!(
         requests[1].url,
         "https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/stu?courseid=23456789&clazzid=1122334"
     );
     assert_eq!(requests[1].referer.as_deref(), Some(COURSE_PAGE_REFERER));
-    assert!(requests[1]
-        .cookies
-        .iter()
-        .any(|(name, value)| name == "_uid" && value == "session-next"));
+    assert!(
+        requests[1]
+            .cookies
+            .iter()
+            .any(|(name, value)| name == "_uid" && value == "session-next")
+    );
 }
 
 #[tokio::test]

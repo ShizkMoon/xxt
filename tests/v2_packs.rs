@@ -1,14 +1,15 @@
 //! v2 Chaoxing Platform、account pack 与 captcha pack 集成测试（ReplayTransport，无真实网络）。
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use xxt::chaoxing::{
-    decode_cookies, encode_cookies, ChallengeVerifier, Platform, ReplayReply, ReplayTransport,
-    VerifyDecision, VerifyRequest, LOGIN_GATE_PROFILE_ID,
+    ChallengeVerifier, LOGIN_GATE_PROFILE_ID, Platform, ReplayReply, ReplayTransport,
+    VerifyDecision, VerifyRequest, decode_cookies, encode_cookies,
 };
+use xxt::kernel::FixedClock;
 use xxt::kernel::challenge::{Challenge, Challenges, NewChallenge};
 use xxt::kernel::command::BoxFuture;
 use xxt::kernel::config::Config;
@@ -20,7 +21,6 @@ use xxt::kernel::secrets::Secrets;
 use xxt::kernel::solver::SolverChain;
 use xxt::kernel::store::{NewProfile, NewRun, Profile, RunKind, RunState, Store, WaitingReason};
 use xxt::kernel::temp::TempRoot;
-use xxt::kernel::FixedClock;
 use xxt::proto::transport::{Method, Response};
 use xxt::services::RuntimeServices;
 use xxt_core::contract::v2::{

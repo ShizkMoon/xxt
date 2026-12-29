@@ -16,38 +16,38 @@ use std::time::Duration;
 use serde_json::json;
 use xxt_core::contract::v2::events::QuestionUnsupportedData;
 use xxt_core::contract::v2::{
-    question_set_digest, unsupported_summary, AnswerSet, AssetRole, JobStatus, PauseKind,
+    AnswerSet, AssetRole, JobStatus, PauseKind, question_set_digest, unsupported_summary,
 };
 
 use crate::chaoxing::platform::proto_error_to_kernel;
 use crate::chaoxing::study::{DocumentJobRequest, ReadingJobRequest};
-use crate::chaoxing::{knowledge_cards_url, MediaFetchError, MediaReportRequest, Platform};
+use crate::chaoxing::{MediaFetchError, MediaReportRequest, Platform, knowledge_cards_url};
+use crate::kernel::Clock;
 use crate::kernel::cas::{Cas, MAX_BLOB_BYTES};
 use crate::kernel::command::BoxFuture;
 use crate::kernel::config::{
-    NotifyConfig, VideoConfig, VideoMode, DEFAULT_VIDEO_HOP_MAX_SECS, DEFAULT_VIDEO_HOP_MIN_SECS,
-    DEFAULT_VIDEO_JITTER_MS, DEFAULT_VIDEO_SPEED_MAX, DEFAULT_VIDEO_SPEED_MIN,
+    DEFAULT_VIDEO_HOP_MAX_SECS, DEFAULT_VIDEO_HOP_MIN_SECS, DEFAULT_VIDEO_JITTER_MS,
+    DEFAULT_VIDEO_SPEED_MAX, DEFAULT_VIDEO_SPEED_MIN, NotifyConfig, VideoConfig, VideoMode,
 };
 use crate::kernel::dispatcher::Context;
 use crate::kernel::error::{ErrorCode, KernelError};
 use crate::kernel::events::EventPayload;
 use crate::kernel::runs::{
-    has_valid_lease, sha256_hex, wake_due, RunError, Runs, WORKER_HEARTBEAT_SECS, WORKER_LEASE_SECS,
+    RunError, Runs, WORKER_HEARTBEAT_SECS, WORKER_LEASE_SECS, has_valid_lease, sha256_hex, wake_due,
 };
 use crate::kernel::store::{CaptchaState, Run, RunKind, RunState, Store, WaitingReason};
-use crate::kernel::Clock;
 use crate::packs::shared::question::build_question_set;
 use crate::proto::endpoints::{self, MediaLogPrefix};
 use crate::proto::media::parse_report;
 use crate::proto::model::{CardAttachment, Course, JobOutcome};
 use crate::proto::parse::cards::parse_job_response;
-use crate::proto::transport::{is_antispider_response, is_login_location, is_login_page, Response};
+use crate::proto::transport::{Response, is_antispider_response, is_login_location, is_login_page};
 
-use super::captcha::{auto_solve_bound, solver_can_auto_solve, AutoSolveOutcome};
+use super::captcha::{AutoSolveOutcome, auto_solve_bound, solver_can_auto_solve};
 use super::quiz::{quiz_submit_unknown, submit_study_answer};
 use super::state::{
-    QuizAssetSource, QuizState, StudyPhase, StudyState, TaskBlockReason, TaskKind, TaskPoint,
-    TaskStatus, DEFAULT_ISDRAG, DEFAULT_MEDIA_PREFIX, MAX_MEDIA_REPORTS, MAX_TASK_RECOVERIES,
+    DEFAULT_ISDRAG, DEFAULT_MEDIA_PREFIX, MAX_MEDIA_REPORTS, MAX_TASK_RECOVERIES, QuizAssetSource,
+    QuizState, StudyPhase, StudyState, TaskBlockReason, TaskKind, TaskPoint, TaskStatus,
 };
 use crate::packs::shared::tx;
 
@@ -338,19 +338,18 @@ pub async fn run_study_with(
                     let runs = Runs::new(&mut ctx.store, &ctx.config.notify);
                     return runs.job_status(profile_id, run_id).map_err(map_run_error);
                 }
-                if run.waiting_reason == Some(WaitingReason::Captcha) {
-                    if let Some(status) = crate::packs::study::quiz::reconcile_waiting_unknown_quiz(
+                if run.waiting_reason == Some(WaitingReason::Captcha)
+                    && let Some(status) = crate::packs::study::quiz::reconcile_waiting_unknown_quiz(
                         ctx, profile_id, run_id,
                     )
                     .await?
-                    {
-                        // 对账确认通过且还有后续任务点：run 已置回 running 并清租约，
-                        // 重新进入上面的状态分派，由当前 worker 继续认领并推进，不停在 running。
-                        if status.state == xxt_core::contract::v2::RunState::Running {
-                            continue;
-                        }
-                        return Ok(status);
+                {
+                    // 对账确认通过且还有后续任务点：run 已置回 running 并清租约，
+                    // 重新进入上面的状态分派，由当前 worker 继续认领并推进，不停在 running。
+                    if status.state == xxt_core::contract::v2::RunState::Running {
+                        continue;
                     }
+                    return Ok(status);
                 }
                 let resumable = match run.waiting_reason {
                     Some(WaitingReason::Rate | WaitingReason::Window | WaitingReason::Captcha) => {
@@ -470,25 +469,24 @@ pub async fn run_study_with(
             TaskKind::Quiz => {
                 match advance_quiz(ctx, &run, &mut state).await {
                     Ok(QuizStep::Wait(status)) => {
-                        if status.waiting_reason == Some(PauseKind::Answer) {
-                            if let Some(answers) = pending_answers.take() {
-                                let submitted =
-                                    submit_study_answer(ctx, profile_id, run_id, &answers, None)
-                                        .await?;
-                                if submitted.state != xxt_core::contract::v2::RunState::Running {
-                                    return Ok(submitted);
-                                }
-                                // 平台已确认通过且还有后续任务点：重新认领租约继续推进。
-                                let now = ctx.now();
-                                let mut runs = Runs::new(&mut ctx.store, &ctx.config.notify);
-                                let run = runs
-                                    .acquire_worker_lease(run_id, owner, now)
-                                    .map_err(map_run_error)?;
-                                state = StudyState::from_run(&run)?;
-                                state
-                                    .migrate_legacy_quiz(&Cas::new(ctx.temp.clone()), profile_id)?;
-                                continue;
+                        if status.waiting_reason == Some(PauseKind::Answer)
+                            && let Some(answers) = pending_answers.take()
+                        {
+                            let submitted =
+                                submit_study_answer(ctx, profile_id, run_id, &answers, None)
+                                    .await?;
+                            if submitted.state != xxt_core::contract::v2::RunState::Running {
+                                return Ok(submitted);
                             }
+                            // 平台已确认通过且还有后续任务点：重新认领租约继续推进。
+                            let now = ctx.now();
+                            let mut runs = Runs::new(&mut ctx.store, &ctx.config.notify);
+                            let run = runs
+                                .acquire_worker_lease(run_id, owner, now)
+                                .map_err(map_run_error)?;
+                            state = StudyState::from_run(&run)?;
+                            state.migrate_legacy_quiz(&Cas::new(ctx.temp.clone()), profile_id)?;
+                            continue;
                         }
                         return Ok(status);
                     }
@@ -561,7 +559,7 @@ use media::*;
 pub(crate) use advance_quiz::quiz_dowork_url;
 pub(super) use discovery::{card_matches, cards_for_task_point};
 pub(crate) use lease::{
-    await_with_lease, is_lease_lost, is_lease_storage_unavailable, LeaseHeartbeat,
+    LeaseHeartbeat, await_with_lease, is_lease_lost, is_lease_storage_unavailable,
 };
 pub(super) fn bound_challenge_pending(
     ctx: &Context,

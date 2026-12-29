@@ -1,19 +1,21 @@
+//! 学习任务平台调用：知识点卡片、文档任务与章节上报。
+
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::require_profile;
-use crate::chaoxing::platform::{proto_error_to_kernel, Platform};
+use crate::chaoxing::platform::{Platform, proto_error_to_kernel};
 use crate::kernel::error::{ErrorCode, KernelError};
 use crate::kernel::store::Store;
 use crate::proto::endpoints::{self, MediaLogPrefix};
 use crate::proto::error::ProtoError;
-use crate::proto::media::{parse_media_status, MediaStatus, Report, ReportOptions};
+use crate::proto::media::{MediaStatus, Report, ReportOptions, parse_media_status};
 use crate::proto::model::{CardAttachment, ChapterEntry, Course};
 use crate::proto::parse::cards::parse_knowledge_cards;
 use crate::proto::parse::chapters::parse_chapter_entries;
 use crate::proto::transport::{
-    is_antispider_response, is_login_location, is_login_page, Method, Request, Response, Transport,
+    Method, Request, Response, Transport, is_antispider_response, is_login_location, is_login_page,
 };
 
 async fn media_status_once<T: Transport>(

@@ -1,11 +1,12 @@
 //! 本机命令执行：Locations + Store + RuntimeServices + Registry(crate::commands()+builtins)
 //! + Dispatcher；profile 在进入 pack 前经 Store 解析。
 
-use crate::cli::input::resolve_profile_id;
 use crate::cli::Cli;
+use crate::cli::input::resolve_profile_id;
 use crate::control::worker::{
     detached_worker_target, is_detach_command, spawn_detached_worker_with,
 };
+use crate::kernel::SystemClock;
 use crate::kernel::config::Locations;
 use crate::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
 use crate::kernel::error::KernelError;
@@ -15,7 +16,6 @@ use crate::kernel::secrets::Secrets;
 use crate::kernel::solver::SolverChain;
 use crate::kernel::store::Store;
 use crate::kernel::temp::TempRoot;
-use crate::kernel::SystemClock;
 use crate::services::RuntimeServices;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -104,10 +104,10 @@ async fn invoke_with_services(
         request = request.with_profile(profile_id);
     }
     let output = dispatcher.invoke(&mut ctx, request).await?;
-    if let Some(detach_args) = detach_args {
-        if let Some(run_id) = detached_worker_target(id, &detach_args, &output) {
-            spawn_detached_worker(cli, &run_id)?;
-        }
+    if let Some(detach_args) = detach_args
+        && let Some(run_id) = detached_worker_target(id, &detach_args, &output)
+    {
+        spawn_detached_worker(cli, &run_id)?;
     }
     Ok(output)
 }

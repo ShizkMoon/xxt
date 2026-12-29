@@ -1,3 +1,5 @@
+//! 进度模型：完成数与总数归一化及剩余量计算。
+
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]

@@ -1,13 +1,15 @@
+//! serve 后台监督：worker 回收、租约清扫与临时目录 GC。
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rusqlite::{params, TransactionBehavior};
-use tokio::sync::{watch, Semaphore};
+use rusqlite::{TransactionBehavior, params};
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
-use crate::control::temp_clean::{temp_clean, TempCleanArgs};
-use crate::control::worker::{run_worker_with_owner, WorkerOptions};
+use crate::control::temp_clean::{TempCleanArgs, temp_clean};
+use crate::control::worker::{WorkerOptions, run_worker_with_owner};
 use crate::control::{EVENTS_RETENTION_DAYS, EVENTS_RETENTION_ROWS, EVENTS_RETENTION_SECS};
 use crate::kernel::config::Config;
 use crate::kernel::dispatcher::Context;
@@ -16,7 +18,7 @@ use crate::kernel::events::EventNotify;
 use crate::kernel::runs::Runs;
 use crate::kernel::store::{RunState, Store, WaitingReason};
 use crate::kernel::temp::TempRoot;
-use crate::kernel::{random_hex, unix_now, SystemClock};
+use crate::kernel::{SystemClock, random_hex, unix_now};
 use crate::services::RuntimeServices;
 
 pub(crate) const WORKER_POLL_MILLIS: u64 = 200;

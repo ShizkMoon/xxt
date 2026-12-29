@@ -1,3 +1,5 @@
+//! 内容寻址 blob 存储：哈希校验、原子写入、配额与读取。
+
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -7,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use sha2::{Digest, Sha256};
 
 use crate::kernel::error::{ErrorCode, KernelError, NextStep};
-use crate::kernel::temp::{TempError, TempRoot, LOGIN_SCOPE};
+use crate::kernel::temp::{LOGIN_SCOPE, TempError, TempRoot};
 
 pub const MAX_BLOB_BYTES: u64 = 200 * 1024 * 1024;
 pub const PROFILE_QUOTA_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -235,13 +237,13 @@ impl Cas {
         drop(file);
 
         let actual = hex(&hasher.finalize());
-        if let Some(expected) = expected_sha256 {
-            if expected != actual {
-                return Err(CasError::DigestMismatch {
-                    expected: expected.to_string(),
-                    actual,
-                });
-            }
+        if let Some(expected) = expected_sha256
+            && expected != actual
+        {
+            return Err(CasError::DigestMismatch {
+                expected: expected.to_string(),
+                actual,
+            });
         }
         let (mime, ext) = sniff_mime(&head);
 

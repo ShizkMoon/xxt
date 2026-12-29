@@ -2,10 +2,9 @@
 
 use super::error::AgentError;
 use crate::kernel::config::{
-    AgentDriver, AudioMode, Config, TranscribeConfig, TranscribeProvider,
-    DEFAULT_AGENT_CLAIM_LEASE_S, DEFAULT_AGENT_MAX_ATTEMPTS, MAX_AGENT_CLAIM_LEASE_S,
-    MAX_AGENT_MAX_ATTEMPTS, MIN_AGENT_CLAIM_LEASE_S, MIN_AGENT_MAX_ATTEMPTS,
-    NATIVE_AUDIO_UNAVAILABLE,
+    AgentDriver, AudioMode, Config, DEFAULT_AGENT_CLAIM_LEASE_S, DEFAULT_AGENT_MAX_ATTEMPTS,
+    MAX_AGENT_CLAIM_LEASE_S, MAX_AGENT_MAX_ATTEMPTS, MIN_AGENT_CLAIM_LEASE_S,
+    MIN_AGENT_MAX_ATTEMPTS, NATIVE_AUDIO_UNAVAILABLE, TranscribeConfig, TranscribeProvider,
 };
 use std::path::PathBuf;
 use std::time::Duration;

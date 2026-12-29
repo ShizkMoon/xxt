@@ -693,7 +693,7 @@ fn assert_released(state: &Arc<Mutex<FakeState>>, run_id: &str, token: &str) {
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 struct EnvGuard(&'static [&'static str]);
 impl Drop for EnvGuard {
-    fn drop(&mut self) { for name in self.0 { std::env::remove_var(name); } }
+    fn drop(&mut self) { for name in self.0 { unsafe { std::env::remove_var(name); } } }
 }
 
 type PassSink = Arc<Mutex<Vec<AgentPass>>>;
@@ -772,14 +772,13 @@ async fn read_http_request(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
         let n = socket.read(&mut buf).await.unwrap_or(0);
         if n == 0 { break; }
         request.extend_from_slice(&buf[..n]);
-        if need == usize::MAX {
-            if let Some(pos) = find_bytes(&request, b"\r\n\r\n") {
+        if need == usize::MAX
+            && let Some(pos) = find_bytes(&request, b"\r\n\r\n") {
                 let head = String::from_utf8_lossy(&request[..pos]).to_ascii_lowercase();
                 let len = head.lines().find_map(|line| line.strip_prefix("content-length:"))
                     .and_then(|value| value.trim().parse().ok()).unwrap_or(0usize);
                 need = pos + 4 + len;
             }
-        }
         if request.len() >= need || request.len() > 4 * 1024 * 1024 { break; }
     }
     request
@@ -996,10 +995,10 @@ async fn timeout_kills_process_tree_releases_claim_and_cleans_workspace() {
 async fn env_whitelist_hides_parent_secrets_and_passes_listed_vars() {
     let _env_lock = ENV_LOCK.lock().unwrap(); let fx = Fixture::new("run-env-1", 9130);
     let _guard = EnvGuard(&["AGENT_TEST_ALLOWED", "AGENT_TEST_BLOCKED", "XXT_PARENT_SECRET", "CHAOXING_COOKIE"]);
-    std::env::set_var("AGENT_TEST_ALLOWED", "allowed-value");
-    std::env::set_var("AGENT_TEST_BLOCKED", "blocked-value");
-    std::env::set_var("XXT_PARENT_SECRET", "xxt-secret-value");
-    std::env::set_var("CHAOXING_COOKIE", "chaoxing-cookie-value"); let dump_path = fx.dump("env-dump.txt");
+    unsafe { std::env::set_var("AGENT_TEST_ALLOWED", "allowed-value"); }
+    unsafe { std::env::set_var("AGENT_TEST_BLOCKED", "blocked-value"); }
+    unsafe { std::env::set_var("XXT_PARENT_SECRET", "xxt-secret-value"); }
+    unsafe { std::env::set_var("CHAOXING_COOKIE", "chaoxing-cookie-value"); } let dump_path = fx.dump("env-dump.txt");
     let mut options = fx.solve_with(&dump_path, None);
     options.pass_env = vec!["AGENT_TEST_ALLOWED".to_string()]; let pass = fx.run(options).await;
     assert_eq!(pass.outcome, AgentOutcome::Submitted); let dump = fs::read_to_string(&dump_path).unwrap();
@@ -1348,7 +1347,7 @@ async fn repeated_concurrent_runs_leave_no_workspace_behind() {
 async fn env_whitelist_repeated_runs_clean_workspace_immediately() {
     let _env_lock = ENV_LOCK.lock().unwrap(); let dir = Arc::new(TestDir::new("env-stress"));
     let helper = helper_exe(&dir); let _guard = EnvGuard(&["AGENT_TEST_REPEAT"]);
-    std::env::set_var("AGENT_TEST_REPEAT", "repeat-value");
+    unsafe { std::env::set_var("AGENT_TEST_REPEAT", "repeat-value"); }
     let answers = write_answers_file(&dir, "answers.json", &valid_answer_set());
     for index in 0..6u32 {
         let tag = format!("run-env-repeat-{index}");
@@ -1569,7 +1568,7 @@ async fn native_audio_and_listening_auto_preflight_fail_closed() {
 async fn driver_probe_cache_reused_and_invalidated_after_failure() {
     let _env_lock = ENV_LOCK.lock().unwrap(); let dir = TestDir::new("probe-cache"); let helper = helper_exe(&dir);
     let counter = dir.path().join("probe-count.txt"); let _guard = EnvGuard(&["AGENT_TEST_PROBE_COUNT"]);
-    std::env::set_var("AGENT_TEST_PROBE_COUNT", &counter); let make_options = |profile_id: i64| {
+    unsafe { std::env::set_var("AGENT_TEST_PROBE_COUNT", &counter); } let make_options = |profile_id: i64| {
         let mut options = AgentOptions::new(AgentDriver::Pi, format!("test-{profile_id}"), profile_id);
         options.once = true;
         options.poll_interval = Duration::from_millis(10);
@@ -1787,8 +1786,8 @@ async fn cancel_during_driver_probe_kills_grandchild_tree() {
     let _env_lock = ENV_LOCK.lock().unwrap(); let dir = TestDir::new("probe-tree"); let helper = helper_exe(&dir);
     let started = dir.path().join("probe-started.txt"); let marker = dir.path().join("probe-grandchild-alive.txt");
     let _guard = EnvGuard(&["AGENT_TEST_PROBE_TREE_MARKER", "AGENT_TEST_PROBE_TREE_STARTED"]);
-    std::env::set_var("AGENT_TEST_PROBE_TREE_MARKER", &marker);
-    std::env::set_var("AGENT_TEST_PROBE_TREE_STARTED", &started); let profile_id = test_profile(9165);
+    unsafe { std::env::set_var("AGENT_TEST_PROBE_TREE_MARKER", &marker); }
+    unsafe { std::env::set_var("AGENT_TEST_PROBE_TREE_STARTED", &started); } let profile_id = test_profile(9165);
     let mut options = AgentOptions::new(AgentDriver::Pi, format!("test-{profile_id}"), profile_id);
     options.once = false;
     options.driver_path = Some(helper);

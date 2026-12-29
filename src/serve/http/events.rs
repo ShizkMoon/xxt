@@ -177,11 +177,10 @@ pub(super) async fn events_route(
                 if !replay_only && tokio::time::Instant::now() >= deadline {
                     break;
                 }
-                if let Some(after) = after_arg {
-                    if check_events_not_truncated(&store, profile_id, after, stream_cutoff).is_err()
-                    {
-                        break;
-                    }
+                if let Some(after) = after_arg
+                    && check_events_not_truncated(&store, profile_id, after, stream_cutoff).is_err()
+                {
+                    break;
                 }
                 let events = match store.retained_events_after(
                     profile_id,

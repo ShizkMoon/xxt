@@ -11,9 +11,11 @@ use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use xxt::chaoxing::{encode_cookies, Platform, ReplayReply, ReplayTransport, VerifyDecision};
+use xxt::chaoxing::{Platform, ReplayReply, ReplayTransport, VerifyDecision, encode_cookies};
+use xxt::kernel::Clock;
+use xxt::kernel::FixedClock;
 use xxt::kernel::cas::Cas;
 use xxt::kernel::config::{Config, VideoMode};
 use xxt::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
@@ -27,15 +29,13 @@ use xxt::kernel::store::{
     WaitingReason,
 };
 use xxt::kernel::temp::TempRoot;
-use xxt::kernel::Clock;
-use xxt::kernel::FixedClock;
 use xxt::packs;
 use xxt::packs::study::state::{StudyPhase, StudyState, TaskKind, TaskPoint, TaskStatus};
-use xxt::packs::study::{resume_study_run, run_study_with, RecordingSleeper, StudyOptions};
+use xxt::packs::study::{RecordingSleeper, StudyOptions, resume_study_run, run_study_with};
+use xxt::proto::ProtoError;
 use xxt::proto::endpoints::ANTISPIDER_IMAGE_MAX_BYTES;
 use xxt::proto::media::Report;
 use xxt::proto::transport::{BinaryResponse, Method, Response};
-use xxt::proto::ProtoError;
 use xxt::services::RuntimeServices;
 use xxt_core::contract::v2::{
     AgentClaim, Artifact, ArtifactKind, AssetManifest, BlockedReason, ErrorCode, JobStatus,
@@ -840,10 +840,10 @@ fn force_legacy_quiz_state(
     let run = store.run(run_id).unwrap().unwrap();
     let mut checkpoint: Value = serde_json::from_str(&run.checkpoint).unwrap();
     checkpoint["phase"] = json!(phase);
-    if strip_uploaded_artifacts {
-        if let Some(quiz) = checkpoint.get_mut("quiz").and_then(Value::as_object_mut) {
-            quiz.remove("uploaded_artifacts");
-        }
+    if strip_uploaded_artifacts
+        && let Some(quiz) = checkpoint.get_mut("quiz").and_then(Value::as_object_mut)
+    {
+        quiz.remove("uploaded_artifacts");
     }
     let text = serde_json::to_string(&checkpoint).unwrap();
     let conn = rusqlite::Connection::open(&env.db_path).unwrap();
@@ -1699,9 +1699,11 @@ async fn legacy_checkpoint_migrates_when_claim_skips_or_sees_valid_lease() {
         let before = env.open_store().run(&run_id).unwrap().unwrap();
         if valid_lease {
             assert!(before.lease_owner.is_some());
-            assert!(before
-                .lease_until
-                .is_some_and(|until| until > 1_760_000_000));
+            assert!(
+                before
+                    .lease_until
+                    .is_some_and(|until| until > 1_760_000_000)
+            );
         }
         let claim_args = if valid_lease {
             json!({"run": run_id})
@@ -2974,9 +2976,11 @@ async fn run_status_fallback_case(tag: &str, primary: ReplayReply) {
         .filter(|call| call.url.contains("/ananas/status/"))
         .collect();
     assert_eq!(status_calls.len(), 2, "{tag}: 主 host 失败后只试一次备选");
-    assert!(status_calls[0]
-        .url
-        .starts_with("https://mooc1.chaoxing.com/ananas/status/"));
+    assert!(
+        status_calls[0]
+            .url
+            .starts_with("https://mooc1.chaoxing.com/ananas/status/")
+    );
     assert_eq!(
         status_calls[1].url,
         format!("https://mooc1-api.chaoxing.com/ananas/status/{VIDEO_OBJECT}")
@@ -3062,9 +3066,11 @@ async fn ananas_status_does_not_fallback_on_uncertain_failures() {
             1,
             "{tag}: 不确定失败不切备选也不重试"
         );
-        assert!(calls
-            .iter()
-            .all(|call| !call.url.contains("mooc1-api.chaoxing.com")));
+        assert!(
+            calls
+                .iter()
+                .all(|call| !call.url.contains("mooc1-api.chaoxing.com"))
+        );
     });
 }
 
@@ -3418,11 +3424,12 @@ async fn captcha_unknown_reconcile_continues_to_next_task_point_via_resume_or_wo
             env.count("SELECT COUNT(*) FROM write_intents WHERE state = 'confirmed'"),
             1
         );
-        assert!(env
-            .replay
-            .calls()
-            .iter()
-            .any(|call| call.url.contains("workId=5002")));
+        assert!(
+            env.replay
+                .calls()
+                .iter()
+                .any(|call| call.url.contains("workId=5002"))
+        );
     });
 }
 

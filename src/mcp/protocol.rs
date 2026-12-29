@@ -1,14 +1,16 @@
+//! MCP stdio 协议循环：JSON-RPC 编解码、分派与响应。
+
 use std::collections::VecDeque;
 use std::io::{self, Write as _};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{json, Map, Value};
-use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
+use serde_json::{Map, Value, json};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 
-use super::{Server, INSTRUCTIONS, LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS};
+use super::{INSTRUCTIONS, LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, Server};
 use crate::kernel::error::KernelError;
 
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
@@ -225,10 +227,10 @@ pub(crate) async fn serve(server: Arc<Server>) -> Result<(), KernelError> {
         }
     }
     while let Some(joined) = tasks.join_next().await {
-        if let Err(err) = joined {
-            if !err.is_cancelled() {
-                eprintln!("xxt mcp 调用任务异常：{err}");
-            }
+        if let Err(err) = joined
+            && !err.is_cancelled()
+        {
+            eprintln!("xxt mcp 调用任务异常：{err}");
         }
     }
     if shared.failed.load(Ordering::SeqCst) {
@@ -336,7 +338,7 @@ async fn handle_line(
                 Value::Null,
                 PARSE_ERROR,
                 "Parse error: 输入不是合法 JSON",
-            ))
+            ));
         }
     };
     match value {
@@ -511,7 +513,7 @@ async fn tools_call(server: &Arc<Server>, id: Value, params: &Map<String, Value>
                 id,
                 INVALID_PARAMS,
                 "Invalid params: tools/call 需要非空字符串 name",
-            )
+            );
         }
     };
     let arguments = match params.get("arguments") {

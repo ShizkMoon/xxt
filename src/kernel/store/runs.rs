@@ -1,11 +1,12 @@
-use rusqlite::{params, OptionalExtension, Row};
+//! run 表访问：创建、查询、状态迁移、租约与清理。
+
+use rusqlite::{OptionalExtension, Row, params};
 
 use super::{
-    map_write_error, Captcha, NewRun, Run, RunKind, RunState, Store, StoreError, WaitingReason,
+    Captcha, NewRun, Run, RunKind, RunState, Store, StoreError, WaitingReason, map_write_error,
 };
 
-const COLUMNS: &str =
-    "id, profile_id, kind, state, waiting_reason, not_before, checkpoint, result, \
+const COLUMNS: &str = "id, profile_id, kind, state, waiting_reason, not_before, checkpoint, result, \
                        input_digest, attempts, lease_owner, lease_until, created_at, updated_at";
 
 fn invalid(message: impl Into<String>) -> StoreError {

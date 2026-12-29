@@ -1,3 +1,5 @@
+//! 内核错误类型：稳定错误码、下一步动作与结构化 details。
+
 use std::fmt;
 
 use serde_json::Value;

@@ -6,7 +6,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{wire_enum, CheckinAnswerVersion, CheckinListVersion, CheckinLocationVersion};
+use super::{CheckinAnswerVersion, CheckinListVersion, CheckinLocationVersion, wire_enum};
 
 wire_enum!(plain
     /// 签到类型映射：平台 `otherId` 0/2/3/4/5，未知值一律 `unknown`。

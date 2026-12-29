@@ -1,10 +1,12 @@
+//! 请求节流闸门：限速预算、抖动退避与探测窗口。
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rand::rngs::StdRng;
 use rand::{Rng as _, SeedableRng as _};
-use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::kernel::error::{ErrorCode, KernelError, NextStep};
 use crate::kernel::metrics::{self, Metrics};
@@ -749,11 +751,12 @@ mod tests {
             .unwrap();
         drop(permit);
         gate.clear(profile, "endpoint:mooc1/login").unwrap();
-        assert!(gate
-            .list_gates(profile)
-            .unwrap()
-            .iter()
-            .all(|row| row.strikes == 0 && row.backoff_until.is_none()));
+        assert!(
+            gate.list_gates(profile)
+                .unwrap()
+                .iter()
+                .all(|row| row.strikes == 0 && row.backoff_until.is_none())
+        );
         let after_clear = gate
             .note_hit(profile, "endpoint:mooc1/login", GateClass::Auth)
             .unwrap();

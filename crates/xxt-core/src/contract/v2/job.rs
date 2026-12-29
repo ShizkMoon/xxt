@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::manifest::PauseKind;
-use super::{wire_enum, JobStatusVersion, RunListVersion};
+use super::{JobStatusVersion, RunListVersion, wire_enum};
 
 wire_enum!(all_parse
     /// `runs.kind`：三种 durable 执行。

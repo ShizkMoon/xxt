@@ -1,3 +1,5 @@
+//! 等待抽象：运行通知与事件等待的最小异步接口。
+
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;

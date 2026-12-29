@@ -1,15 +1,16 @@
 //! 视频快进（instant/fast/standard）、随机 hop/jitter、instant 单次探针与媒体 403/9010 自动过验证离线集成测试。
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
-use xxt::chaoxing::{encode_cookies, Platform, RecordedCall, ReplayReply, ReplayTransport};
+use xxt::chaoxing::{Platform, RecordedCall, ReplayReply, ReplayTransport, encode_cookies};
+use xxt::kernel::FixedClock;
 use xxt::kernel::config::{Config, ConfigError, HttpSolverConfig, VideoConfig, VideoMode};
 use xxt::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
 use xxt::kernel::error::{ErrorCode, KernelError};
@@ -19,9 +20,8 @@ use xxt::kernel::secrets::Secrets;
 use xxt::kernel::solver::SolverChain;
 use xxt::kernel::store::{Captcha, CaptchaState, NewProfile, Profile, RunState, Store};
 use xxt::kernel::temp::TempRoot;
-use xxt::kernel::FixedClock;
 use xxt::packs::study::state::{TaskPoint, TaskStatus};
-use xxt::packs::study::{run_study_with, RandomSource, RecordingSleeper, StudyOptions};
+use xxt::packs::study::{RandomSource, RecordingSleeper, StudyOptions, run_study_with};
 use xxt::proto::session::CookieJar;
 use xxt::proto::transport::{BinaryResponse, Response};
 use xxt::services::RuntimeServices;
@@ -241,10 +241,14 @@ fn run_cmd(env: &Env, profile_id: i64, command: &str, args: Value) -> CmdResult 
     rt.block_on(invoke(env, profile_id, command, args))
 }
 fn chapter_html(id: &str) -> String {
-    format!("<!doctype html><html><body><div class=\"chapter_item\"><a onclick=\"toOld('23456789', '{id}', '1122334',0)\">章节</a></div></body></html>")
+    format!(
+        "<!doctype html><html><body><div class=\"chapter_item\"><a onclick=\"toOld('23456789', '{id}', '1122334',0)\">章节</a></div></body></html>"
+    )
 }
 fn cards_html(attachments: &str) -> String {
-    format!("<!doctype html><html><body><script>mArg = \"\"; try {{ mArg = {{\"attachments\":[{attachments}]}}; }} catch(e) {{}}</script></body></html>")
+    format!(
+        "<!doctype html><html><body><script>mArg = \"\"; try {{ mArg = {{\"attachments\":[{attachments}]}}; }} catch(e) {{}}</script></body></html>"
+    )
 }
 /// 当前任务卡发现固定请求 0..=6 共 7 页：带卡页之后补 6 页空卡。
 fn push_card_page(env: &Env, attachments: &str) {
@@ -252,10 +256,14 @@ fn push_card_page(env: &Env, attachments: &str) {
     (1..=6).for_each(|_| env.push_ok(&cards_html("")));
 }
 fn video_card(duration: u32) -> String {
-    format!("{{\"job\":true,\"objectId\":\"{VIDEO_OBJECT}\",\"jobid\":\"{VIDEO_JOB}\",\"otherInfo\":\"{VIDEO_OTHER}\",\"property\":{{\"module\":\"insertvideo\",\"duration\":{duration}}}}}")
+    format!(
+        "{{\"job\":true,\"objectId\":\"{VIDEO_OBJECT}\",\"jobid\":\"{VIDEO_JOB}\",\"otherInfo\":\"{VIDEO_OTHER}\",\"property\":{{\"module\":\"insertvideo\",\"duration\":{duration}}}}}"
+    )
 }
 fn audio_card(duration: u32) -> String {
-    format!("{{\"job\":true,\"objectId\":\"{AUDIO_OBJECT}\",\"jobid\":\"{AUDIO_JOB}\",\"otherInfo\":\"{AUDIO_OTHER}\",\"property\":{{\"module\":\"insertaudio\",\"duration\":{duration}}}}}")
+    format!(
+        "{{\"job\":true,\"objectId\":\"{AUDIO_OBJECT}\",\"jobid\":\"{AUDIO_JOB}\",\"otherInfo\":\"{AUDIO_OTHER}\",\"property\":{{\"module\":\"insertaudio\",\"duration\":{duration}}}}}"
+    )
 }
 fn media_status_json(dtoken: &str, duration: u32) -> String {
     format!(r#"{{"status":"success","dtoken":"{dtoken}","duration":{duration}}}"#)
@@ -387,7 +395,10 @@ impl MockSolver {
                         (200, answer_payload(&req, &a))
                     }
                 };
-                let head = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len());
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
                 let _ = stream.write_all(format!("{head}{payload}").as_bytes());
                 let _ = stream.flush();
             }
@@ -806,9 +817,11 @@ fn auto_solve_wrong_answers_exhaust_attempts_and_never_mark_passed() {
     same!(row.state => CaptchaState::Failed, row.attempts => 3);
     let verify = w.env.verify_calls();
     same!(verify.len() => 3);
-    holds!(verify
-        .iter()
-        .all(|c| form_value(c, "ucode").starts_with("BAD")));
+    holds!(
+        verify
+            .iter()
+            .all(|c| form_value(c, "ucode").starts_with("BAD"))
+    );
     let waits = w.sleep.waits();
     same!(waits.len() => 2);
     holds!(waits.iter().all(|secs| (1..=3).contains(secs)));

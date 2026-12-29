@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{json, Value};
-use xxt::chaoxing::{encode_cookies, Platform, ReplayReply, ReplayTransport};
+use serde_json::{Value, json};
+use xxt::chaoxing::{Platform, ReplayReply, ReplayTransport, encode_cookies};
+use xxt::kernel::FixedClock;
 use xxt::kernel::config::{Config, VideoMode};
 use xxt::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
 use xxt::kernel::error::KernelError;
@@ -23,11 +24,10 @@ use xxt::kernel::secrets::Secrets;
 use xxt::kernel::solver::SolverChain;
 use xxt::kernel::store::{NewProfile, Profile, Run, RunState, Store, WaitingReason};
 use xxt::kernel::temp::TempRoot;
-use xxt::kernel::FixedClock;
-use xxt::packs::study::state::{StudyState, TaskStatus, MAX_TASK_RECOVERIES};
-use xxt::packs::study::{run_study_with, RecordingSleeper, StudyOptions};
-use xxt::proto::transport::{BinaryResponse, Response};
+use xxt::packs::study::state::{MAX_TASK_RECOVERIES, StudyState, TaskStatus};
+use xxt::packs::study::{RecordingSleeper, StudyOptions, run_study_with};
 use xxt::proto::ProtoError;
+use xxt::proto::transport::{BinaryResponse, Response};
 use xxt::services::RuntimeServices;
 use xxt_core::contract::v2::{
     ErrorCode as ContractErrorCode, JobStatus, PauseKind, RunState as ContractRunState,

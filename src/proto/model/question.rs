@@ -1,3 +1,5 @@
+//! 题目模型：题干、选项、作答类型与响应状态。
+
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

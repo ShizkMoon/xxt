@@ -1,3 +1,5 @@
+//! 带授权会话的 HTTP 传输实现与请求闸门。
+
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -5,7 +7,7 @@ use std::time::Duration;
 
 use crate::kernel::command::BoxFuture;
 use crate::kernel::gate::{AuthorizedRequest, Gate, GateClass, GateError, Permit};
-use crate::proto::class::{canonical_endpoint_id, class_of, RateClass};
+use crate::proto::class::{RateClass, canonical_endpoint_id, class_of};
 use crate::proto::error::ProtoError;
 use crate::proto::transport::{
     BinaryRequest, BinaryResponse, HttpTransport, Method, Request, Response, Transport,

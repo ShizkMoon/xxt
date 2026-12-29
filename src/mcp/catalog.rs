@@ -1,4 +1,6 @@
-use serde_json::{json, Map, Value};
+//! MCP 工具目录：命令到工具名映射、描述与输入 Schema。
+
+use serde_json::{Map, Value, json};
 use xxt_core::contract::v2::manifest::Effect;
 
 use crate::kernel::error::KernelError;

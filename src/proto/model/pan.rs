@@ -1,3 +1,5 @@
+//! 网盘模型：目录列表与条目。
+
 use serde::Serialize;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

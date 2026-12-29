@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use xxt::chaoxing::{encode_cookies, AuthorizedTransport, Platform, ReplayReply, ReplayTransport};
+use xxt::chaoxing::{AuthorizedTransport, Platform, ReplayReply, ReplayTransport, encode_cookies};
 use xxt::kernel::cas::Cas;
 use xxt::kernel::challenge::{Challenges, NewChallenge};
 use xxt::kernel::command::BoxFuture;
@@ -30,10 +30,10 @@ use xxt::kernel::store::{CaptchaState, NewProfile, Profile, Store};
 use xxt::kernel::temp::TempRoot;
 use xxt::kernel::{Clock, FixedClock};
 use xxt::packs;
-use xxt::packs::library::{run_materialize, MaterializeTask};
+use xxt::packs::library::{MaterializeTask, run_materialize};
+use xxt::proto::ProtoError;
 use xxt::proto::session::CookieJar;
 use xxt::proto::transport::{BinaryRequest, BinaryResponse, Request as ProtoRequest, Response};
-use xxt::proto::ProtoError;
 use xxt::services::RuntimeServices;
 use xxt_core::contract::v2::{
     AssetManifest, AssetRole, AssetStatus, ChallengePayload, ChallengePurpose, CourseDetail,

@@ -208,10 +208,10 @@ pub fn resolve_material_id(
         (Some(value), _) | (None, Some(value)) => Some(value),
         (None, None) => None,
     };
-    if let Some(value) = value {
-        if value <= 0 {
-            return Err(KernelError::invalid_args("material 必须是正整数"));
-        }
+    if let Some(value) = value
+        && value <= 0
+    {
+        return Err(KernelError::invalid_args("material 必须是正整数"));
     }
     Ok(value)
 }

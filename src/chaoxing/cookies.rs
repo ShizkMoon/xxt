@@ -1,3 +1,5 @@
+//! Cookie 文件解析、格式校验与浏览器导入边界。
+
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -354,10 +356,12 @@ mod tests {
     #[test]
     fn rejects_empty_oversized_and_too_many_lines() {
         for content in [&b""[..], b"# only comments\n\n"] {
-            assert!(parse_netscape_cookies(content, 1_000)
-                .unwrap_err()
-                .reason
-                .contains("没有可导入的 chaoxing cookie"));
+            assert!(
+                parse_netscape_cookies(content, 1_000)
+                    .unwrap_err()
+                    .reason
+                    .contains("没有可导入的 chaoxing cookie")
+            );
         }
         let oversized = vec![b'a'; MAX_COOKIE_FILE_BYTES + 1];
         let err = parse_netscape_cookies(&oversized, 1_000).unwrap_err();

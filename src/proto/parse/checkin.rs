@@ -257,15 +257,15 @@ pub fn classify_pre_sign(
     if body.contains("下次早点哦") {
         return Ok(PreSignState::Expired);
     }
-    if let Some(value) = find_primary_attend_status(body)? {
-        if signed_status(value)? {
-            return Ok(PreSignState::AlreadySigned);
-        }
+    if let Some(value) = find_primary_attend_status(body)?
+        && signed_status(value)?
+    {
+        return Ok(PreSignState::AlreadySigned);
     }
-    if let Some(value) = find_signstatus(body)? {
-        if signed_status(value)? {
-            return Ok(PreSignState::AlreadySigned);
-        }
+    if let Some(value) = find_signstatus(body)?
+        && signed_status(value)?
+    {
+        return Ok(PreSignState::AlreadySigned);
     }
     if body.contains("校验失败") {
         return Ok(PreSignState::ValidationFailed);

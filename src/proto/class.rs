@@ -1,3 +1,5 @@
+//! 请求速率类别：鉴权、页面、列表、媒体、二进制与写入。
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RateClass {
     Auth = 0,
@@ -195,7 +197,7 @@ pub fn endpoint_of_scope(scope: &str) -> &str {
 mod tests {
     use super::*;
     use crate::proto::endpoints as ep;
-    use crate::proto::endpoints::{media_status_url, MediaLogPrefix};
+    use crate::proto::endpoints::{MediaLogPrefix, media_status_url};
     fn canon(input: &str, expected: Option<&str>) {
         assert_eq!(canonical_endpoint_id(input), expected, "{input}");
     }

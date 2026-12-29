@@ -1,5 +1,5 @@
 //! v2 answer pack 离线集成测试：预览、单次写入、幂等、unknown 回查、挑战、事务与附件/秘密边界。
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use xxt::chaoxing::dowork::parse_dowork;
-use xxt::chaoxing::{encode_cookies, Platform, ReplayReply, ReplayTransport};
+use xxt::chaoxing::{Platform, ReplayReply, ReplayTransport, encode_cookies};
 use xxt::kernel::cas::Cas;
 use xxt::kernel::config::Config;
 use xxt::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
@@ -23,8 +23,8 @@ use xxt::kernel::temp::TempRoot;
 use xxt::kernel::{Clock, FixedClock};
 use xxt::packs::answer::resume_submit_run_for_profile;
 use xxt::packs::library::build_question_set;
-use xxt::proto::transport::Response;
 use xxt::proto::ProtoError;
+use xxt::proto::transport::Response;
 use xxt::services::RuntimeServices;
 use xxt_core::contract::v2::{
     Answer, AnswerResponse, AnswerSet, AnswerSetVersion, Artifact, ArtifactKind, BlankAnswer,

@@ -89,10 +89,10 @@ fn answer_slots(fields: &[FormField], qids: &[String]) -> Vec<AnswerSlot> {
             }
             continue;
         }
-        if let Some(rest) = field.name.strip_prefix("answer") {
-            if let Some(index) = qids.iter().position(|qid| qid == rest) {
-                slots[index].answer_field = Some(field.name.clone());
-            }
+        if let Some(rest) = field.name.strip_prefix("answer")
+            && let Some(index) = qids.iter().position(|qid| qid == rest)
+        {
+            slots[index].answer_field = Some(field.name.clone());
         }
     }
     for slot in &mut slots {

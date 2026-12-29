@@ -1,5 +1,7 @@
 //! Driver 适配与子进程执行：固定非交互参数、env 白名单、独立进程组/Job Object 与超时杀树。
 
+#![allow(unsafe_code)] // 平台 FFI 边界，已收敛在本文件最小范围。
+
 use super::error::AgentError;
 use super::options::AgentOptions;
 use crate::kernel::config::AgentDriver;
@@ -582,12 +584,12 @@ impl Drop for ProcessTree {
     }
 }
 #[cfg(unix)]
-extern "C" {
+unsafe extern "C" {
     #[link_name = "kill"]
     fn sys_kill(pid: i32, sig: i32) -> i32;
 }
 #[cfg(target_os = "linux")]
-extern "C" {
+unsafe extern "C" {
     fn getppid() -> i32;
     fn prctl(
         option: i32,
@@ -674,17 +676,17 @@ mod win_job {
         peak_job_memory_used: usize,
     }
     #[link(name = "ntdll")]
-    extern "system" {
+    unsafe extern "system" {
         fn NtResumeProcess(process: Handle) -> i32;
     }
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
         fn SetInformationJobObject(j: Handle, c: u32, i: *const c_void, l: u32) -> i32;
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
         fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
         fn QueryInformationJobObject(j: Handle, c: u32, i: *mut c_void, l: u32, r: *mut u32)
-            -> i32;
+        -> i32;
         fn CloseHandle(handle: Handle) -> i32;
     }
     const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: u32 = 1;

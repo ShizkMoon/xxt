@@ -12,7 +12,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use xxt_core::contract::v2::{JobStatus, JobStatusVersion, NextStep};
 
 use crate::kernel::command::BoxFuture;
@@ -138,14 +138,14 @@ pub async fn run_worker_with_owner(
                     ensure_bound_challenge_cleared(ctx, profile_id, run_id, now)?;
                 }
                 Some(WaitingReason::Window | WaitingReason::Rate) => {
-                    if let Some(not_before) = run.not_before {
-                        if not_before > now {
-                            return Err(KernelError::from(RunError::NotDue {
-                                run_id: run_id.to_string(),
-                                not_before,
-                                now,
-                            }));
-                        }
+                    if let Some(not_before) = run.not_before
+                        && not_before > now
+                    {
+                        return Err(KernelError::from(RunError::NotDue {
+                            run_id: run_id.to_string(),
+                            not_before,
+                            now,
+                        }));
                     }
                 }
                 Some(WaitingReason::Manual | WaitingReason::Auth) => {}

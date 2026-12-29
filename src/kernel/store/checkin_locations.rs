@@ -1,8 +1,10 @@
+//! 签到定位表访问：按 profile 读写与更新。
+
 use std::fmt;
 
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{OptionalExtension, Row, params};
 
-use super::{map_write_error, Store, StoreError};
+use super::{Store, StoreError, map_write_error};
 
 #[derive(Clone, PartialEq)]
 pub struct CheckinLocation {

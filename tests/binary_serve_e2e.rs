@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use reqwest::header::{HeaderMap, CONTENT_TYPE};
+use reqwest::header::{CONTENT_TYPE, HeaderMap};
 use reqwest::{Client, Method, StatusCode};
 const BAD_REQUEST: StatusCode = StatusCode::BAD_REQUEST;
 const FORBIDDEN: StatusCode = StatusCode::FORBIDDEN;
@@ -23,13 +23,13 @@ const SERVICE_UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const TOO_MANY_REQUESTS: StatusCode = StatusCode::TOO_MANY_REQUESTS;
 const UNAUTHORIZED: StatusCode = StatusCode::UNAUTHORIZED;
 const UNPROCESSABLE_ENTITY: StatusCode = StatusCode::UNPROCESSABLE_ENTITY;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use xxt::kernel::config::{Locations, NotifyConfig};
 use xxt::kernel::error::ErrorCode;
-use xxt::kernel::events::{append, EventPayload};
-use xxt::kernel::store::{schema::SCHEMA_VERSION, NewProfile, Store};
+use xxt::kernel::events::{EventPayload, append};
+use xxt::kernel::store::{NewProfile, Store, schema::SCHEMA_VERSION};
 use xxt::kernel::unix_now;
 use xxt::serve::RemoteClient;
 use xxt_core::contract::v2::events::{EventRecord, RunEventData};

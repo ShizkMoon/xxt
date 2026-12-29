@@ -10,19 +10,19 @@
 //! 这里不发任何 body 以外的状态变更：`workTimesEnc` 由调用方在 `SubmitForm` 上写好
 //! （`SubmitForm::set_work_times_enc`），本模块只读表单。
 
-use super::{head, params, Session};
+use super::{Session, head, params};
 use crate::proto::endpoints::{
     Endpoint, WORK_PROMPT, WORK_SUBMIT, WORK_UPLOAD, WORK_VALIDATE, WORK_VERIFY_CODE,
 };
 use crate::proto::error::ProtoError;
-use crate::proto::model::civil::{Date, CN_OFFSET_SECS};
+use crate::proto::model::civil::{CN_OFFSET_SECS, Date};
 use crate::proto::model::{
     PromptPage, SubmitForm, SubmitOutcome, UploadContext, ValidationStatus, VerifyCodeOutcome,
 };
 use crate::proto::parse;
 use crate::proto::transport::{
-    classify, is_antispider, is_antispider_response, is_login_location, is_login_page,
     BinaryRequest, BinaryResponse, Method, Request, Response, Transport, UploadRequest, Verdict,
+    classify, is_antispider, is_antispider_response, is_login_location, is_login_page,
 };
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};

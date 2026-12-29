@@ -10,25 +10,25 @@ use std::sync::Arc;
 use serde_json::json;
 use xxt_core::contract::v2::events::{RunEventData, RunWaitingData, WaitingCause};
 use xxt_core::contract::v2::{
-    question_set_digest, AnswerSet, ErrorCode, JobStatus, NextStep, PauseKind, ValidatedAnswer,
+    AnswerSet, ErrorCode, JobStatus, NextStep, PauseKind, ValidatedAnswer, question_set_digest,
 };
 
 use crate::chaoxing::Platform;
 use crate::kernel::cas::Cas;
 use crate::kernel::dispatcher::Context;
 use crate::kernel::error::KernelError;
-use crate::kernel::events::{append_in_tx, EventPayload};
-use crate::kernel::runs::{has_valid_lease, RunError, Runs, WORKER_LEASE_SECS};
+use crate::kernel::events::{EventPayload, append_in_tx};
+use crate::kernel::runs::{RunError, Runs, WORKER_LEASE_SECS, has_valid_lease};
 use crate::kernel::store::runs::{
-    run_for_profile_in, run_in, update_run_if_leased_in, update_run_if_state_in, RunUpdate,
+    RunUpdate, run_for_profile_in, run_in, update_run_if_leased_in, update_run_if_state_in,
 };
 use crate::kernel::store::{
     NewWriteIntent, RunKind, RunState as StoreRunState, WaitingReason,
     WriteIntentState as StoreIntentState,
 };
 use crate::packs::shared::artifact::{
-    pending_artifacts, resolve_or_upload_artifact, ArtifactAccess, UploadTarget,
-    UploadedArtifactRecord,
+    ArtifactAccess, UploadTarget, UploadedArtifactRecord, pending_artifacts,
+    resolve_or_upload_artifact,
 };
 use crate::packs::shared::form::{fill_form, fill_form_with_embeds};
 use crate::packs::shared::question::build_question_set;
@@ -37,15 +37,15 @@ use crate::packs::shared::validation::answer_error;
 use crate::proto::endpoints;
 use crate::proto::model::{SubmitOutcome, ValidationStatus};
 
-use super::captcha::{auto_solve_bound, solver_can_auto_solve, AutoSolveOutcome};
+use super::captcha::{AutoSolveOutcome, auto_solve_bound, solver_can_auto_solve};
 use super::state::{
-    business_key, business_key_prefix, has_valid_claim, request_digest, QuizUploadedArtifact,
-    StudyPhase, StudyState, TaskKind, TaskStatus,
+    QuizUploadedArtifact, StudyPhase, StudyState, TaskKind, TaskStatus, business_key,
+    business_key_prefix, has_valid_claim, request_digest,
 };
 use super::worker::{
-    await_with_lease, bound_challenge_pending, card_matches, cards_for_task_point, is_lease_lost,
-    is_lease_storage_unavailable, job_status, map_run_error, quiz_dowork_url, LeaseHeartbeat,
-    RunHandle, StudyOptions,
+    LeaseHeartbeat, RunHandle, StudyOptions, await_with_lease, bound_challenge_pending,
+    card_matches, cards_for_task_point, is_lease_lost, is_lease_storage_unavailable, job_status,
+    map_run_error, quiz_dowork_url,
 };
 
 struct PreparedAnswer {

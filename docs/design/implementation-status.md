@@ -1,8 +1,10 @@
 # 实现状态（v2）
 
-更新时间：2026-12-28。本文记录当前 v2 实现与验证证据；设计契约见 [ai-core-architecture-proposal.md](ai-core-architecture-proposal.md)，实现结构见 [architecture.md](architecture.md)，旧 R3 状态已被本文取代。
+更新时间：2026-12-29。本文记录当前 v2 实现与验证证据；设计契约见 [ai-core-architecture-proposal.md](ai-core-architecture-proposal.md)，实现结构见 [architecture.md](architecture.md)，旧 R3 状态已被本文取代。
 
 2026-12-28 修复：`temp.clean` 保护集匹配改为哈希路径祖先查找，消除 profile 级清理在大量 scope 目录下的平方耗时（`serve` / MCP 的 `temp.clean` 曾因此超时）；`homework.submit` 新增 `--clazzid`，预览 next 与重跑命令保留班号，只读回查按目标课程 / 班号定位，重复 `courseid` 下不再返回 `AmbiguousTarget`。
+
+2026-12-29 工程基线升级：workspace 升级到 Rust edition 2024 与 resolver 3；`xxt-core` 移除文件系统读取，本地附件解析迁到 `src/kernel/artifact.rs`，保持纯契约边界；全部源码模块补齐文件级文档并通过 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`；根 crate 拒绝未列明的 unsafe，平台 FFI 收敛到 4 个白名单文件；`tests/architecture_boundaries.rs` 新增模块文档、核心纯度、unsafe 白名单三项守卫；release 构建启用 thin LTO、单 codegen unit 与符号剥离。
 
 2026-12-28 结构优化：`control` 从 `packs` 移到顶层 `src/control/`，`RuntimeServices` 移到 `src/services.rs`，能力包共享代码集中在 `src/packs/shared/`；新增 `tests/architecture_boundaries.rs` 固定 kernel 与 packs 的依赖边界；用参数对象与句柄收掉全部 `#[allow(clippy::too_many_arguments)]`（25 → 0）。大模块按职责拆到同名子目录（`packs/answer/submit`、`packs/study/worker`、`packs/study/quiz`、`kernel/config`、`kernel/runs`、`serve/http`、`chaoxing/platform`、`contract/v2/answer_set`）；运行时依赖对齐 RustCrypto 0.10、固定 `hyper-util 0.1.20` 去掉重复 `base64`、移除 `anyhow`。
 
@@ -13,7 +15,7 @@
 - 唯一契约源位于 `crates/xxt-core/src/contract/v2`；旧 v1 contract 与 `schemas/`（11 个 JSON）已删除，JSON Schema 由 `schemars` 从契约类型派生，经 `xxt schema <id>` 或 manifest 获取，不再维护手写文件。
 - R3 旧模块（`src/app`、`src/run`、`src/engine`、`src/store` 等）已清理；`src/proto` 保留为学习通协议层（端点、模型、解析器、会话与 transport）。
 - 验证以离线 fixture、fake / replay transport 与脚本化 HTTP mock 为主；真实账号做了有限验证（见下表）；目标课程 20/20 完成，其他课程验证受阻。
-- 质量门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --no-fail-fast` 与 `cargo build --bin xxt` 本轮全部通过；41 个测试目标，745 passed / 0 failed / 1 ignored（`perf_budget` 显式忽略），含 2 个 doc-test 目标。
+- 质量门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --no-fail-fast` 与 `cargo build --bin xxt` 本轮全部通过；41 个测试目标，748 passed / 0 failed / 1 ignored（`perf_budget` 显式忽略），含 2 个 doc-test 目标。
 - CLI / 运行时补齐：非 TTY 密码只读 stdin 首行，TTY 隐藏输入并在中断时恢复终端；远程 `agent run` 先做 manifest 预检；`base_url` 拒绝 userinfo 且 Debug 脱敏；blob 覆盖改为原子替换；asset 写入校验 `bytes`；事件提交唤醒 `events.wait`（同进程毫秒级，事务后通知，100 ms 兜底）；`/metrics` 增加固定标签指标；JSON 行日志只写 stderr，`XXT_LOG` 控级并过滤敏感字段。
 
 ## 模块完成情况
@@ -84,15 +86,16 @@
 |---|---|
 | `cargo fmt --all -- --check` | 通过 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 通过 |
+| `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` | 通过 |
 | `cargo build --bin xxt` | 通过 |
-| `cargo test --workspace --no-fail-fast` | 通过：41 个测试目标，745 passed / 0 failed / 1 ignored（`perf_budget` 显式忽略）；含 2 个 doc-test 目标 |
+| `cargo test --workspace --no-fail-fast` | 通过：41 个测试目标，748 passed / 0 failed / 1 ignored（`perf_budget` 显式忽略）；含 2 个 doc-test 目标 |
 | `cargo check --quiet --bin xxt`、`cargo metadata --locked --no-deps --format-version 1` | 通过（`Cargo.lock` 与 `Cargo.toml` 一致） |
 | `XXT_HOME=<临时目录> xxt --config deploy/xxt.toml.example doctor` | 通过（退出码 0，db / temp / key 三项） |
 | `xxt manifest` / `xxt <子命令> --help` | 通过；30 条命令的 id、CLI 词、scope、effect、durable、pauses 已核对；`study pause <run> --reason manual` 为位置参数 |
 | `key create` / `key list` / `serve` + `/healthz` / `/readyz` / `/metrics` | 通过；输出 `xxt.key-list/v1` 不含明文与哈希；`serve` 输出 `xxt.serve/v1` 就绪对象；缺 profile 返回 `ProfileRequired`（退出码 2）；全局选项在子命令后可用 |
 | `deploy/Dockerfile` 实机验证 | 通过；`rust:1.89-bookworm` 构建、`debian:bookworm-slim` 非 root（uid 10001）、`/data` 持久化、health / readyz / metrics 正常、`SIGTERM` 优雅停机；`Dockerfile.dockerignore` 生效 |
 
-测试目标与通过数：41 个测试目标，745 passed / 0 failed / 1 ignored（`perf_budget` 性能基线显式忽略）。逐目标（结构指标：`src` + `crates/xxt-core/src` 共 165 个 `.rs` 文件、55,180 行，含内联测试；`tests` 共 26,791 行；`#[allow(clippy::too_many_arguments)]` 0 处）：
+测试目标与通过数：41 个测试目标，748 passed / 0 failed / 1 ignored（`perf_budget` 性能基线显式忽略）。逐目标（结构指标：`src` + `crates/xxt-core/src` 共 203 个 `.rs` 文件、55,568 行，含内联测试；`tests` 共 26,099 行；`#[allow(clippy::too_many_arguments)]` 0 处）：
 
 | 目标 | passed | failed | ignored |
 |---|---:|---:|---:|
@@ -102,7 +105,7 @@
 | `tests\agent_runner.rs` | 38 | 0 | 0 |
 | `tests\answer_pack.rs` | 37 | 0 | 0 |
 | `tests\answer_types.rs` | 21 | 0 | 0 |
-| `tests\architecture_boundaries.rs` | 2 | 0 | 0 |
+| `tests\architecture_boundaries.rs` | 5 | 0 | 0 |
 | `tests\binary_serve_e2e.rs` | 6 | 0 | 0 |
 | `tests\checkin_pack.rs` | 17 | 0 | 0 |
 | `tests\cli_surface.rs` | 24 | 0 | 0 |

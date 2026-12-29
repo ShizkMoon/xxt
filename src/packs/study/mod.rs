@@ -18,8 +18,8 @@ use crate::kernel::command::Command;
 pub use commands::resume_run;
 pub use quiz::resume_study_run;
 pub use worker::{
-    run_study, run_study_with, RandomSource, RecordingSleeper, Sleeper, StudyOptions, ThreadRandom,
-    TokioSleeper,
+    RandomSource, RecordingSleeper, Sleeper, StudyOptions, ThreadRandom, TokioSleeper, run_study,
+    run_study_with,
 };
 
 /// study pack 的全部 6 条命令。

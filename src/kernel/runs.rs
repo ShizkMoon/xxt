@@ -21,12 +21,12 @@ use xxt_core::contract::v2::{
 
 use crate::kernel::config::NotifyConfig;
 use crate::kernel::error::{ErrorCode, KernelError};
-use crate::kernel::events::{append_in_tx, EventError, EventPayload};
+use crate::kernel::events::{EventError, EventPayload, append_in_tx};
 use crate::kernel::random_hex;
 use crate::kernel::store::runs::{
-    acquire_lease_in, find_active_run_in, insert_run_in, release_lease_in, renew_lease_in,
-    run_for_profile_in, run_in, update_run_if_leased_in, update_run_if_state_in,
-    update_waiting_resume_in, RunUpdate,
+    RunUpdate, acquire_lease_in, find_active_run_in, insert_run_in, release_lease_in,
+    renew_lease_in, run_for_profile_in, run_in, update_run_if_leased_in, update_run_if_state_in,
+    update_waiting_resume_in,
 };
 use crate::kernel::store::{NewRun, Run, RunKind, RunState, Store, StoreError, WaitingReason};
 

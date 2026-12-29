@@ -1,25 +1,26 @@
 //! v2 控制面离线集成测试：`run.status` / `run.resume` / `events.wait` / `temp.clean` 与隐藏 `__worker`。
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
-use xxt::chaoxing::{encode_cookies, Platform, ReplayReply, ReplayTransport};
+use xxt::chaoxing::{Platform, ReplayReply, ReplayTransport, encode_cookies};
 use xxt::control::{
-    run_worker_with, spawn_detached_worker, KindExecutor, PackExecutor, WorkerOptions,
-    EVENTS_RETENTION_ROWS,
+    EVENTS_RETENTION_ROWS, KindExecutor, PackExecutor, WorkerOptions, run_worker_with,
+    spawn_detached_worker,
 };
+use xxt::kernel::FixedClock;
 use xxt::kernel::cas::Cas;
 use xxt::kernel::challenge::{Challenges, NewChallenge};
 use xxt::kernel::command::BoxFuture;
 use xxt::kernel::config::Config;
 use xxt::kernel::dispatcher::{CommandRequest, Context, InvocationSource};
 use xxt::kernel::error::{ErrorCode, KernelError};
-use xxt::kernel::events::{append, EventPayload};
+use xxt::kernel::events::{EventPayload, append};
 use xxt::kernel::gate::{Budget, Gate};
-use xxt::kernel::metrics::{metrics_for_path, RunStateCounts};
+use xxt::kernel::metrics::{RunStateCounts, metrics_for_path};
 use xxt::kernel::registry::Registry;
 use xxt::kernel::runs::{CreateRun, Runs};
 use xxt::kernel::secrets::Secrets;
@@ -30,11 +31,10 @@ use xxt::kernel::store::{
 };
 use xxt::kernel::temp::TempRoot;
 use xxt::kernel::waiter::{RecordingWaiter, TokioWaiter, Waiter};
-use xxt::kernel::FixedClock;
 use xxt::packs;
-use xxt::packs::library::{run_materialize, MaterializeTask};
-use xxt::proto::transport::{BinaryResponse, Method, Response};
+use xxt::packs::library::{MaterializeTask, run_materialize};
 use xxt::proto::ProtoError;
+use xxt::proto::transport::{BinaryResponse, Method, Response};
 use xxt::services::RuntimeServices;
 use xxt_core::contract::v2::events::{RunEventData, RunWaitingData};
 use xxt_core::contract::v2::write::{WriteResult, WriteStatus};

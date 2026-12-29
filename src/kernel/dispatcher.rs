@@ -1,15 +1,17 @@
+//! 唯一命令分发入口：上下文注入、Schema 校验、执行与审计。
+
 use std::any::Any;
 use std::sync::Arc;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
+use crate::kernel::Clock;
 use crate::kernel::config::Config;
 use crate::kernel::error::KernelError;
 use crate::kernel::registry::{Registry, RegistryError};
 use crate::kernel::store::Store;
 use crate::kernel::temp::TempRoot;
 use crate::kernel::waiter::{TokioWaiter, Waiter};
-use crate::kernel::Clock;
 
 pub struct Context {
     pub store: Store,
@@ -126,12 +128,12 @@ impl Dispatcher {
             .ok_or_else(|| KernelError::unknown_command(&request.command))?;
         let spec = entry.command.spec();
 
-        if let Some(profile_id) = request.profile_id {
-            if profile_id <= 0 {
-                return Err(KernelError::invalid_args(format!(
-                    "profile_id 必须为正整数：{profile_id}"
-                )));
-            }
+        if let Some(profile_id) = request.profile_id
+            && profile_id <= 0
+        {
+            return Err(KernelError::invalid_args(format!(
+                "profile_id 必须为正整数：{profile_id}"
+            )));
         }
         if spec.meta().requires_profile && request.profile_id.is_none() {
             return Err(KernelError::profile_required(spec.id()));
@@ -169,14 +171,14 @@ impl Dispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel::FixedClock;
     use crate::kernel::command::{BoxFuture, CommandMeta, Handler, TypedCommand};
     use crate::kernel::error::{ErrorCode, NextStep};
-    use crate::kernel::FixedClock;
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use xxt_core::contract::v2::manifest::{Effect, Scope};
     static NEXT: AtomicU32 = AtomicU32::new(0);
     static RANGE_CALLS: AtomicUsize = AtomicUsize::new(0);

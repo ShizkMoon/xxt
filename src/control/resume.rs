@@ -29,7 +29,7 @@ use crate::kernel::store::{
 use crate::packs::answer::resume_submit_run_for_profile;
 use crate::packs::library::run_materialize;
 use crate::packs::study::state::random_token_hex;
-use crate::packs::study::{resume_study_run, run_study_with, StudyOptions};
+use crate::packs::study::{StudyOptions, resume_study_run, run_study_with};
 
 /// `xxt run resume <run>` 的参数。
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -126,14 +126,14 @@ async fn resume_waiting(
     if run.waiting_reason == Some(WaitingReason::Captcha) {
         ensure_bound_challenge_cleared(ctx, profile_id, &run.id, now)?;
     }
-    if let Some(not_before) = run.not_before {
-        if not_before > now {
-            return Err(KernelError::from(RunError::NotDue {
-                run_id: run.id.clone(),
-                not_before,
-                now,
-            }));
-        }
+    if let Some(not_before) = run.not_before
+        && not_before > now
+    {
+        return Err(KernelError::from(RunError::NotDue {
+            run_id: run.id.clone(),
+            not_before,
+            now,
+        }));
     }
     if run.kind == StoreRunKind::Submit {
         // submit 的续跑是只读回查：不抢占租约，状态迁移由 answer pack 的条件 UPDATE 裁决，
@@ -221,12 +221,11 @@ async fn reconcile_failed(
 
 /// `failed(WriteUnknown)` 的唯一判据：结果明确为 `status=unknown`，或该 run 有 `unknown` 写意图。
 fn is_write_unknown(ctx: &Context, profile_id: i64, run: &Run) -> Result<bool, KernelError> {
-    if let Some(raw) = run.result.as_deref() {
-        if let Ok(result) = serde_json::from_str::<WriteResult>(raw) {
-            if result.status == WriteStatus::Unknown {
-                return Ok(true);
-            }
-        }
+    if let Some(raw) = run.result.as_deref()
+        && let Ok(result) = serde_json::from_str::<WriteResult>(raw)
+        && result.status == WriteStatus::Unknown
+    {
+        return Ok(true);
     }
     let intents = ctx
         .store

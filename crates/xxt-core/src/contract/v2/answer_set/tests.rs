@@ -1,5 +1,15 @@
 use super::*;
 
+struct NoBlobResolver;
+
+impl ArtifactResolver for NoBlobResolver {
+    fn resolve(&self, _: &ArtifactSource) -> Result<ArtifactContent, ArtifactResolveError> {
+        Err(ArtifactResolveError::Invalid(
+            "blob artifact requires a CAS resolver",
+        ))
+    }
+}
+
 struct PreviewResolver(String);
 
 impl ArtifactResolver for PreviewResolver {
@@ -55,7 +65,7 @@ fn declared_blob_preview_skips_bytes_but_enforces_metadata() {
     assert_eq!(validated.sha256, sha);
     assert_eq!(validated.filename, "preview.png");
 
-    let err = validate_artifact_with("q1", &artifact, &LocalArtifactResolver).unwrap_err();
+    let err = validate_artifact_with("q1", &artifact, &NoBlobResolver).unwrap_err();
     assert!(
         err.to_string()
             .contains("blob artifact requires a CAS resolver"),

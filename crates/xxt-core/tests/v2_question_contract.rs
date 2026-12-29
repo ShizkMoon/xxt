@@ -1,15 +1,33 @@
 //! v2 题目 / 答案契约的合成 fixture 测试（不访问网络，不含真实账号数据）。
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use xxt_core::contract::v2::{
-    answer_schema, canonical_json, composite_children_supported, is_enabled_raw_answer_type,
-    normalize_response, parse_artifact_source, question_set_digest, unsupported_summary,
-    validate_answers, validate_answers_with, validate_plain_text, Answer, AnswerError, AnswerSet,
-    AnswerSetVersion, ArtifactContent, ArtifactPathError, ArtifactResolveError, ArtifactResolver,
-    ArtifactSource, AssetRole, ContentFormat, ErrorCode, PlainTextError, Question, QuestionAsset,
-    QuestionOption, QuestionResponse, QuestionSet, QuestionSetVersion, TextMode,
-    UnsupportedCandidate, UnsupportedSummary, ValidatedAnswer, ENABLED_RAW_ANSWER_TYPES,
-    MAX_ANSWER_TEXT_CHARS, MAX_BLANK_SLOTS, MAX_UNSUPPORTED_QIDS,
+    Answer, AnswerError, AnswerSet, AnswerSetVersion, ArtifactContent, ArtifactPathError,
+    ArtifactResolveError, ArtifactResolver, ArtifactSource, AssetRole, ContentFormat,
+    ENABLED_RAW_ANSWER_TYPES, ErrorCode, MAX_ANSWER_TEXT_CHARS, MAX_BLANK_SLOTS,
+    MAX_UNSUPPORTED_QIDS, PlainTextError, Question, QuestionAsset, QuestionOption,
+    QuestionResponse, QuestionSet, QuestionSetVersion, TextMode, UnsupportedCandidate,
+    UnsupportedSummary, ValidatedAnswer, answer_schema, canonical_json,
+    composite_children_supported, is_enabled_raw_answer_type, normalize_response,
+    parse_artifact_source, question_set_digest, unsupported_summary, validate_answers_with,
+    validate_plain_text,
 };
+struct NoIoResolver;
+
+impl ArtifactResolver for NoIoResolver {
+    fn resolve(&self, _: &ArtifactSource) -> Result<ArtifactContent, ArtifactResolveError> {
+        Err(ArtifactResolveError::Invalid(
+            "contract tests do not read files",
+        ))
+    }
+}
+
+fn validate_answers(
+    set: &QuestionSet,
+    answers: &AnswerSet,
+) -> Result<Vec<ValidatedAnswer>, AnswerError> {
+    validate_answers_with(set, answers, &NoIoResolver)
+}
+
 const QSET_SCHEMA: &str = "xxt.question-set/v1";
 const ASET_SCHEMA: &str = "xxt.answer-set/v1";
 

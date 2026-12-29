@@ -2,92 +2,6 @@
 
 use super::*;
 
-pub(super) enum ArtifactReadError {
-    NotFound,
-    NotAccessible,
-    Symlink,
-    NotRegular,
-    Empty,
-    TooLarge,
-    Changed,
-    Unreadable,
-}
-
-impl ArtifactReadError {
-    pub(super) const fn reason(self) -> &'static str {
-        match self {
-            Self::NotFound => "artifact file does not exist",
-            Self::NotAccessible => "artifact file is not accessible",
-            Self::Symlink => "artifact path must not be a symbolic link",
-            Self::NotRegular => "artifact path must be a regular file",
-            Self::Empty => "artifact file is empty",
-            Self::TooLarge => "artifact exceeds 200 MiB limit",
-            Self::Changed => "artifact file changed while it was read",
-            Self::Unreadable => "artifact file could not be read",
-        }
-    }
-}
-
-pub(super) fn read_artifact_bytes(path: &str) -> Result<(u64, String), ArtifactReadError> {
-    // 拒绝父目录中的符号链接，避免校验与上传经由不同解析路径落到别的文件。
-    // 校验后到上传打开文件之间仍有 TOCTOU 窗口；调用方在上传前用
-    // `recheck_validated_artifact` 再校验一次字节与摘要。
-    for ancestor in Path::new(path).ancestors().skip(1) {
-        if fs::symlink_metadata(ancestor).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            return Err(ArtifactReadError::Symlink);
-        }
-    }
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Err(ArtifactReadError::NotFound),
-        Err(_) => return Err(ArtifactReadError::NotAccessible),
-    };
-    let file_type = metadata.file_type();
-    if file_type.is_symlink() {
-        return Err(ArtifactReadError::Symlink);
-    }
-    if !file_type.is_file() {
-        return Err(ArtifactReadError::NotRegular);
-    }
-    let expected_bytes = metadata.len();
-    if expected_bytes == 0 {
-        return Err(ArtifactReadError::Empty);
-    }
-    if expected_bytes > MAX_ARTIFACT_BYTES {
-        return Err(ArtifactReadError::TooLarge);
-    }
-    let mut file = fs::File::open(path).map_err(|err| {
-        if err.kind() == ErrorKind::NotFound {
-            ArtifactReadError::NotFound
-        } else {
-            ArtifactReadError::Unreadable
-        }
-    })?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let read = match file.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => read,
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return Err(ArtifactReadError::Unreadable),
-        };
-        total = total.saturating_add(read as u64);
-        if total > MAX_ARTIFACT_BYTES {
-            return Err(ArtifactReadError::TooLarge);
-        }
-        hasher.update(&buffer[..read]);
-    }
-    if total == 0 {
-        return Err(ArtifactReadError::Empty);
-    }
-    if total != expected_bytes {
-        return Err(ArtifactReadError::Changed);
-    }
-    Ok((total, hex_encode(&hasher.finalize())))
-}
-
 pub(super) fn is_image_extension(extension: &str) -> bool {
     IMAGE_EXTENSIONS.contains(&extension)
 }
@@ -144,11 +58,6 @@ pub(super) fn validate_artifact_filename(name: &str) -> Option<&'static str> {
         return Some("artifact filename contains a path separator or control character");
     }
     None
-}
-
-/// 校验单个附件并返回快照；失败原因不含本地路径。校验顺序遵循 D59。
-pub fn validate_artifact(qid: &str, artifact: &Artifact) -> Result<ValidatedArtifact, AnswerError> {
-    validate_artifact_with(qid, artifact, &LocalArtifactResolver)
 }
 
 /// 用指定解析器校验单个附件：本地绝对路径或当前 profile 的 blob。
@@ -277,14 +186,6 @@ pub(super) fn validate_artifacts(
         .iter()
         .map(|artifact| validate_artifact_with(qid, artifact, resolver))
         .collect()
-}
-
-/// 上传前重新校验文件快照：防止在校验与上传之间文件被替换、改大小或改内容。
-pub fn recheck_validated_artifact(
-    qid: &str,
-    artifact: &ValidatedArtifact,
-) -> Result<(), AnswerError> {
-    recheck_validated_artifact_with(qid, artifact, &LocalArtifactResolver)
 }
 
 /// 用指定解析器复核快照：blob 走 CAS 校验，本地路径重新读文件。

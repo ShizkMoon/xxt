@@ -7,7 +7,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{wire_enum, ManifestVersion};
+use super::{ManifestVersion, wire_enum};
 
 wire_enum!(all
     /// 调用所需的最小权限：`read` = 只读 / 物化 / 状态 / 事件；`act` = 写；`admin` = 本机管理。

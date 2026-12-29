@@ -1,3 +1,5 @@
+//! 进程指标注册：按数据目录关联计数器与运行状态分布。
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

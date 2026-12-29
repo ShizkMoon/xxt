@@ -1,6 +1,8 @@
-use rusqlite::{params, Row};
+//! 事件表访问：追加、按游标分页、最新序号与截断查询。
 
-use super::{ensure_json, Event, NewEvent, Store, StoreError};
+use rusqlite::{Row, params};
+
+use super::{Event, NewEvent, Store, StoreError, ensure_json};
 
 const COLUMNS: &str = "seq, profile_id, run_id, type, payload, created_at";
 

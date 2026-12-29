@@ -1,8 +1,10 @@
+//! 命令注册表：ID 唯一性、Schema 缓存与内置命令装载。
+
 use schemars::JsonSchema;
 use serde::Deserialize;
+use xxt_core::contract::v2::SchemaDocVersion;
 use xxt_core::contract::v2::manifest::{Effect, Manifest, Scope};
 use xxt_core::contract::v2::schema::SchemaDoc;
-use xxt_core::contract::v2::SchemaDocVersion;
 
 use crate::kernel::command::{BoxFuture, Command, CommandMeta, CommandSpec, TypedCommand};
 use crate::kernel::dispatcher::Context;
@@ -186,7 +188,7 @@ fn schema_handler<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     #[test]
     fn schema_doc_is_derived_from_the_registered_types() {
         let registry = Registry::builtin().unwrap();

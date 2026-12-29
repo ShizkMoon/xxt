@@ -196,7 +196,7 @@ fn load_key_file(path: &Path) -> Result<[u8; MASTER_KEY_BYTES], SecretsError> {
             return Err(SecretsError::Io {
                 path: path.display().to_string(),
                 source,
-            })
+            });
         }
     };
     if !metadata.file_type().is_file() {

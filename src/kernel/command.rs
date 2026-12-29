@@ -1,11 +1,13 @@
+//! 命令契约：元数据、输入输出 Schema、处理函数与依赖声明。
+
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use schemars::JsonSchema;
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use xxt_core::contract::v2::manifest::{
     Effect, ManifestCommand, PauseKind, SchemaPart, SchemaRef, Scope,

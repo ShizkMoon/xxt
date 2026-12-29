@@ -66,16 +66,6 @@ qid_error!(invalid_question, InvalidQuestion, reason: &'static str);
 qid_error!(artifact_missing, ArtifactMissing, field: &'static str);
 qid_error!(invalid_answer, InvalidAnswer, field: &'static str, reason: &'static str);
 
-/// 校验答案包：unsupported 题集优先拦下；随后检查 qid 完整性并逐题强类型校验。
-///
-/// 返回的 `Vec<ValidatedAnswer>` 按题集题目顺序排列；任何错误都不回显答案文本。
-pub fn validate_answers(
-    question_set: &QuestionSet,
-    answer_set: &AnswerSet,
-) -> Result<Vec<ValidatedAnswer>, AnswerError> {
-    validate_answers_with(question_set, answer_set, &LocalArtifactResolver)
-}
-
 /// 用指定解析器校验答案包：附件来源解析与来源隔离由解析器负责。
 pub fn validate_answers_with(
     question_set: &QuestionSet,

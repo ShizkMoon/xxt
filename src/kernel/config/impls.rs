@@ -21,13 +21,13 @@ impl Config {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Err(ConfigError::Missing {
                     path: path.display().to_string(),
-                })
+                });
             }
             Err(source) => {
                 return Err(ConfigError::Io {
                     path: path.display().to_string(),
                     source,
-                })
+                });
             }
         };
         let config: Config = toml::from_str(&text).map_err(|source| ConfigError::Syntax {
@@ -63,13 +63,13 @@ impl Config {
                 path: path.display().to_string(),
             });
         }
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
-                    path: parent.display().to_string(),
-                    source,
-                })?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+                path: parent.display().to_string(),
+                source,
+            })?;
         }
         let text = Self::default_toml()?;
         std::fs::write(path, text).map_err(|source| ConfigError::Io {
@@ -134,10 +134,10 @@ impl ServerConfig {
         if self.listen.parse::<std::net::SocketAddr>().is_err() {
             fail! { fields, "server.listen", "必须是 IP:端口（如 {DEFAULT_LISTEN}），收到 {:?}", self.listen };
         }
-        if let Some(dir) = &self.data_dir {
-            if dir.as_os_str().is_empty() {
-                push_error! { fields, "server.data_dir", "不能为空" };
-            }
+        if let Some(dir) = &self.data_dir
+            && dir.as_os_str().is_empty()
+        {
+            push_error! { fields, "server.data_dir", "不能为空" };
         }
     }
 }

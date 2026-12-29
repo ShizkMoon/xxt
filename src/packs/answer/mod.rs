@@ -40,9 +40,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use xxt_core::contract::v2::manifest::{Effect, PauseKind, Scope};
 use xxt_core::contract::v2::{
-    answer_set_digest, AnswerSet, ErrorCode, NextStep, QuestionSet, ValidatedAnswer, WriteMode,
-    WriteOutput, WritePreview, WritePreviewVersion, WriteQuestionSummary, WriteRequestSummary,
-    WriteTarget,
+    AnswerSet, ErrorCode, NextStep, QuestionSet, ValidatedAnswer, WriteMode, WriteOutput,
+    WritePreview, WritePreviewVersion, WriteQuestionSummary, WriteRequestSummary, WriteTarget,
+    answer_set_digest,
 };
 
 use crate::chaoxing::Platform;
@@ -148,22 +148,22 @@ async fn submit_async(
     let answer_digest = answer_set_digest(&args.answers);
     let business_key = business_key(&course.courseid, index, &answer_digest);
 
-    if args.yes {
-        if let Some(intent) = ctx.store.write_intent(profile_id, &business_key)? {
-            if submit::should_retry_failed_intent(ctx, &intent)? {
-                ctx.store
-                    .discard_failed_write_intent(profile_id, &business_key)?;
-            } else {
-                return submit::reconcile_existing_intent(
-                    ctx,
-                    &services.platform,
-                    profile_id,
-                    &keyword,
-                    intent,
-                )
-                .await
-                .map(WriteOutput::Result);
-            }
+    if args.yes
+        && let Some(intent) = ctx.store.write_intent(profile_id, &business_key)?
+    {
+        if submit::should_retry_failed_intent(ctx, &intent)? {
+            ctx.store
+                .discard_failed_write_intent(profile_id, &business_key)?;
+        } else {
+            return submit::reconcile_existing_intent(
+                ctx,
+                &services.platform,
+                profile_id,
+                &keyword,
+                intent,
+            )
+            .await
+            .map(WriteOutput::Result);
         }
     }
 

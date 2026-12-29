@@ -7,8 +7,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    wire_enum, CourseDetailVersion, CourseListVersion, HomeworkDetailVersion, HomeworkListVersion,
-    HomeworkResultVersion, MaterialListVersion,
+    CourseDetailVersion, CourseListVersion, HomeworkDetailVersion, HomeworkListVersion,
+    HomeworkResultVersion, MaterialListVersion, wire_enum,
 };
 
 wire_enum!(plain

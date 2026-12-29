@@ -8,22 +8,22 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
-use xxt::control::{wait_events_with, EventsWaitArgs};
+use xxt::control::{EventsWaitArgs, wait_events_with};
+use xxt::kernel::FixedClock;
 use xxt::kernel::config::{Config, NotifyConfig, WebhookConfig};
 use xxt::kernel::error::KernelError;
-use xxt::kernel::events::{append, EventPayload};
+use xxt::kernel::events::{EventPayload, append};
 use xxt::kernel::gate::{Gate, GateClass};
-use xxt::kernel::logging::{parse_level, sanitize_text, JsonSubscriber};
-use xxt::kernel::metrics::{metrics_for_path, Metrics, RunStateCounts};
+use xxt::kernel::logging::{JsonSubscriber, parse_level, sanitize_text};
+use xxt::kernel::metrics::{Metrics, RunStateCounts, metrics_for_path};
 use xxt::kernel::notify::dispatch_once;
 use xxt::kernel::runs::{CreateRun, Runs};
 use xxt::kernel::store::{NewProfile, OutboxState, Store};
 use xxt::kernel::temp::TempRoot;
 use xxt::kernel::waiter::TokioWaiter;
-use xxt::kernel::FixedClock;
 use xxt_core::contract::v2::events::{EventRecord, RunEventData, RunWaitingData};
 use xxt_core::contract::v2::manifest::PauseKind;
 use xxt_core::contract::v2::{EventsPage, RunKind};

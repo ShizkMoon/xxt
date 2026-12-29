@@ -1,5 +1,7 @@
 //! CLI 输入侧：`--input` JSON 读取、密码读取、profile 解析。
 
+#![allow(unsafe_code)] // 平台 FFI 边界，已收敛在本文件最小范围。
+
 use crate::kernel::error::{ErrorCode, KernelError};
 use crate::kernel::store::{Profile, Store};
 use serde_json::Value;
@@ -115,7 +117,7 @@ mod unix_termios {
             Self([0; 256])
         }
     }
-    extern "C" {
+    unsafe extern "C" {
         fn tcgetattr(fd: i32, termios: *mut c_void) -> i32;
         fn tcsetattr(fd: i32, optional_actions: i32, termios: *const c_void) -> i32;
         fn signal(signum: i32, handler: usize) -> usize;
@@ -259,7 +261,7 @@ fn read_password_tty() -> Result<String, KernelError> {
 }
 #[cfg(windows)]
 #[link(name = "kernel32")]
-extern "system" {
+unsafe extern "system" {
     fn GetStdHandle(n_std_handle: u32) -> *mut std::ffi::c_void;
     fn GetConsoleMode(h_console_handle: *mut std::ffi::c_void, lp_mode: *mut u32) -> i32;
     fn SetConsoleMode(h_console_handle: *mut std::ffi::c_void, dw_mode: u32) -> i32;
@@ -380,10 +382,11 @@ pub fn resolve_profile_id(store: &Store, raw: &str) -> Result<i64, KernelError> 
     if raw.is_empty() {
         return Err(KernelError::invalid_args("--profile 不能为空"));
     }
-    if let Ok(id) = raw.parse::<i64>() {
-        if id > 0 && store.profile(id).map_err(KernelError::from)?.is_some() {
-            return Ok(id);
-        }
+    if let Ok(id) = raw.parse::<i64>()
+        && id > 0
+        && store.profile(id).map_err(KernelError::from)?.is_some()
+    {
+        return Ok(id);
     }
     let profiles = store.list_profiles().map_err(KernelError::from)?;
     let matches: Vec<&Profile> = profiles

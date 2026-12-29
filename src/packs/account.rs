@@ -16,7 +16,7 @@ use xxt_core::contract::v2::{
     SessionSummary,
 };
 
-use crate::chaoxing::{mask_phone, LoginInput};
+use crate::chaoxing::{LoginInput, mask_phone};
 use crate::kernel::command::{BoxFuture, Command, CommandMeta, TypedCommand};
 use crate::kernel::dispatcher::{Context, InvocationSource};
 use crate::kernel::error::KernelError;

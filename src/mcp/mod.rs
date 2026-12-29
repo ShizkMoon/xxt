@@ -1,3 +1,5 @@
+//! MCP stdio 服务入口：复用本机或远程命令面，不另建业务实现。
+
 mod catalog;
 mod protocol;
 
@@ -10,7 +12,7 @@ use crate::cli::remote;
 use crate::cli::{Cli, CliError};
 use crate::kernel::error::KernelError;
 
-use catalog::{tool_name, Catalog, Tool};
+use catalog::{Catalog, Tool, tool_name};
 
 pub(crate) const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];

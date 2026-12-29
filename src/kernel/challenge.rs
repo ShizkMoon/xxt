@@ -1,6 +1,8 @@
+//! 挑战生命周期：创建、认领、提交尝试、过期与释放。
+
 use std::fmt;
 
-use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
 use xxt_core::contract::v2::{
@@ -11,7 +13,7 @@ use xxt_core::contract::v2::{
 use crate::kernel::error::{ErrorCode, KernelError};
 use crate::kernel::secrets::{Secrets, SecretsError};
 use crate::kernel::store::{
-    Captcha, CaptchaPurpose, CaptchaState, NewCaptcha, Store, StoreError, CAPTCHA_LEASE_SECS,
+    CAPTCHA_LEASE_SECS, Captcha, CaptchaPurpose, CaptchaState, NewCaptcha, Store, StoreError,
 };
 
 pub const DEFAULT_MAX_ATTEMPTS: i64 = 3;
@@ -422,12 +424,12 @@ fn prepare_new_challenge(
             return Err(ChallengeError::InvalidInput(format!("{field} 不能为空")));
         }
     }
-    if let Some(profile_id) = new.profile_id {
-        if profile_id <= 0 {
-            return Err(ChallengeError::InvalidInput(format!(
-                "profile_id 必须为正整数：{profile_id}"
-            )));
-        }
+    if let Some(profile_id) = new.profile_id
+        && profile_id <= 0
+    {
+        return Err(ChallengeError::InvalidInput(format!(
+            "profile_id 必须为正整数：{profile_id}"
+        )));
     }
     if matches!(new.purpose, ChallengePurpose::Platform) && new.profile_id.is_none() {
         return Err(ChallengeError::InvalidInput(
@@ -684,9 +686,11 @@ mod tests {
         let raw = env.raw_captcha(&login.id);
         let context_enc = raw.context_enc.clone().expect("登录上下文必须加密");
         assert!(!context_enc.is_empty());
-        assert!(!context_enc
-            .windows(b"cookie=login-state".len())
-            .any(|w| w == b"cookie=login-state"));
+        assert!(
+            !context_enc
+                .windows(b"cookie=login-state".len())
+                .any(|w| w == b"cookie=login-state")
+        );
         let mut with_context = platform_challenge(profile);
         with_context.context = Some(b"{\"verifier\":\"antispider\"}".to_vec());
         let marked = challenges
@@ -696,9 +700,11 @@ mod tests {
             .raw_captcha(&marked.id)
             .context_enc
             .expect("验证器标记必须加密入库");
-        assert!(!marked_enc
-            .windows(b"antispider".len())
-            .any(|w| w == b"antispider"));
+        assert!(
+            !marked_enc
+                .windows(b"antispider".len())
+                .any(|w| w == b"antispider")
+        );
         let mut unbound = platform_challenge(profile);
         unbound.profile_id = None;
         assert!(matches!(

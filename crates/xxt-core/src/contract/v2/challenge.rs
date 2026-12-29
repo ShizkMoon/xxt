@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    wire_enum, ChallengeListVersion, ChallengeResultVersion, ChallengeVersion, NextStep,
-    SolverAnswerVersion, SolverRequestVersion,
+    ChallengeListVersion, ChallengeResultVersion, ChallengeVersion, NextStep, SolverAnswerVersion,
+    SolverRequestVersion, wire_enum,
 };
 
 wire_enum!(all_parse

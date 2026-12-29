@@ -4,11 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use xxt::chaoxing::{encode_cookies, AuthorizedTransport, Platform, ReplayReply, ReplayTransport};
+use xxt::chaoxing::{AuthorizedTransport, Platform, ReplayReply, ReplayTransport, encode_cookies};
 use xxt::kernel::command::BoxFuture;
 use xxt::kernel::error::{ErrorCode, KernelError};
 use xxt::kernel::gate::{AuthorizedRequest, Budget, Gate};

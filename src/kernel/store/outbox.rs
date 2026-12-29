@@ -1,7 +1,9 @@
-use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
+//! 通知发件箱表访问：入队、认领、投递结果与清理。
+
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use super::{
-    map_write_error, NewOutbox, OutboxEntry, OutboxOutcome, OutboxState, Store, StoreError,
+    NewOutbox, OutboxEntry, OutboxOutcome, OutboxState, Store, StoreError, map_write_error,
 };
 
 const COLUMNS: &str = "id, profile_id, event_seq, channel, state, attempts, next_at, lease_until, \

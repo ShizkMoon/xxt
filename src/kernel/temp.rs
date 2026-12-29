@@ -1,3 +1,5 @@
+//! 临时目录根：按 scope 隔离、TTL 清理与保护路径匹配。
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};

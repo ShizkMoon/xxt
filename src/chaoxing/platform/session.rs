@@ -214,13 +214,11 @@ impl Platform {
             SessionSlot::Empty => false,
         };
         let mut persist_error = None;
-        if rotated {
-            if let Some(profile_id) = persist_profile {
-                match self.persist_rotated_session(store, slot, profile_id) {
-                    Ok(true) => {}
-                    Ok(false) => rotated = false,
-                    Err(err) => persist_error = Some(err),
-                }
+        if rotated && let Some(profile_id) = persist_profile {
+            match self.persist_rotated_session(store, slot, profile_id) {
+                Ok(true) => {}
+                Ok(false) => rotated = false,
+                Err(err) => persist_error = Some(err),
             }
         }
         let state = state?;

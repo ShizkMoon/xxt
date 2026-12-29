@@ -1,4 +1,6 @@
-use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
+//! 写意图表访问：登记、查询、确认与失败收敛。
+
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use super::{NewWriteIntent, Store, StoreError, WriteIntent, WriteIntentOutcome, WriteIntentState};
 

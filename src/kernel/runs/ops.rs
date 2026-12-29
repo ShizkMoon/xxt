@@ -219,10 +219,10 @@ impl<'a> Runs<'a> {
             id: run_id.to_string(),
         })?;
         tx.commit()?;
-        if took_over_expired_lease {
-            if let Some(metrics) = crate::kernel::metrics::metrics_for_path(self.store.path()) {
-                metrics.inc_run_lease_takeover();
-            }
+        if took_over_expired_lease
+            && let Some(metrics) = crate::kernel::metrics::metrics_for_path(self.store.path())
+        {
+            metrics.inc_run_lease_takeover();
         }
         Ok(updated)
     }

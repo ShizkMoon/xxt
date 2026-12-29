@@ -18,7 +18,7 @@ macro_rules! fail {
     };
 }
 use super::assets::resolve_location;
-use super::dowork::{parse_dowork, parse_dowork_doc, DoworkPage};
+use super::dowork::{DoworkPage, parse_dowork, parse_dowork_doc};
 use super::transport::{AuthorizedTransport, GateTransport};
 use crate::kernel::command::BoxFuture;
 use crate::kernel::error::{ErrorCode, KernelError, NextStep};
@@ -34,8 +34,8 @@ use crate::proto::model::{
 use crate::proto::parse::parse_html;
 use crate::proto::parse::work_form::parse_work_form_doc;
 use crate::proto::session::{CookieJar, LoginState, Session};
-use crate::proto::transport::{is_antispider, is_login_location, is_login_page, Method};
-use serde_json::{json, Value};
+use crate::proto::transport::{Method, is_antispider, is_login_location, is_login_page};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::Path;

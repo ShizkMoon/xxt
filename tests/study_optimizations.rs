@@ -6,8 +6,9 @@ use std::process;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde_json::{json, Value};
-use xxt::chaoxing::{encode_cookies, Platform, ReplayReply, ReplayTransport};
+use serde_json::{Value, json};
+use xxt::chaoxing::{Platform, ReplayReply, ReplayTransport, encode_cookies};
+use xxt::kernel::FixedClock;
 use xxt::kernel::config::{Config, VideoMode};
 use xxt::kernel::dispatcher::{CommandRequest, Context, Dispatcher, InvocationSource};
 use xxt::kernel::error::KernelError;
@@ -17,14 +18,13 @@ use xxt::kernel::secrets::Secrets;
 use xxt::kernel::solver::SolverChain;
 use xxt::kernel::store::{NewProfile, NewRun, Profile, RunKind, Store};
 use xxt::kernel::temp::TempRoot;
-use xxt::kernel::FixedClock;
 use xxt::packs::study::state::{StudyPhase, StudyState, TaskKind, TaskPoint, TaskStatus};
-use xxt::packs::study::{run_study_with, RecordingSleeper, StudyOptions};
+use xxt::packs::study::{RecordingSleeper, StudyOptions, run_study_with};
+use xxt::proto::ProtoError;
 use xxt::proto::model::{ChapterCompletion, Course};
 use xxt::proto::parse::cards::parse_knowledge_cards;
 use xxt::proto::parse::chapters::parse_chapter_entries;
 use xxt::proto::transport::{BinaryResponse, Response};
-use xxt::proto::ProtoError;
 use xxt::services::RuntimeServices;
 use xxt_core::contract::v2::{
     AssetManifest, AssetRole, ErrorCode, JobStatus, PauseKind, RunState as ContractRunState,

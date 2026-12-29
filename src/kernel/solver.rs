@@ -1,3 +1,5 @@
+//! 外部 solver 协议：HTTP / 命令驱动、超时、限额与答案校验。
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read as _, Write as _};
@@ -14,8 +16,8 @@ use xxt_core::contract::v2::{SolverAnswer, SolverAsset, SolverRequest, SolverReq
 use crate::kernel::cas::Cas;
 use crate::kernel::challenge::Challenge;
 use crate::kernel::config::{
-    CommandSolverConfig, Config, HttpSolverConfig, SolverConfig, MAX_COMMAND_SOLVER_OUTPUT_BYTES,
-    MAX_COMMAND_SOLVER_TIMEOUT_MS, MAX_HTTP_SOLVER_TIMEOUT_MS,
+    CommandSolverConfig, Config, HttpSolverConfig, MAX_COMMAND_SOLVER_OUTPUT_BYTES,
+    MAX_COMMAND_SOLVER_TIMEOUT_MS, MAX_HTTP_SOLVER_TIMEOUT_MS, SolverConfig,
 };
 use crate::kernel::error::{ErrorCode, KernelError, NextStep};
 

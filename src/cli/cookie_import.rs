@@ -3,11 +3,11 @@
 //! 只在本机解析 Netscape `cookies.txt`，经 `Platform::import_cookies` 探测并写入加密会话。
 //! 不注册 Agent 命令，不走远程 HTTP；明文 cookie 不进日志、错误或临时文件。
 
-use crate::chaoxing::cookies::{parse_netscape_cookies, MAX_COOKIE_FILE_BYTES};
-use crate::chaoxing::{mask_phone, CookieImportInput};
+use crate::chaoxing::cookies::{MAX_COOKIE_FILE_BYTES, parse_netscape_cookies};
+use crate::chaoxing::{CookieImportInput, mask_phone};
+use crate::cli::Cli;
 use crate::cli::input::resolve_profile_id;
 use crate::cli::local::{locations, services};
-use crate::cli::Cli;
 use crate::kernel::error::{ErrorCode, KernelError};
 use crate::kernel::store::{Profile, Store};
 use crate::kernel::unix_now;
@@ -95,10 +95,10 @@ fn resolve_target(
     phone: Option<&str>,
 ) -> Result<(String, Option<i64>), KernelError> {
     let given = phone.map(str::trim);
-    if let Some(given) = given {
-        if given.is_empty() {
-            return Err(KernelError::invalid_args("手机号不能为空"));
-        }
+    if let Some(given) = given
+        && given.is_empty()
+    {
+        return Err(KernelError::invalid_args("手机号不能为空"));
     }
     if let Some(raw) = cli.profile.as_deref() {
         let id = resolve_profile_id(store, raw)?;
@@ -108,10 +108,10 @@ fn resolve_target(
             .ok_or_else(|| {
                 KernelError::new(ErrorCode::NotFound, format!("找不到 profile：{id}"))
             })?;
-        if let Some(given) = given {
-            if given != profile.phone {
-                fail! { KernelError::new(ErrorCode::Forbidden, "--phone 与 --profile 指向的账号不一致",) };
-            }
+        if let Some(given) = given
+            && given != profile.phone
+        {
+            fail! { KernelError::new(ErrorCode::Forbidden, "--phone 与 --profile 指向的账号不一致",) };
         }
         return Ok((profile.phone, Some(profile.id)));
     }

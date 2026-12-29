@@ -4,7 +4,7 @@
 //! 1. `waiting` 迁移同时带 `result`（文档/阅读阻断说明）与额外事件（`question.unsupported`）；
 //! 2. 在调用方已开启的 `BEGIN IMMEDIATE` 事务里读写 `write_intents` / 估计生成号。
 
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{Connection, Transaction, params};
 use serde_json::Value;
 use xxt_core::contract::v2::{
     ChallengeAsset, ChallengePayload, ChallengePurpose, NextStep, PauseKind,
@@ -13,16 +13,16 @@ use xxt_core::contract::v2::{
 use crate::chaoxing::Platform;
 use crate::kernel::cas::Cas;
 use crate::kernel::challenge::{
-    self, Challenge, Challenges, NewChallenge, ANTISPIDER_KIND, ANTISPIDER_TTL_SECS,
-    ANTISPIDER_VERIFIER_CONTEXT,
+    self, ANTISPIDER_KIND, ANTISPIDER_TTL_SECS, ANTISPIDER_VERIFIER_CONTEXT, Challenge, Challenges,
+    NewChallenge,
 };
 use crate::kernel::config::NotifyConfig;
 use crate::kernel::dispatcher::Context;
 use crate::kernel::error::{ErrorCode, KernelError};
-use crate::kernel::events::{append_in_tx, EventPayload};
+use crate::kernel::events::{EventPayload, append_in_tx};
 use crate::kernel::runs::has_valid_lease;
 use crate::kernel::secrets::Secrets;
-use crate::kernel::store::runs::{run_in, update_run_if_leased_in, RunUpdate};
+use crate::kernel::store::runs::{RunUpdate, run_in, update_run_if_leased_in};
 use crate::kernel::store::{Run, RunState, Store, WaitingReason, WriteIntentState};
 use xxt_core::contract::v2::events::{ChallengePendingData, RunWaitingData};
 
@@ -511,7 +511,7 @@ pub(crate) fn prefix_intents_in_tx(
     let mut out = Vec::new();
     for row in rows {
         let (key, state, digest) = row.map_err(db_err)?;
-        let Some(gen) = key
+        let Some(generation) = key
             .rsplit(':')
             .next()
             .and_then(|part| part.parse::<u32>().ok())
@@ -520,9 +520,9 @@ pub(crate) fn prefix_intents_in_tx(
         };
         let state = WriteIntentState::parse(&state)
             .ok_or_else(|| KernelError::internal("写意图状态无法识别"))?;
-        out.push((gen, key, state, digest));
+        out.push((generation, key, state, digest));
     }
-    out.sort_by_key(|(gen, _, _, _)| *gen);
+    out.sort_by_key(|(generation, _, _, _)| *generation);
     Ok(out)
 }
 

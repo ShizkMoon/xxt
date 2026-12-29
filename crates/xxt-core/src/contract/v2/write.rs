@@ -6,7 +6,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{wire_enum, ChallengeResponse, NextStep, WritePreviewVersion, WriteResultVersion};
+use super::{ChallengeResponse, NextStep, WritePreviewVersion, WriteResultVersion, wire_enum};
 
 /// 写目标：课程、作业序号与平台三件套。都是公开定位字段。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

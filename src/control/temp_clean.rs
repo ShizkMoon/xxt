@@ -27,7 +27,7 @@ use crate::kernel::dispatcher::Context;
 use crate::kernel::error::{ErrorCode, KernelError};
 use crate::kernel::registry::Registry;
 use crate::kernel::store::WaitingReason;
-use crate::kernel::temp::{TempError, TempRoot, LOGIN_SCOPE};
+use crate::kernel::temp::{LOGIN_SCOPE, TempError, TempRoot};
 use crate::packs::study::state::has_valid_claim;
 
 /// `--older-than` 缺省 7 天（秒）。
@@ -209,10 +209,11 @@ fn collect_protection(ctx: &mut Context, now: i64) -> Result<Protection, KernelE
                 protection.whole_scopes.insert(scope);
             }
         }
-        if run.waiting_reason == Some(WaitingReason::Answer) && has_valid_claim(&run, now) {
-            if let Some(dir) = agent_run_dir(&ctx.temp, run.profile_id, &run.id) {
-                protection.workspaces.insert(dir);
-            }
+        if run.waiting_reason == Some(WaitingReason::Answer)
+            && has_valid_claim(&run, now)
+            && let Some(dir) = agent_run_dir(&ctx.temp, run.profile_id, &run.id)
+        {
+            protection.workspaces.insert(dir);
         }
     }
 
@@ -372,10 +373,10 @@ fn collect_sha_text(text: &str, out: &mut BTreeSet<String>) {
         out.insert(text.to_string());
         return;
     }
-    if let Some(rest) = text.strip_prefix("blob:") {
-        if is_sha256_hex(rest) {
-            out.insert(rest.to_string());
-        }
+    if let Some(rest) = text.strip_prefix("blob:")
+        && is_sha256_hex(rest)
+    {
+        out.insert(rest.to_string());
     }
 }
 

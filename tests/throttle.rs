@@ -6,8 +6,8 @@
 use std::time::{Duration, Instant};
 
 use xxt::proto::model::{Course, CoursePageKeys};
-use xxt::proto::session::cache::{CourseKey, CoursePageCache, COURSE_PAGE_MIN_INTERVAL};
 use xxt::proto::session::Session;
+use xxt::proto::session::cache::{COURSE_PAGE_MIN_INTERVAL, CourseKey, CoursePageCache};
 use xxt::proto::transport::{FakeTransport, Response};
 
 const COURSE_PAGE_BODY: &str = include_str!("fixtures/pages/mooc1_visit_stucoursemiddle.html");

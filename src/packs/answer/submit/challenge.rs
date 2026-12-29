@@ -95,7 +95,7 @@ pub(super) async fn handle_challenge(
                             challenge: Some(updated),
                             course_keyword,
                             warnings: vec![
-                                "验证码答案形状不符合平台协议要求，未重放旧请求".to_string()
+                                "验证码答案形状不符合平台协议要求，未重放旧请求".to_string(),
                             ],
                             now,
                         },
@@ -137,7 +137,7 @@ pub(super) async fn handle_challenge(
                                         challenge: None,
                                         course_keyword,
                                         warnings: vec![
-                                            "验证码已通过但重新规划失败，未重放旧请求".to_string()
+                                            "验证码已通过但重新规划失败，未重放旧请求".to_string(),
                                         ],
                                         now: ctx.now(),
                                     },
@@ -146,10 +146,10 @@ pub(super) async fn handle_challenge(
                             }
                         };
                         let mut refreshed = refreshed;
-                        if let Some(enc) = outcome.enc.as_deref() {
-                            if !enc.trim().is_empty() {
-                                refreshed.form.set_work_times_enc(enc.trim());
-                            }
+                        if let Some(enc) = outcome.enc.as_deref()
+                            && !enc.trim().is_empty()
+                        {
+                            refreshed.form.set_work_times_enc(enc.trim());
                         }
                         let validation = platform
                             .homework_validate(&mut ctx.store, profile_id, refreshed.form.clone())
@@ -187,7 +187,7 @@ pub(super) async fn handle_challenge(
                                         challenge: None,
                                         course_keyword,
                                         warnings: vec![
-                                            "重新校验返回账号异常，未重放旧请求".to_string()
+                                            "重新校验返回账号异常，未重放旧请求".to_string(),
                                         ],
                                         now: next_now,
                                     },
@@ -216,7 +216,7 @@ pub(super) async fn handle_challenge(
                                         challenge: None,
                                         course_keyword,
                                         warnings: vec![
-                                            "验证码已通过但重新校验失败，未重放旧请求".to_string()
+                                            "验证码已通过但重新校验失败，未重放旧请求".to_string(),
                                         ],
                                         now: next_now,
                                     },
@@ -236,7 +236,9 @@ pub(super) async fn handle_challenge(
                                 owner: &owner,
                                 challenge: Some(updated),
                                 course_keyword,
-                                warnings: vec!["验证码答案未通过平台校验，未重放旧请求".to_string()],
+                                warnings: vec![
+                                    "验证码答案未通过平台校验，未重放旧请求".to_string(),
+                                ],
                                 now: ctx.now(),
                             },
                         );

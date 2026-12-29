@@ -4,19 +4,20 @@
 //! 绝对路径行为。blob 只从当前 profile 的 CAS 解析，错误不回显服务器路径。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use xxt_core::contract::v2::{
-    parse_artifact_source, recheck_validated_artifact_with, validate_answers_with,
-    validate_artifact_with, AnswerError, AnswerSet, ArtifactContent, ArtifactKind,
-    ArtifactResolveError, ArtifactResolver, ArtifactSource, CompositeChildAnswer, ErrorCode,
-    LocalArtifactResolver, QuestionSet, ValidatedAnswer, ValidatedArtifact, MAX_ARTIFACT_BYTES,
+    AnswerError, AnswerSet, ArtifactContent, ArtifactKind, ArtifactResolveError, ArtifactResolver,
+    ArtifactSource, CompositeChildAnswer, ErrorCode, MAX_ARTIFACT_BYTES, QuestionSet,
+    ValidatedAnswer, ValidatedArtifact, parse_artifact_source, recheck_validated_artifact_with,
+    validate_answers_with, validate_artifact_with,
 };
 
 use crate::chaoxing::Platform;
+use crate::kernel::artifact::LocalArtifactResolver;
 use crate::kernel::cas::{Cas, CasError};
 use crate::kernel::dispatcher::{Context, InvocationSource};
 use crate::kernel::error::KernelError;

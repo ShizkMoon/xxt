@@ -138,14 +138,12 @@ pub(super) async fn reconcile_known_intent(
     if let Some(result) = stored_result_if_confirmed(ctx, &intent)? {
         return Ok(result);
     }
-    if intent.state == WriteIntentState::Failed {
-        if let Some(run) = ctx.store.run(&intent.run_id)? {
-            if let Some(raw) = run.result.as_deref() {
-                if let Ok(result) = serde_json::from_str::<WriteResult>(raw) {
-                    return Ok(result);
-                }
-            }
-        }
+    if intent.state == WriteIntentState::Failed
+        && let Some(run) = ctx.store.run(&intent.run_id)?
+        && let Some(raw) = run.result.as_deref()
+        && let Ok(result) = serde_json::from_str::<WriteResult>(raw)
+    {
+        return Ok(result);
     }
     let now = ctx.now();
     let verdict =
@@ -173,10 +171,10 @@ pub(super) async fn reconcile_known_intent(
         }
         (WriteIntentState::Failed, ReadonlyVerdict::Pending | ReadonlyVerdict::Submitted) => {
             // 已拒绝的意图直接返回失败结果，不因列表状态变化而改判。
-            if let Some(raw) = run.result.as_deref() {
-                if let Ok(result) = serde_json::from_str::<WriteResult>(raw) {
-                    return Ok(result);
-                }
+            if let Some(raw) = run.result.as_deref()
+                && let Ok(result) = serde_json::from_str::<WriteResult>(raw)
+            {
+                return Ok(result);
             }
             let cursor = crate::kernel::events::latest_seq(&ctx.store, profile_id)
                 .map_err(KernelError::from)?;
@@ -199,10 +197,10 @@ pub(super) async fn reconcile_known_intent(
         }
         (WriteIntentState::Confirmed, ReadonlyVerdict::Pending) => {
             // confirmed 必须有可返回的原结果；无法恢复时仍不发写请求。
-            if let Some(raw) = run.result.as_deref() {
-                if let Ok(result) = serde_json::from_str::<WriteResult>(raw) {
-                    return Ok(result);
-                }
+            if let Some(raw) = run.result.as_deref()
+                && let Ok(result) = serde_json::from_str::<WriteResult>(raw)
+            {
+                return Ok(result);
             }
             let cursor = crate::kernel::events::latest_seq(&ctx.store, profile_id)
                 .map_err(KernelError::from)?;
@@ -233,12 +231,11 @@ pub(super) fn confirm_reconciled(
     source: &str,
     now: i64,
 ) -> Result<WriteResult, KernelError> {
-    if run.state == RunState::Done {
-        if let Some(raw) = run.result.as_deref() {
-            if let Ok(result) = serde_json::from_str::<WriteResult>(raw) {
-                return Ok(result);
-            }
-        }
+    if run.state == RunState::Done
+        && let Some(raw) = run.result.as_deref()
+        && let Ok(result) = serde_json::from_str::<WriteResult>(raw)
+    {
+        return Ok(result);
     }
     let tx = ctx.store.begin_immediate()?;
     let current = run_for_profile_in(&tx, profile_id, &run.id)?.ok_or_else(|| {
@@ -303,14 +300,12 @@ pub(super) fn unknown_reconciled(
     source: &str,
     now: i64,
 ) -> Result<WriteResult, KernelError> {
-    if let Some(raw) = run.result.as_deref() {
-        if run.state == RunState::Failed {
-            if let Ok(result) = serde_json::from_str::<WriteResult>(raw) {
-                if result.status == WriteStatus::Unknown {
-                    return Ok(result);
-                }
-            }
-        }
+    if let Some(raw) = run.result.as_deref()
+        && run.state == RunState::Failed
+        && let Ok(result) = serde_json::from_str::<WriteResult>(raw)
+        && result.status == WriteStatus::Unknown
+    {
+        return Ok(result);
     }
     let next = NextStep::Command {
         command: vec!["run".to_string(), "resume".to_string(), run.id.clone()],

@@ -346,7 +346,7 @@ impl RemoteClient {
         self.get_blob_limited(sha256, dest, u64::MAX).await
     }
 
-    /// 同 [`get_blob`]，但流式写入时限制总字节数，超过 `max_bytes` 立即失败并清理临时文件。
+    /// 同 [`Self::get_blob`]，但流式写入时限制总字节数，超过 `max_bytes` 立即失败并清理临时文件。
     pub async fn get_blob_limited(
         &self,
         sha256: &str,
@@ -373,12 +373,12 @@ impl RemoteClient {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(KernelError::internal(format!("检查下载目标失败：{err}"))),
         }
-        if let Some(parent) = dest.parent() {
-            if !parent.as_os_str().is_empty() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .map_err(|err| KernelError::internal(format!("创建下载目录失败：{err}")))?;
-            }
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|err| KernelError::internal(format!("创建下载目录失败：{err}")))?;
         }
         let temp_name = format!(".{file_name}.part-{}", random_hex(8));
         let temp_path = dest.with_file_name(temp_name);
@@ -393,7 +393,7 @@ impl RemoteClient {
         // 守卫覆盖取消/超时路径：future 被 drop 时也清理临时文件。
         let mut temp_guard = DownloadTempGuard::new(temp_path.clone());
 
-        let write_result = async {
+        async {
             use tokio::io::AsyncWriteExt as _;
             let mut file = tokio::fs::OpenOptions::new()
                 .write(true)
@@ -476,8 +476,7 @@ impl RemoteClient {
             temp_guard.disarm();
             Ok::<u64, KernelError>(total)
         }
-        .await;
-        write_result
+        .await
     }
 
     /// `PUT /v1/blobs/{sha256}`：上传字节到当前 profile 命名空间（CAS 幂等、计入配额）。

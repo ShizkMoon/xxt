@@ -1,6 +1,6 @@
 # xxt 架构（v2 实现结构）
 
-- 日期：2026-12-28。状态：描述当前 v2 实现结构。设计契约见 [ai-core-architecture-proposal.md](ai-core-architecture-proposal.md)，实现状态与验证证据见 [implementation-status.md](implementation-status.md)，历史决策见 [decisions.md](decisions.md) / [roadmap-prd.md](roadmap-prd.md)。与源码不一致处以源码为准。
+- 日期：2026-12-29。状态：描述当前 v2 实现结构。设计契约见 [ai-core-architecture-proposal.md](ai-core-architecture-proposal.md)，实现状态与验证证据见 [implementation-status.md](implementation-status.md)，历史决策见 [decisions.md](decisions.md) / [roadmap-prd.md](roadmap-prd.md)。与源码不一致处以源码为准。
 - 取代 R3 的 architecture.md（Agent-first 单线 CLI）；旧 R3 模块已从 v2 路径移除。`src/proto` 保留为学习通协议层（端点常量、模型、解析器、会话与 transport，不持有业务状态或数据库）。
 
 ## 1 形态与模块
@@ -9,7 +9,7 @@
 
 | 单元 | 路径 | 拥有 | 边界 |
 |---|---|---|---|
-| `xxt-core` | `crates/xxt-core/src/` | 契约类型、JSON Schema 派生、run / challenge 状态、错误码 / 退出码 / HTTP 映射、manifest 结构 | 无 tokio / reqwest / rusqlite / fs |
+| `xxt-core` | `crates/xxt-core/src/` | 契约类型、JSON Schema 派生、run / challenge 状态、错误码 / 退出码 / HTTP 映射、manifest 结构 | 无 tokio / reqwest / rusqlite / fs；本地附件 IO 在 `src/kernel/artifact.rs` |
 | `kernel` | `src/kernel/` | Store、Gate / Permit、runs、challenge、Solver 链、CAS、TempRoot、events / outbox、config、secrets、registry / dispatcher；`Context` 以 `Arc<dyn Any + Send + Sync>` 槽位注入可选服务 | 不依赖 packs / chaoxing / serve / control / cli / agent / mcp / services（`tests/architecture_boundaries.rs`） |
 | `proto` | `src/proto/` | 学习通端点常量、页面模型、解析器、登录加密与会话传输类型、采集 fixture 索引 | 不依赖 kernel / packs / serve，不读文件系统 |
 | `chaoxing` | `src/chaoxing/` | 在 `proto` 之上实现 `Platform`（会话池 + 加密 cookie + 验证码校验）、本地 cookie 导入（Netscape 解析、探测 `i.chaoxing.com/base` 核对 uid、轮换 CAS 写回）、GateTransport、任务卡与资产下载 | 不写库、不拼 CLI 输出、不调通知 |
@@ -129,7 +129,7 @@ SQLite 单文件 `xxt.db`，WAL；连接级 PRAGMA：`journal_mode=WAL`、`synch
 
 - 启用 raw `0..=10`、`14`、`15`、`16`、`18`、`19`：`0` 单选、`1` 多选、`3` 判断、`4/5/7/8/18` 文本（`short`）、`6` 文本（`long`）、`2/9/10` 填空、`14/15/16/19` 组合题；单题空位 `MAX_BLANK_SLOTS=128`，从 1 连续编号；其余 fail-closed。组合题 children 仅 `0..=4` 且无嵌套；raw `22` 附件题没有答案字段证据，保持 `unsupported`（`crates/xxt-core/src/contract/v2/question_set.rs:27`）。
 - D60 附件：`TextAnswer.artifacts` 在文本作答（顶层 raw `4/5/6/7/8/18`）与组合题文本子题可用；空 `artifacts` 与省略字段的 digest 等价。提交前重新获取作答页确认 `uploadEnc` 且题集未变（`src/packs/answer/submit.rs`）；上传 `POST /upload-ans/ueditorupload/attachment`，带 `uploadtype`、`source=1`、`enc2`、`t`、`uid` 五个 query 与 multipart `upfile` / `name` / `type` / `lastModifiedDate`、200 MiB、固定 Referer、单次不重试。上传成功后持久化上传记录，intent 仅在此之后写入；`--dry-run` 对平台只调用 `/work/validate`，不上传不提交（远程 CLI 仍校验并改写为 `blob:<sha>`，但不上传 blob 字节）。3xx 登录返回确定未写；`Accepted` 只有在回读确认后才转 `Submitted`，否则为 `Unknown`。quiz 每次附件上传成功写 checkpoint，重试复用 `objectid`，上传失败返回 `waiting(answer)` 且不判通过。真实上传、`Accepted` 后回读与嵌入 HTML 接受未验证。
-- answer-set `artifacts[].path`：schema 只接受绝对路径或 `blob:<64hex>`（大小写不敏感，规范为小写；其他 scheme 为 `UnsupportedScheme`、相对路径为 `Relative`）；只有 `Local` 来源允许绝对路径，`Http` / `Agent` 来源拒绝文件系统路径；附件校验非空、≤200 MiB、sha256 匹配、blob 必填 `filename`、MIME / 扩展名（`crates/xxt-core/src/contract/v2/answer_set.rs`、`src/packs/shared/artifact.rs`）。blob 经当前 profile CAS `verify` 解析：缺失 `ArtifactMissing` → `InputMissing`（422），损坏或摘要不符 → `ValidationFailed`（422）；错误与日志不回显服务器路径。
+- answer-set `artifacts[].path`：schema 只接受绝对路径或 `blob:<64hex>`（大小写不敏感，规范为小写；其他 scheme 为 `UnsupportedScheme`、相对路径为 `Relative`）；只有 `Local` 来源允许绝对路径，`Http` / `Agent` 来源拒绝文件系统路径；附件校验非空、≤200 MiB、sha256 匹配、blob 必填 `filename`、MIME / 扩展名（`crates/xxt-core/src/contract/v2/answer_set.rs`、`src/packs/shared/artifact.rs`、`src/kernel/artifact.rs`）。blob 经当前 profile CAS `verify` 解析：缺失 `ArtifactMissing` → `InputMissing`（422），损坏或摘要不符 → `ValidationFailed`（422）；错误与日志不回显服务器路径。
 - 上传路径：remote CLI 对 `homework.submit` / `study.answer` / `study.start` 的 answer-set 在发送前校验、重读比对并改写 path 为 `blob:<sha>`；`homework.submit --yes`、`study.answer`、`study.start` 再经 `PUT /v1/blobs/{sha256}`（`act` scope、300 s、200 MiB，流式落临时文件后入当前 profile CAS）上传。`homework.submit --dry-run` 只改写声明、不上传 blob 字节；已是 `blob:` 只规范化不重传。Agent runner 经 port `put_blob` 上传本地附件后改写 path（本地 dispatcher 写当前 profile CAS，远程 HTTP dispatcher 走同一 PUT 路由），默认 port 不支持时返回 `Unsupported`。
 
 ### 3.9 本地登录 cookie 导入
@@ -253,7 +253,7 @@ SQLite 单文件 `xxt.db`，WAL；连接级 PRAGMA：`journal_mode=WAL`、`synch
 
 真实账号验证、未验证项、配置样例与运维入口见 [implementation-status.md](implementation-status.md) 与 [../operations.md](../operations.md)。质量门禁与测试计数以该状态文档为准。
 
-边界约束由 `tests/architecture_boundaries.rs` 固定：kernel 不依赖 packs / chaoxing / serve / control / cli / agent / mcp / services；packs 各包互不 import，shared 只依赖 kernel / proto / chaoxing 与 xxt-core。
+边界约束由 `tests/architecture_boundaries.rs` 固定：kernel 不依赖 packs / chaoxing / serve / control / cli / agent / mcp / services；packs 各包互不 import，shared 只依赖 kernel / proto / chaoxing 与 xxt-core；xxt-core 不访问文件系统与网络；全部源码模块带文件级文档；unsafe 仅允许出现在 4 个平台 FFI 白名单文件。
 
 ## 8 关键引用
 

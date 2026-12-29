@@ -5,6 +5,7 @@
 //! `config` 是 profile 无关的运行配置；`error` 是稳定错误码与退出码 / HTTP 状态映射；
 //! `command` / `registry` / `dispatcher` 是唯一命令清单与调用入口；`cas` 是内容寻址资产存储。
 
+pub mod artifact;
 pub mod cas;
 pub mod challenge;
 pub mod command;

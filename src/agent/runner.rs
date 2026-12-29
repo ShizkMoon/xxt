@@ -1,19 +1,19 @@
 //! 本地解题循环：发现可领任务 → claim → 工作区 → 驱动 → 校验 → 提交/释放 → 清理。
 
 use super::driver::{
-    driver_fingerprint, run_driver, validate_driver, DriverFingerprint, LEASE_MARGIN_SECS,
-    PROMPT_MD,
+    DriverFingerprint, LEASE_MARGIN_SECS, PROMPT_MD, driver_fingerprint, run_driver,
+    validate_driver,
 };
 use super::error::AgentError;
 use super::options::AgentOptions;
 use super::port::AgentPort;
 use super::transcribe::{
-    prompt_with_transcripts, select_audio_indices, transcribe_batch, TranscribeJob,
+    TranscribeJob, prompt_with_transcripts, select_audio_indices, transcribe_batch,
 };
 use super::workspace::{
-    create_workspace, ensure_manifest_usable, validate_answers_output, write_answer_schema,
-    write_asset, write_prompt, write_question_set, write_task, write_transcript, AgentTask,
-    AGENT_TASK_VERSION,
+    AGENT_TASK_VERSION, AgentTask, create_workspace, ensure_manifest_usable,
+    validate_answers_output, write_answer_schema, write_asset, write_prompt, write_question_set,
+    write_task, write_transcript,
 };
 use crate::kernel::temp::new_attempt_id;
 use serde::{Deserialize, Serialize};

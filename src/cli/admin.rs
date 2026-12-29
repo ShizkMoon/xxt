@@ -7,8 +7,8 @@ use crate::kernel::notify::notify_test;
 use crate::kernel::store::Store;
 use crate::kernel::unix_now;
 use crate::serve::keys::{create_key, list_keys, parse_scopes, revoke_key};
-use crate::serve::{start_serve, ServeOptions};
-use serde_json::{json, Value};
+use crate::serve::{ServeOptions, start_serve};
+use serde_json::{Value, json};
 pub async fn serve(cli: &Cli, metrics: MetricsMode) -> Result<(), CliError> {
     let mut options = ServeOptions::from_cli(cli.data_dir.as_deref(), cli.config.as_deref())?;
     options.allow_insecure = cli.allow_insecure;
@@ -27,7 +27,7 @@ pub async fn serve(cli: &Cli, metrics: MetricsMode) -> Result<(), CliError> {
 async fn wait_for_shutdown() {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{signal, SignalKind};
+        use tokio::signal::unix::{SignalKind, signal};
         match signal(SignalKind::terminate()) {
             Ok(mut terminate) => {
                 tokio::select! {
